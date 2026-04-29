@@ -60,6 +60,7 @@ mod tests {
                 audio_format: "audio-24khz-48kbitrate-mono-mp3".to_string(),
             },
             abbreviations: HashMap::new(),
+            ai: crate::config::AiConfig::default(),
         }
     }
 

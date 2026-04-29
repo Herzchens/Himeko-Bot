@@ -1,3 +1,4 @@
+pub mod ai;
 mod commands;
 mod config;
 mod events;
@@ -75,6 +76,7 @@ async fn main() -> anyhow::Result<()> {
                 commands::ping::ping(),
                 commands::gender::gender(),
                 commands::reload::reload(),
+                commands::ask::ask(),
             ],
             event_handler: |ctx, event, framework, data| {
                 Box::pin(events::handler::event_handler(ctx, event, framework, data))
