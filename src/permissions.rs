@@ -48,6 +48,8 @@ mod tests {
                 allowed_users: vec![200, 300],
             },
             tts: TtsConfig {
+                voice_en_male: "em".to_string(),
+                voice_en_female: "ef".to_string(),
                 provider: "msedge".to_string(),
                 voice_female: "f".to_string(),
                 voice_male: "m".to_string(),
