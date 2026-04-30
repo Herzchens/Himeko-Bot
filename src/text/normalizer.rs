@@ -16,6 +16,21 @@ impl Normalizer {
     pub fn expand(&self, text: &str) -> String {
         text.split_whitespace()
             .map(|word| {
+                let lower_full = word.to_lowercase();
+                if let Some(expanded) = self.map.get(&lower_full) {
+                    let result = if word
+                        .chars()
+                        .next()
+                        .map(|c| c.is_uppercase())
+                        .unwrap_or(false)
+                    {
+                        capitalize(expanded)
+                    } else {
+                        expanded.clone()
+                    };
+                    return result;
+                }
+
                 let (prefix, core, suffix) = split_punctuation(word);
                 let lower = core.to_lowercase();
                 if let Some(expanded) = self.map.get(&lower) {
