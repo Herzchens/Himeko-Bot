@@ -30,6 +30,7 @@ pub async fn down(
         .await?;
         return Ok(());
     }
+    ctx.defer().await?;
 
     let config_lock = ctx.data().config.read().await;
     if !config_lock.rank.enabled {
@@ -142,10 +143,6 @@ pub async fn down(
             }
         }
 
-        let note_str = assessment
-            .note
-            .map(|n| format!(" [{n}]"))
-            .unwrap_or_default();
         let icon = if assessment.can_rename {
             "✅"
         } else {
@@ -153,12 +150,10 @@ pub async fn down(
         };
 
         if auto_removed {
-            response_lines.push(format!(
-                "{icon} <@{user_id}> → Đã gỡ cấp bậc (trả tên cũ){note_str} [Role removed]"
-            ));
+            response_lines.push(format!("{icon} <@{user_id}> → Đã gỡ cấp bậc (trả tên cũ)"));
         } else {
             response_lines.push(format!(
-                "{icon} <@{user_id}> → {expected_nick} (Lv.{new_level}){note_str}"
+                "{icon} <@{user_id}> → {expected_nick} (Lv.{new_level})"
             ));
         }
     }

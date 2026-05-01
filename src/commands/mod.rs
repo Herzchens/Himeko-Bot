@@ -7,6 +7,6 @@ pub mod leaderboard;
 pub mod leave;
 pub mod makecustom;
 pub mod ping;
-pub mod rank_remove;
 pub mod reload;
+pub mod remove;
 pub mod up;

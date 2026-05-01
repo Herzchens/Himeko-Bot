@@ -17,7 +17,7 @@ fn extract_mentions(text: &str) -> Vec<UserId> {
 }
 
 #[poise::command(slash_command)]
-pub async fn rank_remove(
+pub async fn remove(
     ctx: Context<'_>,
     #[description = "Tag những người cần gỡ cấp (vd: @A @B)"] users: String,
 ) -> Result<(), Error> {
@@ -30,6 +30,7 @@ pub async fn rank_remove(
         .await?;
         return Ok(());
     }
+    ctx.defer().await?;
 
     let config_lock = ctx.data().config.read().await;
     if !config_lock.rank.enabled {
@@ -112,19 +113,13 @@ pub async fn rank_remove(
                 .await;
         }
 
-        let note_str = assessment
-            .note
-            .map(|n| format!(" [{n}]"))
-            .unwrap_or_default();
         let icon = if assessment.can_rename {
             "✅"
         } else {
             "⚠️"
         };
 
-        response_lines.push(format!(
-            "{icon} <@{user_id}> → Đã gỡ cấp bậc (trả tên cũ){note_str} [Role removed]"
-        ));
+        response_lines.push(format!("{icon} <@{user_id}> → Đã gỡ cấp bậc (trả tên cũ)"));
     }
 
     let _ = db.save("database.yml");
