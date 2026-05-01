@@ -1,7 +1,12 @@
 pub mod ask;
+pub mod autorename;
+pub mod down;
 pub mod gender;
 pub mod join;
+pub mod leaderboard;
 pub mod leave;
 pub mod makecustom;
 pub mod ping;
+pub mod rank_remove;
 pub mod reload;
+pub mod up;
