@@ -247,6 +247,52 @@ pub async fn handle_message(
     }
 }
 
+async fn attempt_rejoin(
+    ctx: &serenity::client::Context,
+    guild_id: serenity::model::id::GuildId,
+    channel_id: serenity::model::id::ChannelId,
+    data: &Data,
+) {
+    let manager = match songbird::get(ctx).await {
+        Some(m) => m,
+        None => return,
+    };
+
+    for attempt in 1..=3u32 {
+        let delay = std::time::Duration::from_secs(1 << (attempt - 1));
+        tokio::time::sleep(delay).await;
+
+        match manager.join(guild_id, channel_id).await {
+            Ok(_) => {
+                tracing::info!(guild = %guild_id, channel = %channel_id, attempt, "auto-rejoin succeeded");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(guild = %guild_id, attempt, error = %e, "auto-rejoin failed");
+            }
+        }
+    }
+
+    tracing::error!(guild = %guild_id, "auto-rejoin exhausted all attempts, clearing session");
+    data.state.clear_session(guild_id);
+}
+
+async fn handle_voice_state_update(
+    ctx: &serenity::client::Context,
+    new: &serenity::model::voice::VoiceState,
+    data: &Data,
+) {
+    let bot_id = ctx.cache.current_user().id;
+    if new.user_id == bot_id && new.channel_id.is_none() {
+        if let Some(guild_id) = new.guild_id {
+            if let Some(session) = data.state.get_session(guild_id) {
+                tracing::warn!(guild = %guild_id, "bot disconnected from voice, attempting rejoin");
+                attempt_rejoin(ctx, guild_id, session.channel_id, data).await;
+            }
+        }
+    }
+}
+
 pub async fn event_handler(
     ctx: &serenity::client::Context,
     event: &FullEvent,
@@ -270,6 +316,9 @@ pub async fn event_handler(
                 data,
             )
             .await;
+        }
+        FullEvent::VoiceStateUpdate { new, .. } => {
+            handle_voice_state_update(ctx, new, data).await;
         }
         _ => {}
     }
