@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod gtts;
+pub mod openai;
 pub mod supertonic;
 
 #[async_trait::async_trait]

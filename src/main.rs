@@ -15,6 +15,7 @@ use text::normalizer::Normalizer;
 use tokio::sync::RwLock;
 use tts::engine::MsEdgeEngine;
 use tts::gtts::GttsEngine;
+use tts::openai::OpenAiEngine;
 use tts::supertonic::SupertonicEngine;
 use tts::TtsEngine;
 
@@ -75,6 +76,13 @@ async fn main() -> anyhow::Result<()> {
             })?;
             tracing::info!(server = %st_cfg.server_url, "using Supertonic engine");
             Arc::new(SupertonicEngine::new(st_cfg))
+        }
+        "openai" => {
+            let oa_cfg = config.tts.get_openai_config().ok_or_else(|| {
+                anyhow::anyhow!("tts.openai section required when provider = \"openai\"")
+            })?;
+            tracing::info!(url = %oa_cfg.api_url, model = %oa_cfg.model, "using OpenAI-compatible engine");
+            Arc::new(OpenAiEngine::new(oa_cfg))
         }
         _ => {
             tracing::info!("using MsEdge engine");
