@@ -57,6 +57,7 @@ mod tests {
                 ],
                 supertonic: None,
                 openai: None,
+                vieneu: None,
                 default_gender: "female".to_string(),
                 rate: 0,
                 pitch: 0,
@@ -64,8 +65,8 @@ mod tests {
                 audio_format: "audio-24khz-48kbitrate-mono-mp3".to_string(),
             },
             abbreviations: HashMap::new(),
-            rank: crate::config::RankConfig::default(),
             ai: crate::config::AiConfig::default(),
+            rank: crate::config::RankConfig::default(),
         }
     }
 

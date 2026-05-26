@@ -17,6 +17,7 @@ use tts::engine::MsEdgeEngine;
 use tts::gtts::GttsEngine;
 use tts::openai::OpenAiEngine;
 use tts::supertonic::SupertonicEngine;
+use tts::vieneu::VieneuEngine;
 use tts::TtsEngine;
 
 use serenity::prelude::GatewayIntents;
@@ -83,6 +84,13 @@ async fn main() -> anyhow::Result<()> {
             })?;
             tracing::info!(url = %oa_cfg.api_url, model = %oa_cfg.model, "using OpenAI-compatible engine");
             Arc::new(OpenAiEngine::new(oa_cfg))
+        }
+        "vieneu" => {
+            let vn_cfg = config.tts.get_vieneu_config().ok_or_else(|| {
+                anyhow::anyhow!("tts.vieneu section required when provider = \"vieneu\"")
+            })?;
+            tracing::info!(server = %vn_cfg.server_url, "using VieNeu-TTS engine");
+            Arc::new(VieneuEngine::new(vn_cfg))
         }
         _ => {
             tracing::info!("using MsEdge engine");
