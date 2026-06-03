@@ -9,4 +9,5 @@ pub mod makecustom;
 pub mod ping;
 pub mod reload;
 pub mod remove;
+pub mod rescan;
 pub mod up;

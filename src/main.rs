@@ -115,6 +115,7 @@ async fn main() -> anyhow::Result<()> {
                 commands::remove::remove(),
                 commands::leaderboard::leaderboard(),
                 commands::autorename::autorename(),
+                commands::rescan::rescan(),
             ],
             event_handler: |ctx, event, framework, data| {
                 Box::pin(events::handler::event_handler(ctx, event, framework, data))
