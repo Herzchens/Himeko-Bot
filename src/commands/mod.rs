@@ -1,6 +1,7 @@
 pub mod ask;
 pub mod autorename;
 pub mod down;
+pub mod echo;
 pub mod gender;
 pub mod join;
 pub mod leaderboard;

@@ -116,6 +116,7 @@ async fn main() -> anyhow::Result<()> {
                 commands::leaderboard::leaderboard(),
                 commands::autorename::autorename(),
                 commands::rescan::rescan(),
+                commands::echo::echo(),
             ],
             event_handler: |ctx, event, framework, data| {
                 Box::pin(events::handler::event_handler(ctx, event, framework, data))
@@ -135,6 +136,50 @@ async fn main() -> anyhow::Result<()> {
                 );
                 let config_rwlock = Arc::new(RwLock::new(config_clone.clone()));
 
+                if config_clone.console_chat.enabled {
+                    let http_console = Arc::clone(&ctx.http);
+                    let initial_channel_id = config_clone.console_chat.default_channel_id;
+
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncBufReadExt, BufReader};
+                        let mut reader = BufReader::new(tokio::io::stdin()).lines();
+                        let mut active_channel_id = initial_channel_id;
+
+                        tracing::info!(
+                            default_channel = active_channel_id,
+                            "Console chat listener task started. Type messages to send to Discord. Type /channel <ID> to swap."
+                        );
+
+                        while let Ok(Some(line)) = reader.next_line().await {
+                            let line = line.trim();
+                            if line.is_empty() {
+                                continue;
+                            }
+
+                            if line.starts_with("/channel ") || line.starts_with(":channel ") {
+                                let id_str = line.split_whitespace().nth(1).unwrap_or("");
+                                if let Ok(new_id) = id_str.parse::<u64>() {
+                                    active_channel_id = new_id;
+                                    tracing::info!(new_channel_id = active_channel_id, "Active console chat channel set");
+                                } else {
+                                    tracing::warn!("Invalid channel ID format. Usage: /channel <ID>");
+                                }
+                                continue;
+                            }
+
+                            let chan = serenity::all::ChannelId::new(active_channel_id);
+                            match chan.say(&http_console, line).await {
+                                Ok(_) => {
+                                    tracing::info!(channel = active_channel_id, message = %line, "Sent message from console");
+                                }
+                                Err(e) => {
+                                    tracing::error!(error = %e, channel = active_channel_id, "Failed to send message from console");
+                                }
+                            }
+                        }
+                    });
+                }
+
                 let config_for_task = config_rwlock.clone();
                 let http_for_task = Arc::clone(&ctx.http);
 
@@ -148,12 +193,9 @@ async fn main() -> anyhow::Result<()> {
                             continue;
                         }
 
-                        let channel_id =
-                            serenity::all::ChannelId::new(config.voice_status.channel_id);
+                        let channel_id = serenity::all::ChannelId::new(config.voice_status.channel_id);
                         let steps = &config.voice_status.steps;
-                        let interval = std::time::Duration::from_secs(
-                            config.voice_status.interval_secs.max(10),
-                        );
+                        let interval = std::time::Duration::from_secs(config.voice_status.interval_secs.max(10));
 
                         if channel_id.get() == 0 || steps.is_empty() {
                             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
@@ -161,8 +203,8 @@ async fn main() -> anyhow::Result<()> {
                         }
 
                         let status_text = if config.voice_status.random {
-                            use rand::rng;
                             use rand::seq::IndexedRandom;
+                            use rand::rng;
                             steps.choose(&mut rng()).unwrap_or(&steps[0])
                         } else {
                             if current_index >= steps.len() {
@@ -183,10 +225,7 @@ async fn main() -> anyhow::Result<()> {
                             "status": status_text
                         });
 
-                        match http_for_task
-                            .edit_voice_status(channel_id, &map, None)
-                            .await
-                        {
+                        match http_for_task.edit_voice_status(channel_id, &map, None).await {
                             Ok(_) => {
                                 tracing::info!(
                                     channel_id = channel_id.get(),
@@ -212,11 +251,7 @@ async fn main() -> anyhow::Result<()> {
                     state,
                     normalizer: RwLock::new(normalizer),
                     tts_engine: RwLock::new(tts_engine),
-                    language_detector: lingua::LanguageDetectorBuilder::from_languages(&[
-                        lingua::Language::Vietnamese,
-                        lingua::Language::English,
-                    ])
-                    .build(),
+                    language_detector: lingua::LanguageDetectorBuilder::from_languages(&[lingua::Language::Vietnamese, lingua::Language::English]).build(),
                     rank_db: Arc::clone(&rank_db_setup),
                 };
 
@@ -229,43 +264,26 @@ async fn main() -> anyhow::Result<()> {
                         let mut total_added = 0u32;
 
                         loop {
-                            let members_res: Result<
-                                Vec<serenity::all::Member>,
-                                serenity::all::Error,
-                            > = guild_id.members(&ctx.http, Some(1000), after).await;
+                            let members_res: Result<Vec<serenity::all::Member>, serenity::all::Error> = guild_id.members(&ctx.http, Some(1000), after).await;
                             match members_res {
                                 Ok(members) => {
-                                    if members.is_empty() {
-                                        break;
-                                    }
+                                    if members.is_empty() { break; }
                                     for member in &members {
-                                        if member.user.bot {
-                                            continue;
-                                        }
+                                        if member.user.bot { continue; }
                                         let uid = member.user.id.get().to_string();
-                                        if db.users.contains_key(&uid) {
-                                            continue;
-                                        }
+                                        if db.users.contains_key(&uid) { continue; }
 
-                                        let nick =
-                                            member.nick.as_deref().unwrap_or(&member.user.name);
-                                        if let Some(level) =
-                                            rank::logic::parse_nickname(&config_clone.rank, nick)
-                                        {
-                                            db.users.insert(
-                                                uid,
-                                                rank::db::RankUserData {
-                                                    level,
-                                                    original_name: nick.to_string(),
-                                                },
-                                            );
+                                        let nick = member.nick.as_deref().unwrap_or(&member.user.name);
+                                        if let Some(level) = rank::logic::parse_nickname(&config_clone.rank, nick) {
+                                            db.users.insert(uid, rank::db::RankUserData {
+                                                level,
+                                                original_name: nick.to_string(),
+                                            });
                                             total_added += 1;
                                         }
                                     }
                                     after = members.last().map(|m| m.user.id);
-                                    if members.len() < 1000 {
-                                        break;
-                                    }
+                                    if members.len() < 1000 { break; }
                                 }
                                 Err(e) => {
                                     tracing::error!(error = %e, "Failed to fetch members for scan");
