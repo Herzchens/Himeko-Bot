@@ -129,10 +129,14 @@ async fn main() -> anyhow::Result<()> {
         })
         .setup(move |ctx, _ready, framework| {
             Box::pin(async move {
-                // Register commands globally.
-                // Global commands can take up to an hour to propagate, but this prevents duplicates
-                // and is the standard for production bots.
-                poise::builtins::register_globally(ctx, &framework.options().commands).await?;
+                let guild_id = serenity::all::GuildId::new(config_clone.rank.guild_id);
+                if guild_id.get() != 0 {
+                    poise::builtins::register_in_guild(ctx, &framework.options().commands, guild_id).await?;
+                    tracing::info!(guild_id = guild_id.get(), "Slash commands registered locally in guild (instant update)");
+                } else {
+                    poise::builtins::register_globally(ctx, &framework.options().commands).await?;
+                    tracing::info!("Slash commands registered globally");
+                }
 
                 tracing::info!(
                     commands = framework.options().commands.len(),
