@@ -221,6 +221,7 @@ pub async fn handle_message(
             idx
         };
         println!("[{}] {}: {}", idx + 1, msg.author.name, msg.content);
+        tracing::info!(target: "himeko_bot::console", "[{}] {}: {}", idx + 1, msg.author.name, msg.content);
     }
 
     if handle_ai_mention(ctx, msg, data).await {

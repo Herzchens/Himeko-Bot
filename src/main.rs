@@ -2,6 +2,7 @@ pub mod ai;
 mod commands;
 mod config;
 mod events;
+pub mod logging;
 mod permissions;
 pub mod rank;
 mod state;
@@ -36,15 +37,26 @@ pub struct Data {
 async fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("himeko_bot=debug".parse()?),
-        )
-        .init();
-
     let config = Config::load("config.yml")?;
     let config = Arc::new(config);
+
+    // Setup tracing registry with fmt layer and optional Discord webhook layer
+    use tracing_subscriber::prelude::*;
+    let filter = tracing_subscriber::EnvFilter::from_default_env()
+        .add_directive("himeko_bot=debug".parse()?);
+    let fmt_layer = tracing_subscriber::fmt::layer();
+    let registry = tracing_subscriber::registry().with(filter).with(fmt_layer);
+
+    let _log_task_handle = if !config.logging.webhook_url.is_empty() {
+        let (discord_layer, log_task) =
+            logging::start_discord_logging(config.logging.webhook_url.clone());
+        let registry = registry.with(discord_layer);
+        registry.init();
+        Some(log_task)
+    } else {
+        registry.init();
+        None
+    };
 
     tracing::info!("config loaded — owner_id={}", config.permissions.owner_id);
 

@@ -65,6 +65,7 @@ mod tests {
                 audio_format: "audio-24khz-48kbitrate-mono-mp3".to_string(),
             },
             abbreviations: HashMap::new(),
+            logging: crate::config::LoggingConfig::default(),
             ai: crate::config::AiConfig::default(),
             rank: crate::config::RankConfig::default(),
             voice_status: crate::config::VoiceStatusConfig::default(),
