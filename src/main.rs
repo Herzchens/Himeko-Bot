@@ -408,7 +408,8 @@ async fn main() -> anyhow::Result<()> {
         | GatewayIntents::GUILD_VOICE_STATES
         | GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::GUILD_MEMBERS
-        | GatewayIntents::MESSAGE_CONTENT;
+        | GatewayIntents::MESSAGE_CONTENT
+        | GatewayIntents::DIRECT_MESSAGES;
 
     let mut client = serenity::Client::builder(&config.bot.token, intents)
         .framework(framework)
