@@ -389,111 +389,150 @@ pub async fn handle_message(
         return;
     };
 
+    let Some(ticket) = data.tts_scheduler.try_admit(guild_id, session.generation) else {
+        tracing::warn!(
+            guild = %guild_id,
+            user = %msg.author.id,
+            generation = session.generation,
+            "TTS admission limit reached; dropping message to preserve bounded latency"
+        );
+        return;
+    };
+    let sequence = ticket.sequence();
+
     let manager = match songbird::get(ctx).await {
-        Some(m) => m,
+        Some(manager) => manager,
         None => {
             tracing::error!("songbird not registered — check Client::register_songbird()");
+            if let Some(mut emission) = ticket.complete(None).await {
+                while emission.next_ready().await.is_some() {}
+            }
             return;
         }
     };
 
-    if manager.get(guild_id).is_none() {
-        return;
-    }
+    let audio_outcome: Option<Vec<Vec<u8>>> = async {
+        manager.get(guild_id)?;
 
-    let filtered = text::prepare_for_tts(ctx, msg).await;
-    if filtered.is_empty() {
-        return;
-    }
+        let filtered = text::prepare_for_tts(ctx, msg).await;
+        if filtered.is_empty() {
+            return None;
+        }
 
-    let is_english = detect_language(
-        &filtered.trim().to_lowercase(),
-        &filtered,
-        &data.language_detector,
-    );
-    let normalizer = data.normalizer.read().await.clone();
-    let processed = normalizer.expand_for_language(&filtered, is_english);
-    if processed.is_empty() {
-        return;
-    }
+        let is_english = detect_language(
+            &filtered.trim().to_lowercase(),
+            &filtered,
+            &data.language_detector,
+        );
+        let normalizer = data.normalizer.read().await.clone();
+        let processed = normalizer.expand_for_language(&filtered, is_english);
+        if processed.is_empty() {
+            return None;
+        }
 
-    let logical_chunks = crate::tts::chunking::split_soft_chars(&processed, config.tts.max_chars);
-    if logical_chunks.is_empty() {
-        return;
-    }
+        let logical_chunks =
+            crate::tts::chunking::split_soft_chars(&processed, config.tts.max_chars);
+        if logical_chunks.is_empty() {
+            return None;
+        }
 
-    let is_female = data.state.is_female(msg.author.id);
-    let voice = select_voice(&config, is_english, is_female);
-    let tts_engine = data.tts_engine.read().await.clone();
+        let is_female = data.state.is_female(msg.author.id);
+        let voice = select_voice(&config, is_english, is_female);
+        let tts_engine = data.tts_engine.read().await.clone();
+        let synthesis_permit = ticket.acquire_synthesis(&data.tts_scheduler).await?;
 
-    let start_time = std::time::Instant::now();
-    let mut audio_chunks = Vec::new();
-    for chunk in &logical_chunks {
-        match tts_engine.synthesize_chunks(chunk, &voice).await {
-            Ok(chunks) if !chunks.is_empty() && chunks.iter().all(|bytes| !bytes.is_empty()) => {
-                audio_chunks.extend(chunks);
-            }
-            Ok(_) => {
-                tracing::warn!(
-                    guild = %guild_id,
-                    user = %msg.author.id,
-                    "TTS engine returned empty audio chunks"
-                );
-                return;
-            }
-            Err(error) => {
-                tracing::warn!(
-                    guild = %guild_id,
-                    user = %msg.author.id,
-                    error = %error,
-                    "TTS synthesis failed"
-                );
-                return;
+        let start_time = std::time::Instant::now();
+        let mut audio_chunks = Vec::new();
+        for chunk in &logical_chunks {
+            match tts_engine.synthesize_chunks(chunk, &voice).await {
+                Ok(chunks)
+                    if !chunks.is_empty() && chunks.iter().all(|bytes| !bytes.is_empty()) =>
+                {
+                    audio_chunks.extend(chunks);
+                }
+                Ok(_) => {
+                    tracing::warn!(
+                        guild = %guild_id,
+                        user = %msg.author.id,
+                        sequence,
+                        "TTS engine returned empty audio chunks"
+                    );
+                    return None;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        guild = %guild_id,
+                        user = %msg.author.id,
+                        sequence,
+                        error = %error,
+                        "TTS synthesis failed"
+                    );
+                    return None;
+                }
             }
         }
-    }
-    let elapsed_ms = start_time.elapsed().as_millis();
+        drop(synthesis_permit);
 
-    if !data.state.is_current_session(guild_id, session.generation) {
+        if !data.state.is_current_session(guild_id, session.generation) {
+            tracing::debug!(
+                guild = %guild_id,
+                generation = session.generation,
+                sequence,
+                "discarding TTS synthesized for a stale voice session"
+            );
+            return None;
+        }
+
+        let total_audio_bytes: usize = audio_chunks.iter().map(Vec::len).sum();
+        let log_voice = resolve_log_voice(&config, &voice);
+        tracing::info!(
+            guild = %guild_id,
+            user = %msg.author.id,
+            provider = %config.tts.provider,
+            chars = processed.chars().count(),
+            logical_chunks = logical_chunks.len(),
+            audio_chunks = audio_chunks.len(),
+            sequence,
+            voice = %log_voice,
+            audio_bytes = total_audio_bytes,
+            elapsed_ms = start_time.elapsed().as_millis(),
+            "TTS synthesized"
+        );
+        Some(audio_chunks)
+    }
+    .await;
+
+    let Some(mut emission) = ticket.complete(audio_outcome).await else {
+        return;
+    };
+
+    while let Some(ready) = emission.next_ready().await {
         tracing::debug!(
             guild = %guild_id,
             generation = session.generation,
-            "discarding TTS synthesized for a stale voice session"
+            sequence = ready.sequence,
+            chunks = ready.audio_chunks.len(),
+            "emitting synthesized TTS in admission order"
         );
-        return;
-    }
 
-    let total_audio_bytes: usize = audio_chunks.iter().map(Vec::len).sum();
-    let log_voice = resolve_log_voice(&config, &voice);
-    tracing::info!(
-        guild = %guild_id,
-        user = %msg.author.id,
-        provider = %config.tts.provider,
-        chars = processed.chars().count(),
-        logical_chunks = logical_chunks.len(),
-        audio_chunks = audio_chunks.len(),
-        voice = %log_voice,
-        audio_bytes = total_audio_bytes,
-        elapsed_ms = elapsed_ms,
-        "TTS synthesized"
-    );
+        for audio_bytes in ready.audio_chunks {
+            let Some(playback_permit) = emission.acquire_playback().await else {
+                return;
+            };
 
-    let queue_lock = data.state.get_queue_lock(guild_id);
-    let _guard = queue_lock.lock().await;
-    if !data.state.is_current_session(guild_id, session.generation) {
-        tracing::debug!(
-            guild = %guild_id,
-            generation = session.generation,
-            "discarding TTS enqueue for a stale voice session"
-        );
-        return;
-    }
+            let queue_lock = data.state.get_queue_lock(guild_id);
+            let _operation = queue_lock.lock().await;
+            if !data.state.is_current_session(guild_id, session.generation) {
+                return;
+            }
 
-    if let Some(handler_lock) = manager.get(guild_id) {
-        let mut handler = handler_lock.lock().await;
-        for audio_bytes in audio_chunks {
-            let input = songbird::input::Input::from(audio_bytes);
-            handler.enqueue_input(input).await;
+            let Some(handler_lock) = manager.get(guild_id) else {
+                return;
+            };
+            let track =
+                crate::tts::scheduler::track_with_playback_permit(audio_bytes, playback_permit);
+            let mut handler = handler_lock.lock().await;
+            handler.enqueue(track).await;
         }
     }
 }
@@ -582,8 +621,15 @@ async fn attempt_rejoin(
         }
     }
 
-    data.state
+    let cleared = data
+        .state
         .clear_session_if_generation(guild_id, session.generation);
+    drop(_operation);
+    if cleared {
+        data.tts_scheduler
+            .cancel_generation(guild_id, session.generation)
+            .await;
+    }
 }
 
 async fn handle_voice_state_update(

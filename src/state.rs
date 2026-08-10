@@ -2,7 +2,7 @@ use dashmap::{mapref::entry::Entry, DashMap};
 use serenity::model::id::{ChannelId, GuildId, UserId};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    Arc,
+    Arc, Weak,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,7 +16,7 @@ pub struct VoiceSession {
 pub struct BotState {
     sessions: Arc<DashMap<GuildId, VoiceSession>>,
     gender: Arc<DashMap<UserId, bool>>,
-    queue_locks: Arc<DashMap<GuildId, Arc<tokio::sync::Mutex<()>>>>,
+    queue_locks: Arc<DashMap<GuildId, Weak<tokio::sync::Mutex<()>>>>,
     next_generation: Arc<AtomicU64>,
     default_female: Arc<AtomicBool>,
     pub active_console_channel: Arc<AtomicU64>,
@@ -105,10 +105,24 @@ impl BotState {
     }
 
     pub fn get_queue_lock(&self, guild_id: GuildId) -> Arc<tokio::sync::Mutex<()>> {
-        self.queue_locks
-            .entry(guild_id)
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        self.queue_locks.retain(|_, weak| weak.strong_count() > 0);
+
+        match self.queue_locks.entry(guild_id) {
+            Entry::Occupied(mut entry) => {
+                if let Some(lock) = entry.get().upgrade() {
+                    lock
+                } else {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    entry.insert(Arc::downgrade(&lock));
+                    lock
+                }
+            }
+            Entry::Vacant(entry) => {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                entry.insert(Arc::downgrade(&lock));
+                lock
+            }
+        }
     }
 }
 
@@ -136,6 +150,25 @@ mod tests {
         assert!(state.is_female(user));
         state.set_default_female(false);
         assert!(!state.is_female(user));
+    }
+
+    #[test]
+    fn queue_operation_lock_is_shared_only_while_live() {
+        let state = BotState::default();
+        let guild = GuildId::new(1);
+        let first = state.get_queue_lock(guild);
+        let weak = Arc::downgrade(&first);
+        let second = state.get_queue_lock(guild);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(state.queue_locks.len(), 1);
+
+        drop(second);
+        drop(first);
+        assert!(weak.upgrade().is_none());
+
+        let replacement = state.get_queue_lock(guild);
+        assert_eq!(state.queue_locks.len(), 1);
+        assert_eq!(Arc::strong_count(&replacement), 1);
     }
 
     #[test]

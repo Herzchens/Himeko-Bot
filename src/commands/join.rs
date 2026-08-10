@@ -59,6 +59,8 @@ pub async fn join(ctx: Context<'_>) -> Result<(), Error> {
     let _operation = queue_lock.lock().await;
 
     let existing_session = state.get_session(guild_id);
+    let old_generation = existing_session.as_ref().map(|session| session.generation);
+    let mut joined_new_session = false;
     if let Some(session) = &existing_session {
         if !level.can_control_session(ctx.author().id.get(), session.owner.get()) {
             ctx.send(
@@ -93,6 +95,7 @@ pub async fn join(ctx: Context<'_>) -> Result<(), Error> {
     match manager.join(guild_id, channel_id).await {
         Ok(_) => {
             let session = state.begin_session(guild_id, ctx.author().id, channel_id);
+            joined_new_session = true;
             tracing::info!(
                 guild = %guild_id,
                 channel = %channel_id,
@@ -133,6 +136,16 @@ pub async fn join(ctx: Context<'_>) -> Result<(), Error> {
                     .ephemeral(true),
             )
             .await?;
+        }
+    }
+
+    drop(_operation);
+    if joined_new_session {
+        if let Some(generation) = old_generation {
+            ctx.data()
+                .tts_scheduler
+                .cancel_generation(guild_id, generation)
+                .await;
         }
     }
 

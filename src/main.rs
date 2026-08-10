@@ -30,6 +30,7 @@ pub struct Data {
     pub state: BotState,
     pub normalizer: RwLock<Arc<Normalizer>>,
     pub tts_engine: RwLock<Arc<dyn TtsEngine>>,
+    pub tts_scheduler: Arc<tts::scheduler::TtsScheduler>,
     pub language_detector: lingua::LanguageDetector,
     pub rank_db: Arc<tokio::sync::RwLock<rank::db::RankDatabase>>,
 }
@@ -367,6 +368,7 @@ async fn main() -> anyhow::Result<()> {
                     state,
                     normalizer: RwLock::new(normalizer),
                     tts_engine: RwLock::new(tts_engine),
+                    tts_scheduler: Arc::new(tts::scheduler::TtsScheduler::default()),
                     language_detector: lingua::LanguageDetectorBuilder::from_languages(&[lingua::Language::Vietnamese, lingua::Language::English]).build(),
                     rank_db: Arc::clone(&rank_db_setup),
                 };

@@ -2,6 +2,7 @@ pub mod chunking;
 pub mod engine;
 pub mod gtts;
 pub mod openai;
+pub mod scheduler;
 pub mod supertonic;
 pub mod vieneu;
 

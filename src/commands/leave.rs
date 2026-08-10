@@ -82,7 +82,14 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), Error> {
         );
     }
 
-    state.clear_session_if_generation(guild_id, session.generation);
+    let cleared = state.clear_session_if_generation(guild_id, session.generation);
+    drop(_operation);
+    if cleared {
+        ctx.data()
+            .tts_scheduler
+            .cancel_generation(guild_id, session.generation)
+            .await;
+    }
     tracing::info!(
         guild = %guild_id,
         generation = session.generation,
