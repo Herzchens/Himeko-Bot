@@ -387,8 +387,71 @@ impl Config {
         if self.permissions.owner_id == 0 {
             anyhow::bail!("permissions.owner_id must be set");
         }
-        if self.rank.enabled && self.rank.ranks.is_empty() {
-            anyhow::bail!("rank.ranks cannot be empty if rank system is enabled");
+        if !matches!(
+            self.tts.provider.as_str(),
+            "msedge" | "gtts" | "supertonic" | "openai" | "vieneu"
+        ) {
+            anyhow::bail!("unsupported tts.provider: {}", self.tts.provider);
+        }
+        if !matches!(self.tts.default_gender.as_str(), "female" | "male") {
+            anyhow::bail!("tts.default_gender must be either 'female' or 'male'");
+        }
+        match self.tts.provider.as_str() {
+            "supertonic" if self.tts.get_supertonic_config().is_none() => {
+                anyhow::bail!("tts.supertonic must be configured when provider is 'supertonic'");
+            }
+            "openai" if self.tts.get_openai_config().is_none() => {
+                anyhow::bail!("tts.openai must be configured when provider is 'openai'");
+            }
+            "vieneu" if self.tts.get_vieneu_config().is_none() => {
+                anyhow::bail!("tts.vieneu must be configured when provider is 'vieneu'");
+            }
+            _ => {}
+        }
+        if self.ai.enabled && !matches!(self.ai.provider.as_str(), "gemini" | "groq") {
+            anyhow::bail!("unsupported ai.provider: {}", self.ai.provider);
+        }
+        if self.rank.enabled {
+            if self.rank.guild_id == 0 {
+                anyhow::bail!("rank.guild_id must be set when rank system is enabled");
+            }
+            if self.rank.target_role_id == 0 {
+                anyhow::bail!("rank.target_role_id must be set when rank system is enabled");
+            }
+            if self.rank.leaderboard_channel_id == 0 {
+                anyhow::bail!(
+                    "rank.leaderboard_channel_id must be set when rank system is enabled"
+                );
+            }
+            if self.rank.ranks.is_empty() {
+                anyhow::bail!("rank.ranks cannot be empty if rank system is enabled");
+            }
+            if self.rank.stars_per_rank == 0 {
+                anyhow::bail!("rank.stars_per_rank must be greater than zero");
+            }
+            let max_level = self
+                .rank
+                .ranks
+                .len()
+                .checked_mul(self.rank.stars_per_rank as usize)
+                .ok_or_else(|| anyhow::anyhow!("rank level count overflow"))?;
+            if max_level > u8::MAX as usize {
+                anyhow::bail!(
+                    "rank configuration supports at most {} total levels",
+                    u8::MAX
+                );
+            }
+        }
+        if self.voice_status.enabled {
+            if self.voice_status.channel_id == 0 {
+                anyhow::bail!("voice_status.channel_id must be set when voice status is enabled");
+            }
+            if self.voice_status.interval_secs == 0 {
+                anyhow::bail!("voice_status.interval_secs must be greater than zero");
+            }
+            if self.voice_status.steps.is_empty() {
+                anyhow::bail!("voice_status.steps cannot be empty when voice status is enabled");
+            }
         }
         Ok(())
     }
@@ -420,16 +483,24 @@ fn default_ranks() -> Vec<String> {
 
 impl RankConfig {
     pub fn max_level(&self) -> u8 {
-        (self.ranks.len() as u8) * self.stars_per_rank
+        self.ranks
+            .len()
+            .checked_mul(self.stars_per_rank as usize)
+            .and_then(|value| u8::try_from(value).ok())
+            .unwrap_or(u8::MAX)
     }
 
     pub fn level_to_display(&self, level: u8) -> anyhow::Result<(&str, u8)> {
-        if level == 0 || level > self.max_level() {
+        if self.stars_per_rank == 0 || level == 0 || level > self.max_level() {
             anyhow::bail!("level {level} is out of bounds");
         }
         let rank_idx = (level - 1) / self.stars_per_rank;
         let stars = (level - 1) % self.stars_per_rank + 1;
-        Ok((&self.ranks[rank_idx as usize], stars))
+        let rank = self
+            .ranks
+            .get(rank_idx as usize)
+            .ok_or_else(|| anyhow::anyhow!("rank index {rank_idx} is out of bounds"))?;
+        Ok((rank, stars))
     }
 }
 
@@ -465,4 +536,110 @@ pub struct LoggingConfig {
     pub webhook_url: String,
     #[serde(default)]
     pub control_channel_id: u64,
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    fn valid_config() -> Config {
+        serde_yaml::from_str(
+            r#"
+bot:
+  token: test-token
+  application_id: 1
+permissions:
+  owner_id: 1
+tts:
+  provider: msedge
+  msedge: []
+"#,
+        )
+        .expect("test config must parse")
+    }
+
+    #[test]
+    fn valid_minimal_config_passes_validation() {
+        valid_config().validate().expect("valid config must pass");
+    }
+
+    #[test]
+    fn rejects_unknown_tts_provider() {
+        let mut config = valid_config();
+        config.tts.provider = "msedeg".to_string();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_default_gender() {
+        let mut config = valid_config();
+        config.tts.default_gender = "other".to_string();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_enabled_ai_provider() {
+        let mut config = valid_config();
+        config.ai.enabled = true;
+        config.ai.provider = "unknown".to_string();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_zero_rank_ids_and_zero_stars() {
+        let mut config = valid_config();
+        config.rank.enabled = true;
+        config.rank.ranks = vec!["RANK".to_string()];
+        assert!(config.validate().is_err());
+
+        config.rank.guild_id = 1;
+        config.rank.target_role_id = 2;
+        config.rank.leaderboard_channel_id = 3;
+        config.rank.stars_per_rank = 0;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_rank_level_count_above_u8_capacity() {
+        let mut config = valid_config();
+        config.rank.enabled = true;
+        config.rank.guild_id = 1;
+        config.rank.target_role_id = 2;
+        config.rank.leaderboard_channel_id = 3;
+        config.rank.stars_per_rank = 3;
+        config.rank.ranks = (0..86).map(|index| format!("RANK {index}")).collect();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn invalid_rank_math_never_panics_or_wraps() {
+        let rank = RankConfig {
+            enabled: true,
+            guild_id: 1,
+            target_role_id: 2,
+            leaderboard_channel_id: 3,
+            stars_per_rank: 3,
+            ranks: (0..100).map(|index| format!("RANK {index}")).collect(),
+        };
+        assert_eq!(rank.max_level(), u8::MAX);
+
+        let zero_stars = RankConfig {
+            stars_per_rank: 0,
+            ranks: vec!["RANK".to_string()],
+            ..RankConfig::default()
+        };
+        assert!(zero_stars.level_to_display(1).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_enabled_voice_status() {
+        let mut config = valid_config();
+        config.voice_status.enabled = true;
+        config.voice_status.steps = vec!["ready".to_string()];
+        assert!(config.validate().is_err());
+
+        config.voice_status.channel_id = 1;
+        config.voice_status.interval_secs = 0;
+        assert!(config.validate().is_err());
+    }
 }

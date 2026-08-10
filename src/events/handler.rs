@@ -218,7 +218,7 @@ async fn handle_owner_dm(
 
     if content.starts_with("/channel ") || content.starts_with(":channel ") {
         let id_str = content.split_whitespace().nth(1).unwrap_or("");
-        if let Ok(new_id) = id_str.parse::<u64>() {
+        if let Some(new_id) = id_str.parse::<u64>().ok().filter(|id| *id != 0) {
             data.state
                 .active_console_channel
                 .store(new_id, std::sync::atomic::Ordering::SeqCst);

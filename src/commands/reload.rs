@@ -43,10 +43,13 @@ fn create_engine(config: &Config) -> Result<Arc<dyn TtsEngine>, String> {
             }
             None => Err("Config thiếu section [tts.vieneu] khi provider = \"vieneu\"".to_string()),
         },
-        _ => {
+        "msedge" => {
             tracing::info!("using MsEdge engine");
             Ok(Arc::new(MsEdgeEngine::new(config.tts.clone())))
         }
+        other => Err(format!(
+            "Unsupported TTS provider after validation: {other}"
+        )),
     }
 }
 

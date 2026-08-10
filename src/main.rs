@@ -60,9 +60,9 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("config loaded — owner_id={}", config.permissions.owner_id);
 
-    let rank_db = Arc::new(tokio::sync::RwLock::new(
-        rank::db::RankDatabase::load("database.yml").unwrap_or_default(),
-    ));
+    let rank_db = Arc::new(tokio::sync::RwLock::new(rank::db::RankDatabase::load(
+        "database.yml",
+    )?));
 
     let state = BotState::default();
     state.active_console_channel.store(
@@ -108,10 +108,11 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(server = %vn_cfg.server_url, "using VieNeu-TTS engine");
             Arc::new(VieneuEngine::new(vn_cfg))
         }
-        _ => {
+        "msedge" => {
             tracing::info!("using MsEdge engine");
             Arc::new(MsEdgeEngine::new(config.tts.clone()))
         }
+        other => anyhow::bail!("unsupported tts provider after validation: {other}"),
     };
 
     let config_clone = Arc::clone(&config);
@@ -141,8 +142,8 @@ async fn main() -> anyhow::Result<()> {
         })
         .setup(move |ctx, _ready, framework| {
             Box::pin(async move {
-                let guild_id = serenity::all::GuildId::new(config_clone.rank.guild_id);
-                if guild_id.get() != 0 {
+                if config_clone.rank.guild_id != 0 {
+                    let guild_id = serenity::all::GuildId::new(config_clone.rank.guild_id);
                     poise::builtins::register_in_guild(ctx, &framework.options().commands, guild_id).await?;
                     tracing::info!(guild_id = guild_id.get(), "Slash commands registered locally in guild (instant update)");
                 } else {
@@ -164,10 +165,8 @@ async fn main() -> anyhow::Result<()> {
                     tokio::spawn(async move {
                         use tokio::io::{AsyncBufReadExt, BufReader};
                         let mut reader = BufReader::new(tokio::io::stdin()).lines();
-                        let mut active_channel_id = initial_channel_id;
-
                         tracing::info!(
-                            default_channel = active_channel_id,
+                            default_channel = initial_channel_id,
                             "Console chat listener task started. Type messages to send to Discord. Type /channel <ID> to swap."
                         );
 
@@ -179,10 +178,9 @@ async fn main() -> anyhow::Result<()> {
 
                             if line.starts_with("/channel ") || line.starts_with(":channel ") {
                                 let id_str = line.split_whitespace().nth(1).unwrap_or("");
-                                if let Ok(new_id) = id_str.parse::<u64>() {
-                                    active_channel_id = new_id;
+                                if let Some(new_id) = id_str.parse::<u64>().ok().filter(|id| *id != 0) {
                                     state_clone.active_console_channel.store(new_id, std::sync::atomic::Ordering::SeqCst);
-                                    tracing::info!(new_channel_id = active_channel_id, "Active console chat channel set");
+                                    tracing::info!(new_channel_id = new_id, "Active console chat channel set");
                                 } else {
                                     tracing::warn!("Invalid channel ID format. Usage: /channel <ID>");
                                 }
@@ -203,6 +201,11 @@ async fn main() -> anyhow::Result<()> {
                                             };
                                             if let Some(msg_id) = msg_id_opt {
                                                 let reply_text = parts[2..].join(" ");
+                                                let active_channel_id = state_clone.active_console_channel.load(std::sync::atomic::Ordering::SeqCst);
+                                                if active_channel_id == 0 {
+                                                    tracing::warn!("No active console channel selected");
+                                                    continue;
+                                                }
                                                 let chan = serenity::all::ChannelId::new(active_channel_id);
                                                 let msg_ref = serenity::all::CreateMessage::new()
                                                     .content(&reply_text)
@@ -224,6 +227,11 @@ async fn main() -> anyhow::Result<()> {
                                 continue;
                             }
 
+                            let active_channel_id = state_clone.active_console_channel.load(std::sync::atomic::Ordering::SeqCst);
+                            if active_channel_id == 0 {
+                                tracing::warn!("No active console channel selected");
+                                continue;
+                            }
                             let chan = serenity::all::ChannelId::new(active_channel_id);
                             match chan.say(&http_console, line).await {
                                 Ok(_) => {
@@ -252,14 +260,14 @@ async fn main() -> anyhow::Result<()> {
                             continue;
                         }
 
-                        let channel_id = serenity::all::ChannelId::new(config.voice_status.channel_id);
                         let steps = &config.voice_status.steps;
                         let interval = std::time::Duration::from_secs(config.voice_status.interval_secs.max(10));
 
-                        if channel_id.get() == 0 || steps.is_empty() {
+                        if config.voice_status.channel_id == 0 || steps.is_empty() {
                             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                             continue;
                         }
+                        let channel_id = serenity::all::ChannelId::new(config.voice_status.channel_id);
 
                         // Check member count in target voice channel (excluding bots)
                         let mut member_count = 0;
@@ -294,8 +302,14 @@ async fn main() -> anyhow::Result<()> {
                                 let map = serde_json::json!({
                                     "status": ""
                                 });
-                                let _ = http_for_task.edit_voice_status(channel_id, &map, None).await;
-                                was_empty = Some(true);
+                                match http_for_task.edit_voice_status(channel_id, &map, None).await {
+                                    Ok(_) => was_empty = Some(true),
+                                    Err(error) => tracing::warn!(
+                                        %error,
+                                        channel_id = channel_id.get(),
+                                        "Failed to clear voice channel status; will retry"
+                                    ),
+                                }
                             }
                             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                             continue;

@@ -1,6 +1,6 @@
 use super::TtsEngine;
 use crate::config::TtsConfig;
-use msedge_tts::tts::client::connect_async;
+use msedge_tts::tts::client::tokio_runtime::connect_async;
 use msedge_tts::tts::SpeechConfig;
 
 pub struct MsEdgeEngine {
