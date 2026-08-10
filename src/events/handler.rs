@@ -691,6 +691,63 @@ pub async fn event_handler(
             )
             .await;
         }
+        FullEvent::GuildMemberRemoval { guild_id, user, .. } => {
+            let rank_enabled_here = {
+                let config = data.config.read().await;
+                config.rank.guild_config(guild_id.get()).is_some()
+            };
+            if rank_enabled_here {
+                if let Err(error) = crate::rank::service::remove_departed_user(
+                    &data.rank_store,
+                    guild_id.get(),
+                    user.id.get(),
+                )
+                .await
+                {
+                    tracing::error!(
+                        guild = %guild_id,
+                        user = %user.id,
+                        %error,
+                        "failed to remove departed user from guild rank database"
+                    );
+                }
+            }
+        }
+        FullEvent::GuildDelete { incomplete, .. } => {
+            if !incomplete.unavailable {
+                let guild_id = incomplete.id;
+                let old_session = data.state.get_session(guild_id);
+                if let Some(session) = old_session {
+                    let queue_lock = data.state.get_queue_lock(guild_id);
+                    let operation = queue_lock.lock().await;
+                    let cleared = data
+                        .state
+                        .clear_session_if_generation(guild_id, session.generation);
+                    drop(operation);
+                    if cleared {
+                        data.tts_scheduler
+                            .cancel_generation(guild_id, session.generation)
+                            .await;
+                    }
+                }
+
+                if let Some(manager) = songbird::get(ctx).await {
+                    if let Some(handler_lock) = manager.get(guild_id) {
+                        let handler = handler_lock.lock().await;
+                        handler.queue().stop();
+                    }
+                    if let Err(error) = manager.remove(guild_id).await {
+                        tracing::warn!(
+                            guild = %guild_id,
+                            %error,
+                            "failed to release Songbird call after permanent guild removal"
+                        );
+                    }
+                }
+                data.rank_store.clear_runtime_guild(guild_id.get());
+                tracing::info!(guild = %guild_id, "cleaned runtime state after permanent guild removal");
+            }
+        }
         FullEvent::VoiceStateUpdate { new, .. } => {
             handle_voice_state_update(ctx, new, data).await;
         }

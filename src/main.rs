@@ -32,7 +32,7 @@ pub struct Data {
     pub tts_engine: RwLock<Arc<dyn TtsEngine>>,
     pub tts_scheduler: Arc<tts::scheduler::TtsScheduler>,
     pub language_detector: lingua::LanguageDetector,
-    pub rank_db: Arc<tokio::sync::RwLock<rank::db::RankDatabase>>,
+    pub rank_store: Arc<rank::db::RankStore>,
 }
 
 #[tokio::main]
@@ -62,9 +62,10 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("config loaded — owner_id={}", config.permissions.owner_id);
 
-    let rank_db = Arc::new(tokio::sync::RwLock::new(rank::db::RankDatabase::load(
+    let rank_store = Arc::new(rank::db::RankStore::open(
         "database.yml",
-    )?));
+        config.rank.legacy_guild_id(),
+    )?);
 
     let default_female = config.tts.default_gender == "female";
     let state = BotState::new(default_female);
@@ -118,7 +119,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let config_clone = Arc::clone(&config);
-    let rank_db_setup = Arc::clone(&rank_db);
+    let rank_store_setup = Arc::clone(&rank_store);
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
             commands: vec![
@@ -144,19 +145,26 @@ async fn main() -> anyhow::Result<()> {
         })
         .setup(move |ctx, _ready, framework| {
             Box::pin(async move {
-                if config_clone.rank.guild_id != 0 {
-                    let guild_id = serenity::all::GuildId::new(config_clone.rank.guild_id);
-                    poise::builtins::register_in_guild(ctx, &framework.options().commands, guild_id).await?;
-                    tracing::info!(guild_id = guild_id.get(), "Slash commands registered locally in guild (instant update)");
-                } else {
-                    poise::builtins::register_globally(ctx, &framework.options().commands).await?;
-                    tracing::info!("Slash commands registered globally");
-                }
-
+                poise::builtins::register_globally(ctx, &framework.options().commands).await?;
                 tracing::info!(
                     commands = framework.options().commands.len(),
-                    "slash commands registered in guilds (instant update)"
+                    "slash commands registered globally"
                 );
+
+                // PR #9 switched the application to one guild-scoped command set. Global and
+                // guild application command scopes coexist, so clear old guild-local definitions
+                // after the global set is installed. Failure in one guild is observable but does
+                // not make the bot unavailable everywhere else.
+                for guild_id in ctx.cache.guilds() {
+                    if let Err(error) = guild_id.set_commands(&ctx.http, Vec::new()).await {
+                        tracing::warn!(
+                            guild = %guild_id,
+                            %error,
+                            "failed to clear stale guild-scoped application commands"
+                        );
+                    }
+                }
+
                 let config_rwlock = Arc::new(RwLock::new(config_clone.clone()));
 
                 if config_clone.console_chat.enabled {
@@ -370,49 +378,40 @@ async fn main() -> anyhow::Result<()> {
                     tts_engine: RwLock::new(tts_engine),
                     tts_scheduler: Arc::new(tts::scheduler::TtsScheduler::default()),
                     language_detector: lingua::LanguageDetectorBuilder::from_languages(&[lingua::Language::Vietnamese, lingua::Language::English]).build(),
-                    rank_db: Arc::clone(&rank_db_setup),
+                    rank_store: Arc::clone(&rank_store_setup),
                 };
 
                 if config_clone.rank.enabled {
-                    let mut db = rank_db_setup.write().await;
-                    if !db.initialized {
-                        tracing::info!("first-run: scanning guild members...");
-                        let guild_id = serenity::all::GuildId::new(config_clone.rank.guild_id);
-                        let mut after: Option<serenity::all::UserId> = None;
-                        let mut total_added = 0u32;
-
-                        loop {
-                            let members_res: Result<Vec<serenity::all::Member>, serenity::all::Error> = guild_id.members(&ctx.http, Some(1000), after).await;
-                            match members_res {
-                                Ok(members) => {
-                                    if members.is_empty() { break; }
-                                    for member in &members {
-                                        if member.user.bot { continue; }
-                                        let uid = member.user.id.get().to_string();
-                                        if db.users.contains_key(&uid) { continue; }
-
-                                        let nick = member.nick.as_deref().unwrap_or(&member.user.name);
-                                        if let Some(level) = rank::logic::parse_nickname(&config_clone.rank, nick) {
-                                            db.users.insert(uid, rank::db::RankUserData {
-                                                level,
-                                                original_name: nick.to_string(),
-                                            });
-                                            total_added += 1;
-                                        }
-                                    }
-                                    after = members.last().map(|m| m.user.id);
-                                    if members.len() < 1000 { break; }
-                                }
-                                Err(e) => {
-                                    tracing::error!(error = %e, "Failed to fetch members for scan");
-                                    break;
-                                }
-                            }
+                    let remote = rank::service::SerenityRankRemote::new(
+                        ctx.http.as_ref(),
+                        ctx.cache.current_user().id,
+                    );
+                    for (guild_id, rank_config) in config_clone.rank.configured_guilds()? {
+                        match rank::service::initialize_if_needed(
+                            &rank_store_setup,
+                            &rank_config,
+                            guild_id,
+                            &remote,
+                        )
+                        .await
+                        {
+                            Ok(Some(report)) => tracing::info!(
+                                guild_id,
+                                added = report.added,
+                                updated = report.updated,
+                                removed = report.removed,
+                                "first-run rank scan complete"
+                            ),
+                            Ok(None) => tracing::debug!(
+                                guild_id,
+                                "rank guild already initialized"
+                            ),
+                            Err(error) => tracing::error!(
+                                guild_id,
+                                %error,
+                                "first-run rank scan failed; guild remains uninitialized"
+                            ),
                         }
-
-                        db.initialized = true;
-                        let _ = db.save("database.yml");
-                        tracing::info!(added = total_added, "first-run scan complete");
                     }
                 }
 
@@ -435,37 +434,54 @@ async fn main() -> anyhow::Result<()> {
         .unwrap();
 
     let config_scheduler = config.clone();
-    let rank_db_scheduler = Arc::clone(&rank_db);
+    let rank_store_scheduler = Arc::clone(&rank_store);
     let http_scheduler = Arc::clone(&client.http);
 
     tokio::spawn(async move {
         use tokio_cron_scheduler::{Job, JobScheduler};
         if config_scheduler.rank.enabled {
-            let sched = JobScheduler::new().await.unwrap();
+            let sched = match JobScheduler::new().await {
+                Ok(scheduler) => scheduler,
+                Err(error) => {
+                    tracing::error!(%error, "failed to create rank cron scheduler");
+                    return;
+                }
+            };
             let cron_expr = "0 0 9 15 * *";
-            let db_clone = Arc::clone(&rank_db_scheduler);
-            let cfg_clone = config_scheduler.clone();
-            let http_clone = Arc::clone(&http_scheduler);
+            let store = Arc::clone(&rank_store_scheduler);
+            let cfg = config_scheduler.clone();
+            let http = Arc::clone(&http_scheduler);
 
-            let job = Job::new_async_tz(
+            let job = match Job::new_async_tz(
                 cron_expr,
                 chrono_tz::Asia::Ho_Chi_Minh,
                 move |_uuid, _lock| {
-                    let db = Arc::clone(&db_clone);
-                    let cfg = cfg_clone.clone();
-                    let http = Arc::clone(&http_clone);
+                    let store = Arc::clone(&store);
+                    let cfg = cfg.clone();
+                    let http = Arc::clone(&http);
                     Box::pin(async move {
-                        if let Err(e) = run_monthly_ping(&db, &cfg.rank, &http).await {
-                            tracing::error!(error = %e, "monthly top3 ping failed");
+                        if let Err(error) = run_monthly_ping(&store, &cfg.rank, &http).await {
+                            tracing::error!(%error, "monthly rank ping failed");
                         }
                     })
                 },
-            )
-            .unwrap();
+            ) {
+                Ok(job) => job,
+                Err(error) => {
+                    tracing::error!(%error, "failed to construct rank cron job");
+                    return;
+                }
+            };
 
-            sched.add(job).await.unwrap();
-            sched.start().await.unwrap();
-            tracing::info!("cron scheduler started for rank system");
+            if let Err(error) = sched.add(job).await {
+                tracing::error!(%error, "failed to add rank cron job");
+                return;
+            }
+            if let Err(error) = sched.start().await {
+                tracing::error!(%error, "failed to start rank cron scheduler");
+                return;
+            }
+            tracing::info!("cron scheduler started for multi-guild rank system");
         }
     });
 
@@ -476,49 +492,49 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn run_monthly_ping(
-    db_lock: &tokio::sync::RwLock<rank::db::RankDatabase>,
+    store: &rank::db::RankStore,
     rank_config: &config::RankConfig,
     http: &Arc<serenity::all::Http>,
 ) -> anyhow::Result<()> {
-    if rank_config.leaderboard_channel_id == 0 {
-        return Ok(());
+    for (guild_id, guild_config) in rank_config.configured_guilds()? {
+        let state = store.guild_snapshot(guild_id).await;
+        let top3 = rank::service::leaderboard(&state)
+            .into_iter()
+            .take(3)
+            .collect::<Vec<_>>();
+        if top3.is_empty() {
+            continue;
+        }
+
+        let lines = top3
+            .iter()
+            .enumerate()
+            .map(|(index, (user_id, level))| {
+                let medal = match index {
+                    0 => "🥇",
+                    1 => "🥈",
+                    2 => "🥉",
+                    _ => "  ",
+                };
+                format!("{medal} #{} <@{user_id}> (Lv.{level})", index + 1)
+            })
+            .collect::<Vec<_>>();
+
+        let embed = serenity::all::CreateEmbed::new()
+            .title("🎉 BẢNG VÀNG THÁNG NÀY 🎉")
+            .description(lines.join("\n"));
+        let channel_id = serenity::all::ChannelId::new(guild_config.leaderboard_channel_id);
+        if let Err(error) = channel_id
+            .send_message(http, serenity::all::CreateMessage::new().embed(embed))
+            .await
+        {
+            tracing::error!(
+                guild_id,
+                channel_id = guild_config.leaderboard_channel_id,
+                %error,
+                "failed to send monthly guild leaderboard"
+            );
+        }
     }
-
-    let db = db_lock.read().await;
-    let mut ranked_users: Vec<_> = db.users.iter().filter(|(_, u)| u.level > 0).collect();
-    if ranked_users.is_empty() {
-        return Ok(());
-    }
-
-    ranked_users
-        .sort_by(|(id_a, u_a), (id_b, u_b)| u_b.level.cmp(&u_a.level).then_with(|| id_a.cmp(id_b)));
-    let top3 = ranked_users.into_iter().take(3).collect::<Vec<_>>();
-
-    let mut lines = Vec::new();
-    for (i, (uid, user_data)) in top3.iter().enumerate() {
-        let medal = match i {
-            0 => "🥇",
-            1 => "🥈",
-            2 => "🥉",
-            _ => "  ",
-        };
-        lines.push(format!(
-            "{} #{} <@{}> (Lv.{})",
-            medal,
-            i + 1,
-            uid,
-            user_data.level
-        ));
-    }
-
-    let embed = serenity::all::CreateEmbed::new()
-        .title("🎉 BẢNG VÀNG THÁNG NÀY 🎉")
-        .description(lines.join("\n"));
-
-    let channel_id = serenity::all::ChannelId::new(rank_config.leaderboard_channel_id);
-    channel_id
-        .send_message(http, serenity::all::CreateMessage::new().embed(embed))
-        .await?;
-
     Ok(())
 }

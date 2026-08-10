@@ -414,37 +414,7 @@ impl Config {
         if self.ai.enabled && !matches!(self.ai.provider.as_str(), "gemini" | "groq") {
             anyhow::bail!("unsupported ai.provider: {}", self.ai.provider);
         }
-        if self.rank.enabled {
-            if self.rank.guild_id == 0 {
-                anyhow::bail!("rank.guild_id must be set when rank system is enabled");
-            }
-            if self.rank.target_role_id == 0 {
-                anyhow::bail!("rank.target_role_id must be set when rank system is enabled");
-            }
-            if self.rank.leaderboard_channel_id == 0 {
-                anyhow::bail!(
-                    "rank.leaderboard_channel_id must be set when rank system is enabled"
-                );
-            }
-            if self.rank.ranks.is_empty() {
-                anyhow::bail!("rank.ranks cannot be empty if rank system is enabled");
-            }
-            if self.rank.stars_per_rank == 0 {
-                anyhow::bail!("rank.stars_per_rank must be greater than zero");
-            }
-            let max_level = self
-                .rank
-                .ranks
-                .len()
-                .checked_mul(self.rank.stars_per_rank as usize)
-                .ok_or_else(|| anyhow::anyhow!("rank level count overflow"))?;
-            if max_level > u8::MAX as usize {
-                anyhow::bail!(
-                    "rank configuration supports at most {} total levels",
-                    u8::MAX
-                );
-            }
-        }
+        self.rank.validate()?;
         if self.voice_status.enabled {
             if self.voice_status.channel_id == 0 {
                 anyhow::bail!("voice_status.channel_id must be set when voice status is enabled");
@@ -474,6 +444,34 @@ pub struct RankConfig {
     pub stars_per_rank: u8,
     #[serde(default = "default_ranks")]
     pub ranks: Vec<String>,
+    #[serde(default)]
+    pub guilds: HashMap<String, GuildRankConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GuildRankConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub target_role_id: u64,
+    #[serde(default)]
+    pub leaderboard_channel_id: u64,
+    #[serde(default = "default_stars_per_rank")]
+    pub stars_per_rank: u8,
+    #[serde(default = "default_ranks")]
+    pub ranks: Vec<String>,
+}
+
+impl Default for GuildRankConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            target_role_id: 0,
+            leaderboard_channel_id: 0,
+            stars_per_rank: default_stars_per_rank(),
+            ranks: Vec::new(),
+        }
+    }
 }
 
 fn default_stars_per_rank() -> u8 {
@@ -481,10 +479,10 @@ fn default_stars_per_rank() -> u8 {
 }
 
 fn default_ranks() -> Vec<String> {
-    vec![]
+    Vec::new()
 }
 
-impl RankConfig {
+impl GuildRankConfig {
     pub fn max_level(&self) -> u8 {
         self.ranks
             .len()
@@ -497,13 +495,124 @@ impl RankConfig {
         if self.stars_per_rank == 0 || level == 0 || level > self.max_level() {
             anyhow::bail!("level {level} is out of bounds");
         }
-        let rank_idx = (level - 1) / self.stars_per_rank;
+        let rank_index = (level - 1) / self.stars_per_rank;
         let stars = (level - 1) % self.stars_per_rank + 1;
         let rank = self
             .ranks
-            .get(rank_idx as usize)
-            .ok_or_else(|| anyhow::anyhow!("rank index {rank_idx} is out of bounds"))?;
+            .get(rank_index as usize)
+            .ok_or_else(|| anyhow::anyhow!("rank index {rank_index} is out of bounds"))?;
         Ok((rank, stars))
+    }
+
+    fn validate(&self, guild_id: u64) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if guild_id == 0 {
+            anyhow::bail!("rank guild id must be non-zero");
+        }
+        if self.target_role_id == 0 {
+            anyhow::bail!("rank target_role_id must be set for guild {guild_id}");
+        }
+        if self.leaderboard_channel_id == 0 {
+            anyhow::bail!("rank leaderboard_channel_id must be set for guild {guild_id}");
+        }
+        if self.stars_per_rank == 0 {
+            anyhow::bail!("rank stars_per_rank must be greater than zero for guild {guild_id}");
+        }
+        if self.ranks.is_empty() {
+            anyhow::bail!("rank ranks cannot be empty for guild {guild_id}");
+        }
+        let total_levels = self
+            .ranks
+            .len()
+            .checked_mul(self.stars_per_rank as usize)
+            .ok_or_else(|| anyhow::anyhow!("rank level count overflow for guild {guild_id}"))?;
+        if total_levels > u8::MAX as usize {
+            anyhow::bail!(
+                "rank configuration for guild {guild_id} supports at most {} total levels",
+                u8::MAX
+            );
+        }
+        Ok(())
+    }
+}
+
+impl RankConfig {
+    fn legacy_guild_config(&self) -> GuildRankConfig {
+        GuildRankConfig {
+            enabled: self.enabled,
+            target_role_id: self.target_role_id,
+            leaderboard_channel_id: self.leaderboard_channel_id,
+            stars_per_rank: self.stars_per_rank,
+            ranks: self.ranks.clone(),
+        }
+    }
+
+    pub fn guild_config(&self, guild_id: u64) -> Option<GuildRankConfig> {
+        if !self.enabled || guild_id == 0 {
+            return None;
+        }
+        if let Some(config) = self.guilds.get(&guild_id.to_string()) {
+            return config.enabled.then(|| config.clone());
+        }
+        (self.guild_id == guild_id).then(|| self.legacy_guild_config())
+    }
+
+    pub fn configured_guilds(&self) -> anyhow::Result<Vec<(u64, GuildRankConfig)>> {
+        if !self.enabled {
+            return Ok(Vec::new());
+        }
+        let mut configured = Vec::new();
+        for (raw_id, config) in &self.guilds {
+            let guild_id = raw_id
+                .parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("invalid rank guild id: {raw_id}"))?;
+            if config.enabled {
+                configured.push((guild_id, config.clone()));
+            }
+        }
+        if self.guild_id != 0 && !self.guilds.contains_key(&self.guild_id.to_string()) {
+            configured.push((self.guild_id, self.legacy_guild_config()));
+        }
+        configured.sort_by_key(|(guild_id, _)| *guild_id);
+        configured.dedup_by_key(|(guild_id, _)| *guild_id);
+        Ok(configured)
+    }
+
+    pub fn legacy_guild_id(&self) -> u64 {
+        self.guild_id
+    }
+
+    pub fn max_level(&self) -> u8 {
+        self.legacy_guild_config().max_level()
+    }
+
+    pub fn level_to_display(&self, level: u8) -> anyhow::Result<(&str, u8)> {
+        if self.stars_per_rank == 0 || level == 0 || level > self.max_level() {
+            anyhow::bail!("level {level} is out of bounds");
+        }
+        let rank_index = (level - 1) / self.stars_per_rank;
+        let stars = (level - 1) % self.stars_per_rank + 1;
+        let rank = self
+            .ranks
+            .get(rank_index as usize)
+            .ok_or_else(|| anyhow::anyhow!("rank index {rank_index} is out of bounds"))?;
+        Ok((rank, stars))
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let configured = self.configured_guilds()?;
+        if configured.is_empty() {
+            anyhow::bail!("rank must configure at least one guild when enabled");
+        }
+        for (guild_id, config) in configured {
+            config.validate(guild_id)?;
+        }
+        Ok(())
     }
 }
 
@@ -638,6 +747,7 @@ tts:
             leaderboard_channel_id: 3,
             stars_per_rank: 3,
             ranks: (0..100).map(|index| format!("RANK {index}")).collect(),
+            guilds: HashMap::new(),
         };
         assert_eq!(rank.max_level(), u8::MAX);
 
@@ -658,6 +768,54 @@ tts:
 
         config.voice_status.channel_id = 1;
         config.voice_status.interval_secs = 0;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn multi_guild_rank_config_is_isolated_and_explicit_map_overrides_legacy() {
+        let mut config = valid_config();
+        config.rank.enabled = true;
+        config.rank.guild_id = 10;
+        config.rank.target_role_id = 100;
+        config.rank.leaderboard_channel_id = 101;
+        config.rank.ranks = vec!["LEGACY".to_string()];
+        config.rank.guilds.insert(
+            "10".to_string(),
+            GuildRankConfig {
+                target_role_id: 200,
+                leaderboard_channel_id: 201,
+                ranks: vec!["OVERRIDE".to_string()],
+                ..GuildRankConfig::default()
+            },
+        );
+        config.rank.guilds.insert(
+            "20".to_string(),
+            GuildRankConfig {
+                target_role_id: 300,
+                leaderboard_channel_id: 301,
+                ranks: vec!["SECOND".to_string()],
+                ..GuildRankConfig::default()
+            },
+        );
+        assert_eq!(config.rank.guild_config(10).unwrap().target_role_id, 200);
+        assert_eq!(config.rank.guild_config(20).unwrap().target_role_id, 300);
+        assert!(config.rank.guild_config(30).is_none());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn invalid_multi_guild_rank_entry_is_rejected() {
+        let mut config = valid_config();
+        config.rank.enabled = true;
+        config.rank.guilds.insert(
+            "20".to_string(),
+            GuildRankConfig {
+                target_role_id: 0,
+                leaderboard_channel_id: 301,
+                ranks: vec!["SECOND".to_string()],
+                ..GuildRankConfig::default()
+            },
+        );
         assert!(config.validate().is_err());
     }
 }

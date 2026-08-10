@@ -119,6 +119,8 @@ ai:
 
 rank:
   enabled: true
+
+  # Cấu hình legacy một server. Vẫn được hỗ trợ để database.yml cũ có thể migrate an toàn.
   guild_id: 123456789012345678
   target_role_id: 123456789012345678
   leaderboard_channel_id: 123456789012345678
@@ -129,6 +131,26 @@ rank:
     - "CHÓ RÁCH"
     - "CHÓ ĐIÊN"
     - "CHÓ TRÙM"
+
+  # Multi-server: thêm từng guild vào map này. ID phải đặt trong dấu nháy.
+  # Nếu cùng ID xuất hiện ở đây và guild_id legacy phía trên, cấu hình trong guilds được ưu tiên.
+  # guilds:
+  #   "111111111111111111":
+  #     enabled: true
+  #     target_role_id: 222222222222222222
+  #     leaderboard_channel_id: 333333333333333333
+  #     stars_per_rank: 3
+  #     ranks:
+  #       - "CHÓ NÁT"
+  #       - "CHÓ RÁCH"
+  #   "444444444444444444":
+  #     enabled: true
+  #     target_role_id: 555555555555555555
+  #     leaderboard_channel_id: 666666666666666666
+  #     stars_per_rank: 3
+  #     ranks:
+  #       - "BRONZE"
+  #       - "SILVER"
 
 # --- Voice Status rotation config ---
 voice_status:
