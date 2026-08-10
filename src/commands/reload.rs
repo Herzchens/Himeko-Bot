@@ -14,7 +14,7 @@ use std::sync::Arc;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Context<'a> = poise::Context<'a, Data, Error>;
 
-fn create_engine(config: &Config) -> Result<Arc<dyn TtsEngine>, String> {
+async fn create_engine(config: &Config) -> Result<Arc<dyn TtsEngine>, String> {
     match config.tts.provider.as_str() {
         "gtts" => {
             tracing::info!("using gTTS engine");
@@ -39,7 +39,10 @@ fn create_engine(config: &Config) -> Result<Arc<dyn TtsEngine>, String> {
         "vieneu" => match config.tts.get_vieneu_config() {
             Some(vn_cfg) => {
                 tracing::info!(server = %vn_cfg.server_url, "using VieNeu-TTS engine");
-                Ok(Arc::new(VieneuEngine::new(vn_cfg)))
+                VieneuEngine::new(vn_cfg)
+                    .await
+                    .map(|engine| Arc::new(engine) as Arc<dyn TtsEngine>)
+                    .map_err(|error| format!("VieNeu-TTS initialization failed: {error}"))
             }
             None => Err("Config thiếu section [tts.vieneu] khi provider = \"vieneu\"".to_string()),
         },
@@ -71,7 +74,7 @@ pub async fn reload(ctx: Context<'_>) -> Result<(), Error> {
     }
 
     match Config::load("config.yml") {
-        Ok(new_config) => match create_engine(&new_config) {
+        Ok(new_config) => match create_engine(&new_config).await {
             Ok(tts_engine) => {
                 let normalizer = Arc::new(Normalizer::from_config(&new_config.abbreviations));
                 let default_female = new_config.tts.default_gender == "female";

@@ -1,6 +1,7 @@
 pub mod chunking;
 pub mod engine;
 pub mod gtts;
+pub mod local_process;
 pub mod openai;
 pub mod scheduler;
 pub mod supertonic;

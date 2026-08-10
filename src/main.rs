@@ -109,7 +109,7 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::anyhow!("tts.vieneu section required when provider = \"vieneu\"")
             })?;
             tracing::info!(server = %vn_cfg.server_url, "using VieNeu-TTS engine");
-            Arc::new(VieneuEngine::new(vn_cfg))
+            Arc::new(VieneuEngine::new(vn_cfg).await?)
         }
         "msedge" => {
             tracing::info!("using MsEdge engine");
