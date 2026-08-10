@@ -214,13 +214,15 @@ async fn rollback<R: RankRemote>(
     role_added: bool,
     role_removed: bool,
     nickname_changed: bool,
-) {
+) -> anyhow::Result<()> {
+    let mut failures = Vec::new();
     if nickname_changed {
         if let Err(error) = remote
             .set_nickname(guild_id, member.user_id, member.nick.as_deref())
             .await
         {
             tracing::error!(%error, guild_id, user_id = member.user_id, "rank rollback failed to restore nickname");
+            failures.push(format!("restore nickname: {error}"));
         }
     }
     if role_added {
@@ -229,6 +231,7 @@ async fn rollback<R: RankRemote>(
             .await
         {
             tracing::error!(%error, guild_id, user_id = member.user_id, "rank rollback failed to remove added role");
+            failures.push(format!("remove added role: {error}"));
         }
     }
     if role_removed {
@@ -237,6 +240,24 @@ async fn rollback<R: RankRemote>(
             .await
         {
             tracing::error!(%error, guild_id, user_id = member.user_id, "rank rollback failed to restore removed role");
+            failures.push(format!("restore removed role: {error}"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!(failures.join("; "))
+    }
+}
+
+fn error_after_rollback(
+    primary: anyhow::Error,
+    rollback_result: anyhow::Result<()>,
+) -> anyhow::Error {
+    match rollback_result {
+        Ok(()) => primary,
+        Err(rollback_error) => {
+            anyhow::anyhow!("{primary}; rollback failed: {rollback_error}; reconciliation required")
         }
     }
 }
@@ -300,7 +321,7 @@ pub async fn promote<R: RankRemote>(
             .set_nickname(guild_id, user_id, Some(&expected))
             .await
         {
-            rollback(
+            let rollback_result = rollback(
                 remote,
                 guild_id,
                 &member,
@@ -310,7 +331,7 @@ pub async fn promote<R: RankRemote>(
                 false,
             )
             .await;
-            return Err(error);
+            return Err(error_after_rollback(error, rollback_result));
         }
     }
 
@@ -323,7 +344,7 @@ pub async fn promote<R: RankRemote>(
     );
 
     if let Err(error) = store.replace_guild(guild_id, guild).await {
-        rollback(
+        let rollback_result = rollback(
             remote,
             guild_id,
             &member,
@@ -333,7 +354,7 @@ pub async fn promote<R: RankRemote>(
             nickname_changed,
         )
         .await;
-        return Err(error);
+        return Err(error_after_rollback(error, rollback_result));
     }
 
     Ok(RankChange::Changed {
@@ -391,7 +412,7 @@ pub async fn demote<R: RankRemote>(
             .set_nickname(guild_id, user_id, desired_nick.as_deref())
             .await
         {
-            rollback(
+            let rollback_result = rollback(
                 remote,
                 guild_id,
                 &member,
@@ -401,7 +422,7 @@ pub async fn demote<R: RankRemote>(
                 false,
             )
             .await;
-            return Err(error);
+            return Err(error_after_rollback(error, rollback_result));
         }
     }
 
@@ -412,7 +433,7 @@ pub async fn demote<R: RankRemote>(
     }
 
     if let Err(error) = store.replace_guild(guild_id, guild).await {
-        rollback(
+        let rollback_result = rollback(
             remote,
             guild_id,
             &member,
@@ -422,7 +443,7 @@ pub async fn demote<R: RankRemote>(
             nickname_changed,
         )
         .await;
-        return Err(error);
+        return Err(error_after_rollback(error, rollback_result));
     }
 
     Ok(RankChange::Changed {
@@ -464,7 +485,7 @@ pub async fn remove_rank<R: RankRemote>(
             .set_nickname(guild_id, user_id, previous.original_name.as_deref())
             .await
         {
-            rollback(
+            let rollback_result = rollback(
                 remote,
                 guild_id,
                 &member,
@@ -474,13 +495,13 @@ pub async fn remove_rank<R: RankRemote>(
                 false,
             )
             .await;
-            return Err(error);
+            return Err(error_after_rollback(error, rollback_result));
         }
     }
 
     guild.users.remove(&key);
     if let Err(error) = store.replace_guild(guild_id, guild).await {
-        rollback(
+        let rollback_result = rollback(
             remote,
             guild_id,
             &member,
@@ -490,7 +511,7 @@ pub async fn remove_rank<R: RankRemote>(
             nickname_changed,
         )
         .await;
-        return Err(error);
+        return Err(error_after_rollback(error, rollback_result));
     }
 
     Ok(RankChange::Changed {
@@ -889,6 +910,29 @@ mod tests {
         let snapshot = remote.snapshot(1, 42);
         assert_eq!(snapshot.nick.as_deref(), Some("Alice"));
         assert!(!remote.has_role(1, 42, 9));
+        assert!(store.guild_snapshot(1).await.users.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rollback_failure_is_reported_as_reconciliation_required() {
+        let missing_parent = path("rollback-failure");
+        let store = RankStore::open(missing_parent.join("database.yml"), 0).unwrap();
+        let remote = FakeRemote::default();
+        remote.member(1, 42, Some("Alice"), &[]);
+        remote.fail_next("remove_role");
+
+        let error = promote(&store, &config(), 1, 42, &remote)
+            .await
+            .expect_err("persistence failure with failed compensation must surface");
+        assert!(
+            error.to_string().contains("reconciliation required"),
+            "rollback failure must be visible to the caller: {error}"
+        );
+        assert!(
+            remote.has_role(1, 42, 9),
+            "failed role rollback must leave observable drift for reconciliation"
+        );
+        assert_eq!(remote.snapshot(1, 42).nick.as_deref(), Some("Alice"));
         assert!(store.guild_snapshot(1).await.users.is_empty());
     }
 
