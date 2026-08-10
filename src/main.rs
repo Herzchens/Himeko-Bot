@@ -64,13 +64,13 @@ async fn main() -> anyhow::Result<()> {
         "database.yml",
     )?));
 
-    let state = BotState::default();
+    let default_female = config.tts.default_gender == "female";
+    let state = BotState::new(default_female);
     state.active_console_channel.store(
         config.console_chat.default_channel_id,
         std::sync::atomic::Ordering::SeqCst,
     );
 
-    let default_female = config.tts.default_gender == "female";
     tracing::info!(
         default_voice = if default_female { "female" } else { "male" },
         "TTS engine configured"

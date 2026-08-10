@@ -74,9 +74,11 @@ pub async fn reload(ctx: Context<'_>) -> Result<(), Error> {
         Ok(new_config) => match create_engine(&new_config) {
             Ok(tts_engine) => {
                 let normalizer = Arc::new(Normalizer::from_config(&new_config.abbreviations));
+                let default_female = new_config.tts.default_gender == "female";
                 *ctx.data().config.write().await = Arc::new(new_config);
                 *ctx.data().normalizer.write().await = normalizer;
                 *ctx.data().tts_engine.write().await = tts_engine;
+                ctx.data().state.set_default_female(default_female);
 
                 tracing::info!("Config reloaded by {}", ctx.author().name);
                 ctx.send(

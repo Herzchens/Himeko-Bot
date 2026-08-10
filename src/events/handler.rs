@@ -32,6 +32,12 @@ async fn handle_ai_mention(
     }
 
     let config = data.config.read().await;
+    let level = UserLevel::of(msg.author.id.get(), &config);
+    if !level.can_use_ai() {
+        drop(config);
+        let _ = msg.reply(&ctx.http, "❌ Bạn không có quyền dùng AI.").await;
+        return true;
+    }
     if !config.ai.enabled {
         return false;
     }
@@ -372,9 +378,12 @@ pub async fn handle_message(
 
     let config = data.config.read().await.clone();
     let user_level = UserLevel::of(msg.author.id.get(), &config);
-    if !user_level.can_use_tts() || data.state.is_idle(guild_id) {
+    if !user_level.can_use_tts() {
         return;
     }
+    let Some(session) = data.state.get_session(guild_id) else {
+        return;
+    };
 
     let manager = match songbird::get(ctx).await {
         Some(m) => m,
@@ -424,12 +433,21 @@ pub async fn handle_message(
     };
     let elapsed_ms = start_time.elapsed().as_millis();
 
+    if !data.state.is_current_session(guild_id, session.generation) {
+        tracing::debug!(
+            guild = %guild_id,
+            generation = session.generation,
+            "discarding TTS synthesized for a stale voice session"
+        );
+        return;
+    }
+
     let log_voice = resolve_log_voice(&config, &voice);
     tracing::info!(
         guild = %guild_id,
         user = %msg.author.id,
         provider = %config.tts.provider,
-        chars = text_to_speak.len(),
+        chars = text_to_speak.chars().count(),
         voice = %log_voice,
         audio_bytes = audio_bytes.len(),
         elapsed_ms = elapsed_ms,
@@ -445,6 +463,15 @@ pub async fn handle_message(
 
     let queue_lock = data.state.get_queue_lock(guild_id);
     let _guard = queue_lock.lock().await;
+    if !data.state.is_current_session(guild_id, session.generation) {
+        tracing::debug!(
+            guild = %guild_id,
+            generation = session.generation,
+            "discarding TTS enqueue for a stale voice session"
+        );
+        return;
+    }
+
     if let Some(handler_lock) = manager.get(guild_id) {
         let input = songbird::input::Input::from(audio_bytes);
         let mut handler = handler_lock.lock().await;
@@ -455,11 +482,11 @@ pub async fn handle_message(
 async fn attempt_rejoin(
     ctx: &serenity::client::Context,
     guild_id: serenity::model::id::GuildId,
-    channel_id: serenity::model::id::ChannelId,
+    session: crate::state::VoiceSession,
     data: &Data,
 ) {
     let manager = match songbird::get(ctx).await {
-        Some(m) => m,
+        Some(manager) => manager,
         None => return,
     };
 
@@ -467,19 +494,77 @@ async fn attempt_rejoin(
         let delay = std::time::Duration::from_secs(1 << (attempt - 1));
         tokio::time::sleep(delay).await;
 
-        match manager.join(guild_id, channel_id).await {
+        if !data.state.is_current_session(guild_id, session.generation) {
+            tracing::debug!(
+                guild = %guild_id,
+                generation = session.generation,
+                "aborting stale auto-rejoin task"
+            );
+            return;
+        }
+
+        let queue_lock = data.state.get_queue_lock(guild_id);
+        let _operation = queue_lock.lock().await;
+        let Some(current) = data.state.get_session(guild_id) else {
+            return;
+        };
+        if current.generation != session.generation {
+            return;
+        }
+
+        match manager.join(guild_id, current.channel_id).await {
             Ok(_) => {
-                tracing::info!(guild = %guild_id, channel = %channel_id, attempt, "auto-rejoin succeeded");
+                tracing::info!(
+                    guild = %guild_id,
+                    channel = %current.channel_id,
+                    generation = current.generation,
+                    attempt,
+                    "auto-rejoin succeeded"
+                );
                 return;
             }
-            Err(e) => {
-                tracing::warn!(guild = %guild_id, attempt, error = %e, "auto-rejoin failed");
+            Err(error) => {
+                tracing::warn!(
+                    guild = %guild_id,
+                    generation = current.generation,
+                    attempt,
+                    error = %error,
+                    "auto-rejoin failed"
+                );
             }
         }
     }
 
-    tracing::error!(guild = %guild_id, "auto-rejoin exhausted all attempts, clearing session");
-    data.state.clear_session(guild_id);
+    let queue_lock = data.state.get_queue_lock(guild_id);
+    let _operation = queue_lock.lock().await;
+    if !data.state.is_current_session(guild_id, session.generation) {
+        return;
+    }
+
+    tracing::error!(
+        guild = %guild_id,
+        generation = session.generation,
+        "auto-rejoin exhausted all attempts"
+    );
+
+    if let Some(handler_lock) = manager.get(guild_id) {
+        {
+            let handler = handler_lock.lock().await;
+            handler.queue().stop();
+        }
+        if let Err(error) = manager.remove(guild_id).await {
+            tracing::error!(
+                guild = %guild_id,
+                generation = session.generation,
+                error = %error,
+                "failed to release Songbird Call after rejoin exhaustion"
+            );
+            return;
+        }
+    }
+
+    data.state
+        .clear_session_if_generation(guild_id, session.generation);
 }
 
 async fn handle_voice_state_update(
@@ -488,13 +573,32 @@ async fn handle_voice_state_update(
     data: &Data,
 ) {
     let bot_id = ctx.cache.current_user().id;
-    if new.user_id == bot_id && new.channel_id.is_none() {
-        if let Some(guild_id) = new.guild_id {
-            if let Some(session) = data.state.get_session(guild_id) {
-                tracing::warn!(guild = %guild_id, "bot disconnected from voice, attempting rejoin");
-                attempt_rejoin(ctx, guild_id, session.channel_id, data).await;
-            }
+    if new.user_id != bot_id {
+        return;
+    }
+
+    let Some(guild_id) = new.guild_id else {
+        return;
+    };
+
+    if let Some(channel_id) = new.channel_id {
+        if data.state.update_session_channel(guild_id, channel_id) {
+            tracing::debug!(
+                guild = %guild_id,
+                channel = %channel_id,
+                "updated voice session after bot channel move"
+            );
         }
+        return;
+    }
+
+    if let Some(session) = data.state.get_session(guild_id) {
+        tracing::warn!(
+            guild = %guild_id,
+            generation = session.generation,
+            "bot disconnected from voice, attempting rejoin"
+        );
+        attempt_rejoin(ctx, guild_id, session, data).await;
     }
 }
 
