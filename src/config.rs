@@ -396,6 +396,9 @@ impl Config {
         if !matches!(self.tts.default_gender.as_str(), "female" | "male") {
             anyhow::bail!("tts.default_gender must be either 'female' or 'male'");
         }
+        if self.tts.provider == "gtts" && (self.tts.rate != 0 || self.tts.pitch != 0) {
+            anyhow::bail!("gTTS does not support tts.rate or tts.pitch; both must be 0");
+        }
         match self.tts.provider.as_str() {
             "supertonic" if self.tts.get_supertonic_config().is_none() => {
                 anyhow::bail!("tts.supertonic must be configured when provider is 'supertonic'");
@@ -575,6 +578,21 @@ tts:
         let mut config = valid_config();
         config.tts.default_gender = "other".to_string();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_unsupported_gtts_rate_and_pitch() {
+        let mut config = valid_config();
+        config.tts.provider = "gtts".to_string();
+        config.tts.rate = 1;
+        assert!(config.validate().is_err());
+
+        config.tts.rate = 0;
+        config.tts.pitch = 1;
+        assert!(config.validate().is_err());
+
+        config.tts.pitch = 0;
+        assert!(config.validate().is_ok());
     }
 
     #[test]

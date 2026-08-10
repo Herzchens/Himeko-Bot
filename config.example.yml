@@ -1,31 +1,32 @@
 bot:
   # Token của bot (Lấy từ Discord Developer Portal)
   token: "YOUR_DISCORD_BOT_TOKEN"
-  
+
   # Application ID của bot
   application_id: 1234567890123456789
 
 permissions:
   # ID tài khoản Discord của BẠN (vào Discord, chuột phải vào avatar của bạn -> Copy User ID)
   owner_id: 111222333444555
-  
+
   # Danh sách ID những người được phép xài bot (có thể để trống)
   allowed_users: []
 
 tts:
-  # Chọn engine: "gtts" | "msedge" | "supertonic"
+  # Chọn engine: "gtts" | "msedge" | "supertonic" | "openai" | "vieneu"
   provider: "msedge"
 
   # Giọng mặc định khi bot khởi động: "female" hoặc "male"
   default_gender: "female"
 
-  # Tốc độ đọc: 0 (bình thường), 20 (nhanh hơn 20%), -20 (chậm hơn 20%)
+  # Tốc độ đọc: 0 (bình thường), 20 (nhanh hơn 20%), -20 (chậm hơn 20%). gTTS yêu cầu 0.
   rate: 0
 
-  # Cao độ giọng: 0 (bình thường), đơn vị Hz
+  # Cao độ giọng: 0 (bình thường), đơn vị Hz. gTTS yêu cầu 0.
   pitch: 0
 
-  # Giới hạn ký tự (0 = không giới hạn)
+  # Mục tiêu kích thước chunk; bot không cắt bỏ phần vượt quá. 0 = không giới hạn ở tầng người dùng.
+  # Provider vẫn tự chia nhỏ theo giới hạn an toàn của dịch vụ (ví dụ gTTS).
   max_chars: 0
 
   # Định dạng audio (Không nên đổi nếu không hiểu rõ)
@@ -150,4 +151,4 @@ console_chat:
 # --- Discord Logging Webhook ---
 logging:
   webhook_url: "" # Discord Webhook URL to stream bot console logs to a private server channel
-  control_channel_id: 0 # (Optional) ID of a dedicated Discord channel to act as the remote console chat bridge
+  control_channel_id: 0 # (Optional) ID of a dedicated Discord channel to act as the remote console chat bridge

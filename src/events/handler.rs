@@ -112,6 +112,10 @@ fn detect_language(text: &str, text_to_speak: &str, detector: &lingua::LanguageD
 }
 
 fn select_voice(config: &crate::config::Config, is_english: bool, is_female: bool) -> String {
+    if config.tts.provider == "gtts" {
+        return if is_english { "en" } else { "vi" }.to_string();
+    }
+
     if is_english {
         if is_female {
             config.tts.get_msedge_voice("en_female")
@@ -397,40 +401,57 @@ pub async fn handle_message(
         return;
     }
 
+    let filtered = text::prepare_for_tts(ctx, msg).await;
+    if filtered.is_empty() {
+        return;
+    }
+
+    let is_english = detect_language(
+        &filtered.trim().to_lowercase(),
+        &filtered,
+        &data.language_detector,
+    );
     let normalizer = data.normalizer.read().await.clone();
-    let processed = text::prepare_for_tts(ctx, msg, &normalizer).await;
+    let processed = normalizer.expand_for_language(&filtered, is_english);
     if processed.is_empty() {
         return;
     }
 
-    let text_to_speak =
-        if config.tts.max_chars > 0 && processed.chars().count() > config.tts.max_chars {
-            processed
-                .chars()
-                .take(config.tts.max_chars)
-                .collect::<String>()
-        } else {
-            processed
-        };
+    let logical_chunks = crate::tts::chunking::split_soft_chars(&processed, config.tts.max_chars);
+    if logical_chunks.is_empty() {
+        return;
+    }
 
-    let is_english = detect_language(
-        &text_to_speak.trim().to_lowercase(),
-        &text_to_speak,
-        &data.language_detector,
-    );
     let is_female = data.state.is_female(msg.author.id);
     let voice = select_voice(&config, is_english, is_female);
-
     let tts_engine = data.tts_engine.read().await.clone();
 
     let start_time = std::time::Instant::now();
-    let audio_bytes = match tts_engine.synthesize(&text_to_speak, &voice).await {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            tracing::warn!(guild = %guild_id, user = %msg.author.id, error = %e, "TTS synthesis failed");
-            return;
+    let mut audio_chunks = Vec::new();
+    for chunk in &logical_chunks {
+        match tts_engine.synthesize_chunks(chunk, &voice).await {
+            Ok(chunks) if !chunks.is_empty() && chunks.iter().all(|bytes| !bytes.is_empty()) => {
+                audio_chunks.extend(chunks);
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    guild = %guild_id,
+                    user = %msg.author.id,
+                    "TTS engine returned empty audio chunks"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    guild = %guild_id,
+                    user = %msg.author.id,
+                    error = %error,
+                    "TTS synthesis failed"
+                );
+                return;
+            }
         }
-    };
+    }
     let elapsed_ms = start_time.elapsed().as_millis();
 
     if !data.state.is_current_session(guild_id, session.generation) {
@@ -442,24 +463,20 @@ pub async fn handle_message(
         return;
     }
 
+    let total_audio_bytes: usize = audio_chunks.iter().map(Vec::len).sum();
     let log_voice = resolve_log_voice(&config, &voice);
     tracing::info!(
         guild = %guild_id,
         user = %msg.author.id,
         provider = %config.tts.provider,
-        chars = text_to_speak.chars().count(),
+        chars = processed.chars().count(),
+        logical_chunks = logical_chunks.len(),
+        audio_chunks = audio_chunks.len(),
         voice = %log_voice,
-        audio_bytes = audio_bytes.len(),
+        audio_bytes = total_audio_bytes,
         elapsed_ms = elapsed_ms,
         "TTS synthesized"
     );
-
-    if audio_bytes.is_empty() {
-        tracing::error!(
-            "TTS engine returned 0 bytes! (Check if the voice name is correct or if text is empty)"
-        );
-        return;
-    }
 
     let queue_lock = data.state.get_queue_lock(guild_id);
     let _guard = queue_lock.lock().await;
@@ -473,9 +490,11 @@ pub async fn handle_message(
     }
 
     if let Some(handler_lock) = manager.get(guild_id) {
-        let input = songbird::input::Input::from(audio_bytes);
         let mut handler = handler_lock.lock().await;
-        handler.enqueue_input(input).await;
+        for audio_bytes in audio_chunks {
+            let input = songbird::input::Input::from(audio_bytes);
+            handler.enqueue_input(input).await;
+        }
     }
 }
 

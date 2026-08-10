@@ -7,6 +7,7 @@ mod permissions;
 pub mod rank;
 mod state;
 mod text;
+mod tls;
 mod tts;
 
 use config::Config;
@@ -35,7 +36,7 @@ pub struct Data {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    tls::install_crypto_provider()?;
 
     let config = Config::load("config.yml")?;
     let config = Arc::new(config);
