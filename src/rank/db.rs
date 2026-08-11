@@ -264,6 +264,7 @@ pub struct RankStore {
     guild_locks: DashMap<u64, Weak<Mutex<()>>>,
     runtime_guilds: DashMap<u64, RankRuntimeGuildState>,
     runtime_generation: AtomicU64,
+    legacy_pending: bool,
 }
 
 impl RankStore {
@@ -277,7 +278,50 @@ impl RankStore {
             guild_locks: DashMap::new(),
             runtime_guilds: DashMap::new(),
             runtime_generation: AtomicU64::new(0),
+            legacy_pending: false,
         })
+    }
+
+    pub fn open_runtime(
+        path: impl Into<PathBuf>,
+        legacy_guild_id: u64,
+        rank_enabled: bool,
+    ) -> anyhow::Result<Self> {
+        let path = path.into();
+        if !rank_enabled && path.exists() {
+            let raw = std::fs::read_to_string(&path).map_err(|error| {
+                anyhow::anyhow!("failed to read rank database '{}': {error}", path.display())
+            })?;
+            let value: serde_yaml::Value = serde_yaml::from_str(&raw).map_err(|error| {
+                anyhow::anyhow!(
+                    "failed to parse rank database '{}': {error}",
+                    path.display()
+                )
+            })?;
+            if value.get("version").is_none() {
+                let legacy: LegacyRankDatabase = serde_yaml::from_str(&raw).map_err(|error| {
+                    anyhow::anyhow!(
+                        "failed to decode legacy rank database '{}': {error}",
+                        path.display()
+                    )
+                })?;
+                legacy.validate()?;
+                return Ok(Self {
+                    database: RwLock::new(RankDatabase::default()),
+                    path,
+                    persist_lock: Mutex::new(()),
+                    guild_locks: DashMap::new(),
+                    runtime_guilds: DashMap::new(),
+                    runtime_generation: AtomicU64::new(0),
+                    legacy_pending: true,
+                });
+            }
+        }
+        Self::open(path, legacy_guild_id)
+    }
+
+    pub fn legacy_migration_pending(&self) -> bool {
+        self.legacy_pending
     }
 
     pub async fn guild_snapshot(&self, guild_id: u64) -> GuildRankData {
@@ -456,6 +500,11 @@ impl RankStore {
         guild_id: u64,
         new_state: GuildRankData,
     ) -> anyhow::Result<()> {
+        if self.legacy_pending {
+            anyhow::bail!(
+                "legacy rank database migration is pending; restart with rank enabled before modifying rank state"
+            );
+        }
         let _persist = self.persist_lock.lock().await;
         let mut snapshot = self.database.read().await.clone();
         snapshot.guilds.insert(guild_id.to_string(), new_state);
@@ -620,6 +669,91 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "different");
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(backup);
+    }
+
+    #[test]
+    fn disabled_rank_keeps_valid_legacy_database_dormant_and_byte_exact() {
+        let path = test_path("legacy-dormant");
+        let original = concat!(
+            "initialized: true\n",
+            "settings:\n",
+            "  autorename: false\n",
+            "users:\n",
+            "  '42':\n",
+            "    level: 3\n",
+            "    original_name: Alice\n"
+        );
+        std::fs::write(&path, original).unwrap();
+
+        let store = RankStore::open_runtime(&path, 0, false).unwrap();
+        assert!(store.legacy_migration_pending());
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+        assert!(!legacy_backup_path(&path).exists());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn dormant_legacy_database_rejects_writes_without_rewrite() {
+        let path = test_path("legacy-dormant-write");
+        let original = "initialized: false\nusers: {}\n";
+        std::fs::write(&path, original).unwrap();
+        let store = RankStore::open_runtime(&path, 0, false).unwrap();
+
+        let guild = GuildRankData {
+            initialized: true,
+            ..GuildRankData::default()
+        };
+        let error = store
+            .replace_guild(10, guild)
+            .await
+            .expect_err("dormant legacy state must be read-only");
+        assert!(error.to_string().contains("migration is pending"));
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+        assert!(!legacy_backup_path(&path).exists());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn disabled_rank_rejects_invalid_legacy_database_without_rewrite() {
+        let path = test_path("legacy-dormant-invalid");
+        let original = concat!(
+            "initialized: false\n",
+            "users:\n",
+            "  '42':\n",
+            "    level: 0\n",
+            "    original_name: Alice\n"
+        );
+        std::fs::write(&path, original).unwrap();
+
+        assert!(RankStore::open_runtime(&path, 0, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+        assert!(!legacy_backup_path(&path).exists());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn disabled_rank_loads_versioned_database_normally() {
+        let path = test_path("versioned-disabled");
+        let mut database = RankDatabase::default();
+        let mut guild = GuildRankData {
+            initialized: true,
+            ..GuildRankData::default()
+        };
+        guild.users.insert(
+            "42".into(),
+            RankUserData {
+                level: 2,
+                original_name: Some("Alice".into()),
+            },
+        );
+        database.guilds.insert("10".into(), guild);
+        database.save(&path).unwrap();
+
+        let store = RankStore::open_runtime(&path, 0, false).unwrap();
+        assert!(!store.legacy_migration_pending());
+        assert!(store.guild_snapshot(10).await.initialized);
+        assert_eq!(store.guild_snapshot(10).await.users["42"].level, 2);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

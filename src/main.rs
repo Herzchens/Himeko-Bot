@@ -62,10 +62,16 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("config loaded — owner_id={}", config.permissions.owner_id);
 
-    let rank_store = Arc::new(rank::db::RankStore::open(
+    let rank_store = Arc::new(rank::db::RankStore::open_runtime(
         "database.yml",
         config.rank.legacy_guild_id(),
+        config.rank.enabled,
     )?);
+    if rank_store.legacy_migration_pending() {
+        tracing::warn!(
+            "rank is disabled and a valid legacy database was found; migration is deferred until restart with rank enabled"
+        );
+    }
 
     let default_female = config.tts.default_gender == "female";
     let state = BotState::new(default_female);
