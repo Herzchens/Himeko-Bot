@@ -493,6 +493,17 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn monthly_channel_belongs_to_guild(
+    channel: &serenity::all::Channel,
+    expected_guild_id: u64,
+) -> bool {
+    matches!(
+        channel,
+        serenity::all::Channel::Guild(guild_channel)
+            if guild_channel.guild_id.get() == expected_guild_id
+    )
+}
+
 async fn run_monthly_ping(
     store: &rank::db::RankStore,
     rank_config: &config::RankConfig,
@@ -530,6 +541,26 @@ async fn run_monthly_ping(
             .title("🎉 BẢNG VÀNG THÁNG NÀY 🎉")
             .description(lines.join("\n"));
         let channel_id = serenity::all::ChannelId::new(guild_config.leaderboard_channel_id);
+        let channel = match channel_id.to_channel(http).await {
+            Ok(channel) => channel,
+            Err(error) => {
+                tracing::error!(
+                    guild_id,
+                    channel_id = channel_id.get(),
+                    %error,
+                    "failed to resolve monthly leaderboard channel"
+                );
+                continue;
+            }
+        };
+        if !monthly_channel_belongs_to_guild(&channel, guild_id) {
+            tracing::error!(
+                guild_id,
+                channel_id = channel_id.get(),
+                "monthly leaderboard channel belongs to a different guild; refusing to send"
+            );
+            continue;
+        }
         if let Err(error) = channel_id
             .send_message(http, serenity::all::CreateMessage::new().embed(embed))
             .await
@@ -543,4 +574,22 @@ async fn run_monthly_ping(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod monthly_channel_boundary_tests {
+    use super::*;
+
+    fn guild_channel(guild_id: u64) -> serenity::all::Channel {
+        let mut channel = serenity::all::GuildChannel::default();
+        channel.guild_id = serenity::all::GuildId::new(guild_id);
+        serenity::all::Channel::Guild(channel)
+    }
+
+    #[test]
+    fn monthly_channel_accepts_only_the_configured_guild() {
+        let channel = guild_channel(10);
+        assert!(monthly_channel_belongs_to_guild(&channel, 10));
+        assert!(!monthly_channel_belongs_to_guild(&channel, 20));
+    }
 }
