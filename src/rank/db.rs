@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 
@@ -249,11 +250,20 @@ impl RankDatabase {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RankRuntimeGuildState {
+    generation: u64,
+    active: bool,
+    reconciling: bool,
+}
+
 pub struct RankStore {
     database: RwLock<RankDatabase>,
     path: PathBuf,
     persist_lock: Mutex<()>,
     guild_locks: DashMap<u64, Weak<Mutex<()>>>,
+    runtime_guilds: DashMap<u64, RankRuntimeGuildState>,
+    runtime_generation: AtomicU64,
 }
 
 impl RankStore {
@@ -265,6 +275,8 @@ impl RankStore {
             path,
             persist_lock: Mutex::new(()),
             guild_locks: DashMap::new(),
+            runtime_guilds: DashMap::new(),
+            runtime_generation: AtomicU64::new(0),
         })
     }
 
@@ -302,7 +314,134 @@ impl RankStore {
         lock.lock_owned().await
     }
 
-    pub fn clear_runtime_guild(&self, guild_id: u64) {
+    fn next_runtime_generation(&self) -> u64 {
+        loop {
+            let next = self
+                .runtime_generation
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            if next != 0 {
+                return next;
+            }
+        }
+    }
+
+    pub fn try_begin_runtime_guild_reconciliation(&self, guild_id: u64) -> Option<u64> {
+        match self.runtime_guilds.entry(guild_id) {
+            Entry::Occupied(mut entry) => {
+                if entry.get().reconciling {
+                    return None;
+                }
+                let generation = self.next_runtime_generation();
+                let state = entry.get_mut();
+                state.generation = generation;
+                state.active = false;
+                state.reconciling = true;
+                Some(generation)
+            }
+            Entry::Vacant(entry) => {
+                let generation = self.next_runtime_generation();
+                entry.insert(RankRuntimeGuildState {
+                    generation,
+                    active: false,
+                    reconciling: true,
+                });
+                Some(generation)
+            }
+        }
+    }
+
+    fn invalidate_runtime_guild(&self, guild_id: u64) -> u64 {
+        let generation = self.next_runtime_generation();
+        match self.runtime_guilds.entry(guild_id) {
+            Entry::Occupied(mut entry) => {
+                let state = entry.get_mut();
+                state.generation = generation;
+                state.active = false;
+                state.reconciling = false;
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(RankRuntimeGuildState {
+                    generation,
+                    active: false,
+                    reconciling: false,
+                });
+            }
+        }
+        generation
+    }
+
+    pub async fn invalidate_runtime_guild_guarded(&self, guild_id: u64) -> u64 {
+        let _operation = self.operation_guard(guild_id).await;
+        self.invalidate_runtime_guild(guild_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalidate_runtime_guild_for_test(&self, guild_id: u64) -> u64 {
+        self.invalidate_runtime_guild(guild_id)
+    }
+
+    pub fn runtime_guild_generation_is_current(&self, guild_id: u64, generation: u64) -> bool {
+        self.runtime_guilds
+            .get(&guild_id)
+            .is_some_and(|state| state.generation == generation)
+    }
+
+    pub fn complete_runtime_guild_reconciliation(&self, guild_id: u64, generation: u64) -> bool {
+        let Entry::Occupied(mut entry) = self.runtime_guilds.entry(guild_id) else {
+            return false;
+        };
+        let state = entry.get_mut();
+        if state.generation != generation {
+            return false;
+        }
+        state.active = true;
+        state.reconciling = false;
+        true
+    }
+
+    pub fn abort_runtime_guild_reconciliation(&self, guild_id: u64, generation: u64) {
+        let Entry::Occupied(mut entry) = self.runtime_guilds.entry(guild_id) else {
+            return;
+        };
+        let state = entry.get_mut();
+        if state.generation != generation {
+            return;
+        }
+        state.active = false;
+        state.reconciling = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn runtime_guild_reconciliation_in_progress(&self, guild_id: u64) -> bool {
+        self.runtime_guilds
+            .get(&guild_id)
+            .is_some_and(|state| state.reconciling)
+    }
+
+    pub fn runtime_guild_needs_reconciliation(&self, guild_id: u64) -> bool {
+        self.runtime_guilds
+            .get(&guild_id)
+            .is_none_or(|state| !state.active && !state.reconciling)
+    }
+
+    pub fn is_runtime_guild_active(&self, guild_id: u64) -> bool {
+        self.runtime_guilds
+            .get(&guild_id)
+            .is_some_and(|state| state.active)
+    }
+
+    pub fn clear_runtime_guild(&self, guild_id: u64, invalidated_generation: u64) {
+        match self.runtime_guilds.entry(guild_id) {
+            Entry::Occupied(entry)
+                if entry.get().generation == invalidated_generation
+                    && !entry.get().active
+                    && !entry.get().reconciling =>
+            {
+                entry.remove();
+            }
+            _ => {}
+        }
         let Entry::Occupied(entry) = self.guild_locks.entry(guild_id) else {
             return;
         };
@@ -556,6 +695,129 @@ mod tests {
         assert_eq!(store.runtime_lock_count(), 1);
     }
 
+    #[test]
+    fn duplicate_runtime_reconciliation_is_rejected_without_replacing_generation() {
+        let path = test_path("runtime-reconciliation-singleflight");
+        let store = RankStore::open(&path, 0).unwrap();
+        let generation = store
+            .try_begin_runtime_guild_reconciliation(10)
+            .expect("first reconciliation must be admitted");
+        assert!(store.runtime_guild_generation_is_current(10, generation));
+
+        assert!(store.try_begin_runtime_guild_reconciliation(10).is_none());
+        assert!(store.runtime_guild_generation_is_current(10, generation));
+        assert!(store.runtime_guild_reconciliation_in_progress(10));
+
+        store.abort_runtime_guild_reconciliation(10, generation);
+        let retry = store
+            .try_begin_runtime_guild_reconciliation(10)
+            .expect("retry after abort must be admitted");
+        assert_ne!(generation, retry);
+    }
+
+    #[test]
+    fn runtime_reconciliation_state_blocks_duplicate_start_and_recovers_after_abort() {
+        let path = test_path("runtime-reconciliation-state");
+        let store = RankStore::open(&path, 0).unwrap();
+        assert!(store.runtime_guild_needs_reconciliation(10));
+
+        let generation = store
+            .try_begin_runtime_guild_reconciliation(10)
+            .expect("fresh reconciliation must be admitted");
+        assert!(store.runtime_guild_reconciliation_in_progress(10));
+        assert!(!store.runtime_guild_needs_reconciliation(10));
+        assert!(!store.is_runtime_guild_active(10));
+
+        store.abort_runtime_guild_reconciliation(10, generation);
+        assert!(!store.runtime_guild_reconciliation_in_progress(10));
+        assert!(store.runtime_guild_needs_reconciliation(10));
+
+        let retry = store
+            .try_begin_runtime_guild_reconciliation(10)
+            .expect("fresh reconciliation must be admitted");
+        assert_ne!(generation, retry);
+        assert!(store.complete_runtime_guild_reconciliation(10, retry));
+        assert!(store.is_runtime_guild_active(10));
+        assert!(!store.runtime_guild_needs_reconciliation(10));
+    }
+
+    #[test]
+    fn runtime_generation_never_reuses_stale_token_after_clear_and_recreate() {
+        let path = test_path("runtime-generation-aba");
+        let store = RankStore::open(&path, 0).unwrap();
+        let stale = store
+            .try_begin_runtime_guild_reconciliation(10)
+            .expect("fresh reconciliation must be admitted");
+        let invalidated = store.invalidate_runtime_guild(10);
+        assert_ne!(stale, invalidated);
+        store.clear_runtime_guild(10, invalidated);
+
+        let current = store
+            .try_begin_runtime_guild_reconciliation(10)
+            .expect("fresh reconciliation must be admitted");
+        assert_ne!(stale, current);
+        assert!(store.runtime_guild_generation_is_current(10, current));
+        assert!(!store.runtime_guild_generation_is_current(10, stale));
+        assert!(!store.complete_runtime_guild_reconciliation(10, stale));
+        assert!(store.complete_runtime_guild_reconciliation(10, current));
+        assert!(store.is_runtime_guild_active(10));
+    }
+
+    #[test]
+    fn stale_permanent_cleanup_cannot_remove_newer_runtime_generation() {
+        let path = test_path("runtime-generation-cleanup-race");
+        let store = RankStore::open(&path, 0).unwrap();
+        let old = store
+            .try_begin_runtime_guild_reconciliation(10)
+            .expect("fresh reconciliation must be admitted");
+        let invalidated = store.invalidate_runtime_guild(10);
+        assert_ne!(old, invalidated);
+
+        let current = store
+            .try_begin_runtime_guild_reconciliation(10)
+            .expect("fresh reconciliation must be admitted");
+        store.clear_runtime_guild(10, invalidated);
+        assert!(store.runtime_guild_generation_is_current(10, current));
+        assert!(store.complete_runtime_guild_reconciliation(10, current));
+        assert!(store.is_runtime_guild_active(10));
+    }
+
+    #[test]
+    fn runtime_reconciliation_generation_prevents_stale_reactivation() {
+        let path = test_path("runtime-generation");
+        let store = RankStore::open(&path, 0).unwrap();
+        let generation = store
+            .try_begin_runtime_guild_reconciliation(10)
+            .expect("fresh reconciliation must be admitted");
+        assert!(!store.is_runtime_guild_active(10));
+        assert!(store.runtime_guild_generation_is_current(10, generation));
+
+        store.invalidate_runtime_guild(10);
+        assert!(!store.runtime_guild_generation_is_current(10, generation));
+        assert!(!store.complete_runtime_guild_reconciliation(10, generation));
+        assert!(!store.is_runtime_guild_active(10));
+    }
+
+    #[test]
+    fn runtime_reconciliation_generation_is_isolated_by_guild() {
+        let path = test_path("runtime-generation-isolation");
+        let store = RankStore::open(&path, 0).unwrap();
+        let a = store
+            .try_begin_runtime_guild_reconciliation(10)
+            .expect("fresh reconciliation must be admitted");
+        let b = store
+            .try_begin_runtime_guild_reconciliation(20)
+            .expect("fresh reconciliation must be admitted");
+        assert!(store.complete_runtime_guild_reconciliation(10, a));
+        assert!(store.complete_runtime_guild_reconciliation(20, b));
+        assert!(store.is_runtime_guild_active(10));
+        assert!(store.is_runtime_guild_active(20));
+
+        store.invalidate_runtime_guild(10);
+        assert!(!store.is_runtime_guild_active(10));
+        assert!(store.is_runtime_guild_active(20));
+    }
+
     #[tokio::test]
     async fn clearing_runtime_state_never_replaces_a_live_guild_lock() {
         let path = test_path("live-lock");
@@ -565,11 +827,12 @@ mod tests {
             .runtime_lock_identity(10)
             .expect("live operation lock must be registered");
 
-        store.clear_runtime_guild(10);
+        let invalidated = store.invalidate_runtime_guild(10);
+        store.clear_runtime_guild(10, invalidated);
         assert_eq!(store.runtime_lock_identity(10), Some(identity));
 
         drop(guard);
-        store.clear_runtime_guild(10);
+        store.clear_runtime_guild(10, invalidated);
         assert_eq!(store.runtime_lock_identity(10), None);
     }
 }

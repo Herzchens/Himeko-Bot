@@ -538,13 +538,19 @@ pub async fn remove_rank<R: RankRemote>(
     })
 }
 
-pub async fn rescan<R: RankRemote>(
+async fn rescan_inner<R: RankRemote>(
     store: &RankStore,
     config: &GuildRankConfig,
     guild_id: u64,
     remote: &R,
+    expected_generation: Option<u64>,
 ) -> anyhow::Result<RescanReport> {
     let _operation = store.operation_guard(guild_id).await;
+    if expected_generation
+        .is_some_and(|generation| !store.runtime_guild_generation_is_current(guild_id, generation))
+    {
+        anyhow::bail!("rank rescan invalidated by guild lifecycle change");
+    }
     let previous = store.guild_snapshot(guild_id).await;
     let previous_initialized = previous.initialized;
     let max_level = config.max_level();
@@ -667,16 +673,68 @@ pub async fn rescan<R: RankRemote>(
     })
 }
 
-pub async fn initialize_if_needed<R: RankRemote>(
+pub async fn reconcile_guild<R: RankRemote>(
     store: &RankStore,
     config: &GuildRankConfig,
     guild_id: u64,
     remote: &R,
-) -> anyhow::Result<Option<RescanReport>> {
-    if store.guild_snapshot(guild_id).await.initialized {
-        return Ok(None);
+) -> anyhow::Result<RescanReport> {
+    let generation = store
+        .try_begin_runtime_guild_reconciliation(guild_id)
+        .ok_or_else(|| {
+            anyhow::anyhow!("rank reconciliation is already in progress for guild {guild_id}")
+        })?;
+    let result: anyhow::Result<RescanReport> = async {
+        let report = rescan_for_generation(store, config, guild_id, remote, generation).await?;
+        if !store.runtime_guild_generation_is_current(guild_id, generation) {
+            anyhow::bail!("rank reconciliation invalidated by guild lifecycle change");
+        }
+
+        let state = store.guild_snapshot(guild_id).await;
+        for user_id in state.users.keys() {
+            if !store.runtime_guild_generation_is_current(guild_id, generation) {
+                anyhow::bail!("rank reconciliation invalidated by guild lifecycle change");
+            }
+            let user_id = user_id.parse::<u64>().map_err(|error| {
+                anyhow::anyhow!("invalid rank user id {user_id} during reconciliation: {error}")
+            })?;
+            sync_member_nickname_for_generation(
+                store, config, guild_id, user_id, remote, generation,
+            )
+            .await?;
+        }
+
+        if !store.complete_runtime_guild_reconciliation(guild_id, generation) {
+            anyhow::bail!("rank reconciliation invalidated by guild lifecycle change");
+        }
+        Ok(report)
     }
-    rescan(store, config, guild_id, remote).await.map(Some)
+    .await;
+
+    if result.is_err() {
+        store.abort_runtime_guild_reconciliation(guild_id, generation);
+    }
+    result
+}
+
+#[cfg(test)]
+pub async fn rescan<R: RankRemote>(
+    store: &RankStore,
+    config: &GuildRankConfig,
+    guild_id: u64,
+    remote: &R,
+) -> anyhow::Result<RescanReport> {
+    rescan_inner(store, config, guild_id, remote, None).await
+}
+
+async fn rescan_for_generation<R: RankRemote>(
+    store: &RankStore,
+    config: &GuildRankConfig,
+    guild_id: u64,
+    remote: &R,
+    generation: u64,
+) -> anyhow::Result<RescanReport> {
+    rescan_inner(store, config, guild_id, remote, Some(generation)).await
 }
 
 pub async fn set_autorename(store: &RankStore, guild_id: u64, enabled: bool) -> anyhow::Result<()> {
@@ -700,14 +758,21 @@ pub async fn remove_departed_user(
     Ok(removed)
 }
 
-pub async fn sync_member_nickname<R: RankRemote>(
+async fn sync_member_nickname_inner<R: RankRemote>(
     store: &RankStore,
     config: &GuildRankConfig,
     guild_id: u64,
     user_id: u64,
     remote: &R,
+    expected_generation: Option<u64>,
 ) -> anyhow::Result<()> {
     let _operation = store.operation_guard(guild_id).await;
+    if expected_generation
+        .is_some_and(|generation| !store.runtime_guild_generation_is_current(guild_id, generation))
+    {
+        anyhow::bail!("rank projection invalidated by guild lifecycle change");
+    }
+
     let guild = store.guild_snapshot(guild_id).await;
     if !guild.initialized {
         return Ok(());
@@ -740,6 +805,27 @@ pub async fn sync_member_nickname<R: RankRemote>(
             .await?;
     }
     Ok(())
+}
+
+pub async fn sync_member_nickname<R: RankRemote>(
+    store: &RankStore,
+    config: &GuildRankConfig,
+    guild_id: u64,
+    user_id: u64,
+    remote: &R,
+) -> anyhow::Result<()> {
+    sync_member_nickname_inner(store, config, guild_id, user_id, remote, None).await
+}
+
+async fn sync_member_nickname_for_generation<R: RankRemote>(
+    store: &RankStore,
+    config: &GuildRankConfig,
+    guild_id: u64,
+    user_id: u64,
+    remote: &R,
+    generation: u64,
+) -> anyhow::Result<()> {
+    sync_member_nickname_inner(store, config, guild_id, user_id, remote, Some(generation)).await
 }
 
 pub fn leaderboard(state: &GuildRankData) -> Vec<(String, u8)> {
@@ -827,7 +913,11 @@ mod tests {
             guild_id: u64,
             user_id: u64,
         ) -> anyhow::Result<MemberSnapshot> {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            if state.fail == Some("fetch_member") {
+                state.fail = None;
+                anyhow::bail!("injected fetch member failure");
+            }
             let mut snapshot = state
                 .members
                 .get(&(guild_id, user_id))
@@ -1413,6 +1503,281 @@ mod tests {
             Some("Free nickname")
         );
         assert!(leaderboard(&store.guild_snapshot(1).await).is_empty());
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[tokio::test]
+    async fn runtime_reconciliation_prunes_departed_users_and_marks_guild_active() {
+        let file = path("runtime-reconcile-success");
+        let store = RankStore::open(&file, 0).unwrap();
+        let mut state = GuildRankData {
+            initialized: true,
+            ..GuildRankData::default()
+        };
+        state.users.insert(
+            "42".into(),
+            RankUserData {
+                level: 2,
+                original_name: Some("Alice".into()),
+            },
+        );
+        state.users.insert(
+            "99".into(),
+            RankUserData {
+                level: 1,
+                original_name: Some("Departed".into()),
+            },
+        );
+        store.replace_guild(1, state).await.unwrap();
+
+        let remote = FakeRemote::default();
+        remote.state.lock().unwrap().pages.insert(
+            1,
+            vec![vec![MemberSnapshot {
+                user_id: 42,
+                username: "Alice".into(),
+                nick: Some("Free nickname".into()),
+                roles: vec![],
+                is_bot: false,
+                can_rename: true,
+            }]],
+        );
+        remote.member(1, 42, Some("Free nickname"), &[]);
+
+        let report = reconcile_guild(&store, &config(), 1, &remote)
+            .await
+            .unwrap();
+        assert_eq!(report.removed, 1);
+        assert!(store.is_runtime_guild_active(1));
+        let state = store.guild_snapshot(1).await;
+        assert_eq!(state.users.len(), 1);
+        assert_eq!(state.users["42"].level, 2);
+        assert!(remote.has_role(1, 42, 9));
+        assert_eq!(remote.snapshot(1, 42).nick.as_deref(), Some("BRONZE 2 SAO"));
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[tokio::test]
+    async fn rescan_rechecks_generation_after_acquiring_operation_lock() {
+        let file = path("runtime-rescan-generation-race");
+        let store = RankStore::open(&file, 0).unwrap();
+        let mut state = GuildRankData {
+            initialized: true,
+            ..GuildRankData::default()
+        };
+        state.users.insert(
+            "42".into(),
+            RankUserData {
+                level: 2,
+                original_name: Some("Alice".into()),
+            },
+        );
+        store.replace_guild(1, state.clone()).await.unwrap();
+
+        let remote = FakeRemote::default();
+        let generation = store
+            .try_begin_runtime_guild_reconciliation(1)
+            .expect("fresh reconciliation must be admitted");
+        let operation = store.operation_guard(1).await;
+        let rank_config = config();
+        let mut stale_rescan = Box::pin(rescan_for_generation(
+            &store,
+            &rank_config,
+            1,
+            &remote,
+            generation,
+        ));
+
+        tokio::select! {
+            biased;
+            result = &mut stale_rescan => panic!("rescan bypassed the held operation lock: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        let invalidated = store.invalidate_runtime_guild_for_test(1);
+        assert_ne!(generation, invalidated);
+        remote.fail_next("list");
+        drop(operation);
+
+        let error = stale_rescan
+            .await
+            .expect_err("stale rescan must be rejected after acquiring the operation lock");
+        assert!(error.to_string().contains("invalidated"));
+        assert_eq!(store.guild_snapshot(1).await, state);
+
+        let list_error = rescan(&store, &rank_config, 1, &remote)
+            .await
+            .expect_err("stale rescan must not consume the injected list failure");
+        assert!(list_error.to_string().contains("injected list failure"));
+        assert_eq!(store.guild_snapshot(1).await, state);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[tokio::test]
+    async fn projection_rechecks_generation_after_acquiring_operation_lock() {
+        let file = path("runtime-projection-generation-race");
+        let store = RankStore::open(&file, 0).unwrap();
+        let mut state = GuildRankData {
+            initialized: true,
+            ..GuildRankData::default()
+        };
+        state.users.insert(
+            "42".into(),
+            RankUserData {
+                level: 2,
+                original_name: Some("Alice".into()),
+            },
+        );
+        store.replace_guild(1, state).await.unwrap();
+
+        let remote = FakeRemote::default();
+        remote.member(1, 42, Some("Free nickname"), &[]);
+        let generation = store
+            .try_begin_runtime_guild_reconciliation(1)
+            .expect("fresh reconciliation must be admitted");
+        let operation = store.operation_guard(1).await;
+        let rank_config = config();
+        let mut projection = Box::pin(sync_member_nickname_for_generation(
+            &store,
+            &rank_config,
+            1,
+            42,
+            &remote,
+            generation,
+        ));
+
+        tokio::select! {
+            biased;
+            result = &mut projection => panic!("projection bypassed the held operation lock: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        let invalidated = store.invalidate_runtime_guild_for_test(1);
+        assert_ne!(generation, invalidated);
+        drop(operation);
+
+        let error = projection
+            .await
+            .expect_err("stale projection must be rejected after acquiring the operation lock");
+        assert!(error.to_string().contains("invalidated"));
+        assert!(!remote.has_role(1, 42, 9));
+        assert_eq!(
+            remote.snapshot(1, 42).nick.as_deref(),
+            Some("Free nickname")
+        );
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[tokio::test]
+    async fn duplicate_reconciliation_is_rejected_before_remote_scan() {
+        let file = path("runtime-reconciliation-singleflight-service");
+        let store = RankStore::open(&file, 0).unwrap();
+        let generation = store
+            .try_begin_runtime_guild_reconciliation(1)
+            .expect("first reconciliation must be admitted");
+        let remote = FakeRemote::default();
+        remote.fail_next("list");
+
+        let error = reconcile_guild(&store, &config(), 1, &remote)
+            .await
+            .expect_err("duplicate reconciliation must be rejected");
+        assert!(error.to_string().contains("already in progress"));
+        assert!(store.runtime_guild_generation_is_current(1, generation));
+
+        store.abort_runtime_guild_reconciliation(1, generation);
+        let list_error = rescan(&store, &config(), 1, &remote)
+            .await
+            .expect_err("duplicate reconciliation must not consume the injected list failure");
+        assert!(list_error.to_string().contains("injected list failure"));
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[tokio::test]
+    async fn failed_runtime_projection_never_marks_guild_active() {
+        let file = path("runtime-projection-failure");
+        let store = RankStore::open(&file, 0).unwrap();
+        let mut state = GuildRankData {
+            initialized: true,
+            ..GuildRankData::default()
+        };
+        state.users.insert(
+            "42".into(),
+            RankUserData {
+                level: 2,
+                original_name: Some("Alice".into()),
+            },
+        );
+        store.replace_guild(1, state).await.unwrap();
+
+        let remote = FakeRemote::default();
+        remote.state.lock().unwrap().pages.insert(
+            1,
+            vec![vec![MemberSnapshot {
+                user_id: 42,
+                username: "Alice".into(),
+                nick: Some("Free nickname".into()),
+                roles: vec![],
+                is_bot: false,
+                can_rename: true,
+            }]],
+        );
+        remote.member(1, 42, Some("Free nickname"), &[]);
+        remote.fail_next("add_role");
+
+        assert!(reconcile_guild(&store, &config(), 1, &remote)
+            .await
+            .is_err());
+        assert!(!store.is_runtime_guild_active(1));
+        assert_eq!(store.guild_snapshot(1).await.users["42"].level, 2);
+        assert!(!remote.has_role(1, 42, 9));
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_invalidation_prevents_stale_reconciliation_activation() {
+        let file = path("runtime-lifecycle-race");
+        let store = RankStore::open(&file, 0).unwrap();
+        let generation = store
+            .try_begin_runtime_guild_reconciliation(1)
+            .expect("fresh reconciliation must be admitted");
+        store.invalidate_runtime_guild_for_test(1);
+        assert!(!store.runtime_guild_generation_is_current(1, generation));
+        assert!(!store.complete_runtime_guild_reconciliation(1, generation));
+        assert!(!store.is_runtime_guild_active(1));
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[tokio::test]
+    async fn failed_runtime_reconciliation_leaves_guild_inactive_and_database_unchanged() {
+        let file = path("runtime-reconcile-failure");
+        let store = RankStore::open(&file, 0).unwrap();
+        let mut state = GuildRankData {
+            initialized: true,
+            ..GuildRankData::default()
+        };
+        state.users.insert(
+            "42".into(),
+            RankUserData {
+                level: 2,
+                original_name: Some("Alice".into()),
+            },
+        );
+        store.replace_guild(1, state.clone()).await.unwrap();
+        let active_generation = store
+            .try_begin_runtime_guild_reconciliation(1)
+            .expect("fresh reconciliation must be admitted");
+        assert!(store.complete_runtime_guild_reconciliation(1, active_generation));
+        assert!(store.is_runtime_guild_active(1));
+
+        let remote = FakeRemote::default();
+        remote.fail_next("list");
+        assert!(reconcile_guild(&store, &config(), 1, &remote)
+            .await
+            .is_err());
+        assert!(!store.is_runtime_guild_active(1));
+        assert!(!store.runtime_guild_reconciliation_in_progress(1));
+        assert!(store.runtime_guild_needs_reconciliation(1));
+        assert_eq!(store.guild_snapshot(1).await, state);
         let _ = std::fs::remove_file(file);
     }
 

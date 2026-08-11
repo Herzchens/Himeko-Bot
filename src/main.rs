@@ -387,7 +387,7 @@ async fn main() -> anyhow::Result<()> {
                         ctx.cache.current_user().id,
                     );
                     for (guild_id, rank_config) in config_clone.rank.configured_guilds()? {
-                        match rank::service::initialize_if_needed(
+                        match rank::service::reconcile_guild(
                             &rank_store_setup,
                             &rank_config,
                             guild_id,
@@ -395,21 +395,17 @@ async fn main() -> anyhow::Result<()> {
                         )
                         .await
                         {
-                            Ok(Some(report)) => tracing::info!(
+                            Ok(report) => tracing::info!(
                                 guild_id,
                                 added = report.added,
                                 updated = report.updated,
                                 removed = report.removed,
-                                "first-run rank scan complete"
-                            ),
-                            Ok(None) => tracing::debug!(
-                                guild_id,
-                                "rank guild already initialized"
+                                "startup rank reconciliation complete"
                             ),
                             Err(error) => tracing::error!(
                                 guild_id,
                                 %error,
-                                "first-run rank scan failed; guild remains uninitialized"
+                                "startup rank reconciliation failed; scheduled rank work stays inactive"
                             ),
                         }
                     }
@@ -497,6 +493,10 @@ async fn run_monthly_ping(
     http: &Arc<serenity::all::Http>,
 ) -> anyhow::Result<()> {
     for (guild_id, guild_config) in rank_config.configured_guilds()? {
+        if !store.is_runtime_guild_active(guild_id) {
+            tracing::debug!(guild_id, "skipping monthly rank work for inactive guild");
+            continue;
+        }
         let state = store.guild_snapshot(guild_id).await;
         let top3 = rank::service::leaderboard(&state)
             .into_iter()
