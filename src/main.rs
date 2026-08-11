@@ -101,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::anyhow!("tts.supertonic section required when provider = \"supertonic\"")
             })?;
             tracing::info!(server = %st_cfg.server_url, "using Supertonic engine");
-            Arc::new(SupertonicEngine::new(st_cfg))
+            Arc::new(SupertonicEngine::new(st_cfg).await?)
         }
         "openai" => {
             let oa_cfg = config.tts.get_openai_config().ok_or_else(|| {
