@@ -312,13 +312,10 @@ pub async fn promote<R: RankRemote>(
     }
 
     let new_level = old_level + 1;
-    let old_expected = (old_level > 0)
-        .then(|| logic::format_nickname(config, old_level))
-        .transpose()?;
     let mut expected = logic::format_nickname(config, new_level)?;
-    if let Some(old_expected) = old_expected {
-        if member.display_name().starts_with(&old_expected) {
-            expected.push_str(&member.display_name()[old_expected.len()..]);
+    if old_level > 0 {
+        if let Some(suffix) = logic::managed_suffix(config, member.display_name(), old_level) {
+            expected.push_str(suffix);
         }
     }
 
@@ -414,10 +411,9 @@ pub async fn demote<R: RankRemote>(
     let desired_nick = if removing {
         previous.original_name.clone()
     } else {
-        let old_expected = logic::format_nickname(config, previous.level)?;
         let mut new_expected = logic::format_nickname(config, new_level)?;
-        if member.display_name().starts_with(&old_expected) {
-            new_expected.push_str(&member.display_name()[old_expected.len()..]);
+        if let Some(suffix) = logic::managed_suffix(config, member.display_name(), previous.level) {
+            new_expected.push_str(suffix);
         }
         Some(new_expected)
     };
@@ -1054,6 +1050,39 @@ mod tests {
                 .as_deref(),
             Some("Alice-B")
         );
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[tokio::test]
+    async fn rank_changes_preserve_only_boundary_valid_custom_suffixes() {
+        let file = path("suffix-boundary");
+        let store = RankStore::open(&file, 0).unwrap();
+        initialize_guild(&store, 1).await;
+        let remote = FakeRemote::default();
+
+        remote.member(1, 42, Some("Alice"), &[]);
+        promote(&store, &config(), 1, 42, &remote).await.unwrap();
+        remote.member(1, 42, Some("BRONZE 1 SAO | custom"), &[9]);
+        promote(&store, &config(), 1, 42, &remote).await.unwrap();
+        assert_eq!(
+            remote.snapshot(1, 42).nick.as_deref(),
+            Some("BRONZE 2 SAO | custom")
+        );
+
+        remote.member(1, 42, Some("BRONZE 2 SAOXYZ"), &[9]);
+        promote(&store, &config(), 1, 42, &remote).await.unwrap();
+        assert_eq!(remote.snapshot(1, 42).nick.as_deref(), Some("BRONZE 3 SAO"));
+
+        remote.member(1, 42, Some("BRONZE 3 SAO | keep"), &[9]);
+        demote(&store, &config(), 1, 42, &remote).await.unwrap();
+        assert_eq!(
+            remote.snapshot(1, 42).nick.as_deref(),
+            Some("BRONZE 2 SAO | keep")
+        );
+
+        remote.member(1, 42, Some("BRONZE 2 SAOGARBAGE"), &[9]);
+        demote(&store, &config(), 1, 42, &remote).await.unwrap();
+        assert_eq!(remote.snapshot(1, 42).nick.as_deref(), Some("BRONZE 1 SAO"));
         let _ = std::fs::remove_file(file);
     }
 

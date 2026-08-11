@@ -46,6 +46,15 @@ pub fn parse_nickname(config: &GuildRankConfig, nick: &str) -> Option<u8> {
     best.map(|(_, level)| level)
 }
 
+pub fn managed_suffix<'a>(config: &GuildRankConfig, nick: &'a str, level: u8) -> Option<&'a str> {
+    let prefix = format_nickname(config, level).ok()?;
+    if starts_with_boundary(nick, &prefix) {
+        Some(&nick[prefix.len()..])
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,6 +104,29 @@ mod tests {
             );
         }
         assert_eq!(parse_nickname(&config, "BRONZE PRO | Alice"), Some(13));
+    }
+
+    #[test]
+    fn managed_suffix_uses_the_same_boundary_rule_as_rank_parsing() {
+        let config = GuildRankConfig {
+            enabled: true,
+            target_role_id: 1,
+            leaderboard_channel_id: 2,
+            stars_per_rank: 3,
+            ranks: vec!["BRONZE".into()],
+        };
+
+        assert_eq!(managed_suffix(&config, "BRONZE 2 SAO", 2), Some(""));
+        assert_eq!(
+            managed_suffix(&config, "BRONZE 2 SAO | custom", 2),
+            Some(" | custom")
+        );
+        assert_eq!(
+            managed_suffix(&config, "BRONZE 2 SAO - legacy", 2),
+            Some(" - legacy")
+        );
+        assert_eq!(managed_suffix(&config, "BRONZE 2 SAOXYZ", 2), None);
+        assert_eq!(managed_suffix(&config, "XBRONZE 2 SAO | custom", 2), None);
     }
 
     #[test]
