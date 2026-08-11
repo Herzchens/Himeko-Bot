@@ -407,11 +407,20 @@ pub async fn handle_message(
             return None;
         }
 
-        let logical_chunks =
-            crate::tts::chunking::split_soft_chars(&processed, config.tts.max_chars);
-        if logical_chunks.is_empty() {
-            return None;
-        }
+        let processed_graphemes =
+            match crate::tts::validate_admission_limit(&processed, config.tts.max_chars) {
+                Ok(graphemes) => graphemes,
+                Err(error) => {
+                    tracing::warn!(
+                        guild = %guild_id,
+                        user = %msg.author.id,
+                        sequence,
+                        error = %error,
+                        "TTS message rejected by configured admission limit"
+                    );
+                    return None;
+                }
+            };
 
         let is_female = data.state.is_female(msg.author.id);
         let voice = select_voice(&config, is_english, is_female);
@@ -419,35 +428,30 @@ pub async fn handle_message(
         let synthesis_permit = ticket.acquire_synthesis(&data.tts_scheduler).await?;
 
         let start_time = std::time::Instant::now();
-        let mut audio_chunks = Vec::new();
-        for chunk in &logical_chunks {
-            match tts_engine.synthesize_chunks(chunk, &voice).await {
-                Ok(chunks)
-                    if !chunks.is_empty() && chunks.iter().all(|bytes| !bytes.is_empty()) =>
-                {
-                    audio_chunks.extend(chunks);
-                }
-                Ok(_) => {
-                    tracing::warn!(
-                        guild = %guild_id,
-                        user = %msg.author.id,
-                        sequence,
-                        "TTS engine returned empty audio chunks"
-                    );
-                    return None;
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        guild = %guild_id,
-                        user = %msg.author.id,
-                        sequence,
-                        error = %error,
-                        "TTS synthesis failed"
-                    );
-                    return None;
-                }
+        let audio_chunks = match tts_engine.synthesize_chunks(&processed, &voice).await {
+            Ok(chunks) if !chunks.is_empty() && chunks.iter().all(|bytes| !bytes.is_empty()) => {
+                chunks
             }
-        }
+            Ok(_) => {
+                tracing::warn!(
+                    guild = %guild_id,
+                    user = %msg.author.id,
+                    sequence,
+                    "TTS engine returned empty audio chunks"
+                );
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    guild = %guild_id,
+                    user = %msg.author.id,
+                    sequence,
+                    error = %error,
+                    "TTS synthesis failed"
+                );
+                return None;
+            }
+        };
         drop(synthesis_permit);
 
         if !data.state.is_current_session(guild_id, session.generation) {
@@ -467,7 +471,7 @@ pub async fn handle_message(
             user = %msg.author.id,
             provider = %config.tts.provider,
             chars = processed.chars().count(),
-            logical_chunks = logical_chunks.len(),
+            graphemes = processed_graphemes,
             audio_chunks = audio_chunks.len(),
             sequence,
             voice = %log_voice,
