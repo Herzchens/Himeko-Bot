@@ -377,6 +377,27 @@ impl Config {
         Ok(config)
     }
 
+    pub fn validate_hot_reload_from(&self, current: &Self) -> anyhow::Result<()> {
+        if self.bot.token != current.bot.token {
+            anyhow::bail!("bot.token is startup-only");
+        }
+        if self.bot.application_id != current.bot.application_id {
+            anyhow::bail!("bot.application_id is startup-only");
+        }
+        if self.console_chat != current.console_chat {
+            anyhow::bail!("console_chat is startup-only");
+        }
+        if self.logging.webhook_url != current.logging.webhook_url {
+            anyhow::bail!("logging.webhook_url is startup-only");
+        }
+        if self.rank != current.rank {
+            anyhow::bail!(
+                "rank configuration is startup-only because reconciliation and the monthly scheduler are created at startup"
+            );
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
         if self.bot.token.is_empty() || self.bot.token == "YOUR_DISCORD_BOT_TOKEN" {
             anyhow::bail!("bot.token must be set to a valid Discord bot token");
@@ -430,7 +451,7 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RankConfig {
     #[serde(default)]
@@ -449,7 +470,7 @@ pub struct RankConfig {
     pub guilds: HashMap<String, GuildRankConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GuildRankConfig {
     #[serde(default = "default_true")]
@@ -646,7 +667,7 @@ impl RankConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 pub struct VoiceStatusConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -664,7 +685,7 @@ fn default_voice_status_interval() -> u64 {
     300
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 pub struct ConsoleChatConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -698,6 +719,53 @@ tts:
 "#,
         )
         .expect("test config must parse")
+    }
+
+    #[test]
+    fn hot_reload_rejects_startup_owned_sections() {
+        let current = valid_config();
+
+        let mut changed = valid_config();
+        changed.bot.token = "different-token".to_string();
+        assert!(changed.validate_hot_reload_from(&current).is_err());
+
+        let mut changed = valid_config();
+        changed.bot.application_id = 2;
+        assert!(changed.validate_hot_reload_from(&current).is_err());
+
+        let mut changed = valid_config();
+        changed.console_chat.enabled = true;
+        assert!(changed.validate_hot_reload_from(&current).is_err());
+
+        let mut changed = valid_config();
+        changed.console_chat.default_channel_id = 99;
+        assert!(changed.validate_hot_reload_from(&current).is_err());
+
+        let mut changed = valid_config();
+        changed.logging.webhook_url = "https://example.invalid/webhook".to_string();
+        assert!(changed.validate_hot_reload_from(&current).is_err());
+
+        let mut changed = valid_config();
+        changed.rank.enabled = true;
+        assert!(changed.validate_hot_reload_from(&current).is_err());
+    }
+
+    #[test]
+    fn hot_reload_allows_runtime_owned_sections() {
+        let current = valid_config();
+        let mut changed = valid_config();
+        changed.tts.max_chars = 123;
+        changed.tts.default_gender = "male".to_string();
+        changed.abbreviations.insert("x".into(), "runtime".into());
+        changed.ai.enabled = true;
+        changed.ai.api_key = "test".into();
+        changed.permissions.allowed_users.push(42);
+        changed.voice_status.enabled = true;
+        changed.voice_status.channel_id = 10;
+        changed.voice_status.interval_secs = 30;
+        changed.voice_status.steps = vec!["ready".into()];
+        changed.logging.control_channel_id = 99;
+        assert!(changed.validate_hot_reload_from(&current).is_ok());
     }
 
     #[test]
