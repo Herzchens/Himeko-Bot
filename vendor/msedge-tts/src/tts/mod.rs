@@ -115,8 +115,24 @@ impl Payload {
             }
             tungstenite::Message::Binary(bytes) => {
                 if *turn_start || *response {
+                    if bytes.len() < 2 {
+                        return Err(Error::UnexpectedMessage(
+                            "binary message is missing the two-byte header length".to_string(),
+                        ));
+                    }
                     let header_len = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
-                    Ok(Some(Payload::AudioBytes((bytes, header_len + 2))))
+                    let audio_index = header_len.checked_add(2).ok_or_else(|| {
+                        Error::UnexpectedMessage(
+                            "binary message header length overflowed the payload index".to_string(),
+                        )
+                    })?;
+                    if audio_index > bytes.len() {
+                        return Err(Error::UnexpectedMessage(format!(
+                            "binary message header ends at byte {audio_index}, beyond payload length {}",
+                            bytes.len()
+                        )));
+                    }
+                    Ok(Some(Payload::AudioBytes((bytes, audio_index))))
                 } else {
                     Ok(None)
                 }
@@ -270,3 +286,51 @@ async fn websocket_connect_tokio_async() -> Result<
 
 #[cfg(feature = "proxy")]
 mod proxy;
+
+#[cfg(test)]
+mod malformed_binary_fault_tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn process_binary(bytes: Vec<u8>) -> std::thread::Result<Result<Option<Payload>>> {
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut turn_start = true;
+            let mut response = false;
+            let mut turn_end = false;
+            Payload::process(
+                tungstenite::Message::Binary(bytes.into()),
+                &mut turn_start,
+                &mut response,
+                &mut turn_end,
+            )
+        }))
+    }
+
+    #[test]
+    fn short_binary_frames_return_error_instead_of_panicking() {
+        for bytes in [Vec::<u8>::new(), vec![0]] {
+            let outcome = process_binary(bytes);
+            assert!(
+                outcome.is_ok(),
+                "malformed short WebSocket binary frame panicked"
+            );
+            assert!(
+                outcome.expect("panic already checked").is_err(),
+                "malformed short WebSocket binary frame must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_binary_header_cannot_exceed_payload() {
+        let outcome = process_binary(vec![0, 10, b'x']);
+        assert!(
+            outcome.is_ok(),
+            "oversized binary header panicked during parse"
+        );
+        assert!(
+            outcome.expect("panic already checked").is_err(),
+            "declared binary header exceeded payload but was accepted"
+        );
+    }
+}
