@@ -17,6 +17,27 @@ pub struct VieneuEngine {
     _process: Option<Arc<ManagedProcess>>,
 }
 
+fn parse_server_url(server_url: &str) -> anyhow::Result<Url> {
+    let url = Url::parse(server_url)
+        .map_err(|error| anyhow::anyhow!("invalid VieNeu server_url '{server_url}': {error}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        anyhow::bail!(
+            "VieNeu server_url must use http or https, got '{}'",
+            url.scheme()
+        );
+    }
+    if url.host_str().is_none() {
+        anyhow::bail!("VieNeu server_url must include a host");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        anyhow::bail!("VieNeu server_url must not contain credentials");
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        anyhow::bail!("VieNeu server_url must be a base URL without a path, query, or fragment");
+    }
+    Ok(url)
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let normalized = host.trim_start_matches('[').trim_end_matches(']');
     normalized.eq_ignore_ascii_case("localhost")
@@ -26,11 +47,10 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 fn loopback_port(server_url: &str) -> anyhow::Result<Option<u16>> {
-    let url = Url::parse(server_url)
-        .map_err(|error| anyhow::anyhow!("invalid VieNeu server_url '{server_url}': {error}"))?;
-    let Some(host) = url.host_str() else {
-        anyhow::bail!("VieNeu server_url must include a host");
-    };
+    let url = parse_server_url(server_url)?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("VieNeu server_url must include a host"))?;
     if !is_loopback_host(host) {
         return Ok(None);
     }
@@ -116,6 +136,7 @@ impl VieneuEngine {
             );
         }
 
+        parse_server_url(&config.server_url)?;
         let client = Client::builder().connect_timeout(CONNECT_TIMEOUT).build()?;
         let mut process = None;
 
@@ -266,13 +287,36 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
+    fn server_url_must_be_root_http_base() {
+        for valid in [
+            "http://127.0.0.1:7799",
+            "http://localhost:7799/",
+            "https://tts.example.com",
+        ] {
+            parse_server_url(valid).unwrap_or_else(|error| {
+                panic!("valid VieNeu base URL {valid:?} was rejected: {error}")
+            });
+        }
+
+        for invalid in [
+            "ftp://127.0.0.1:7799",
+            "http://user:pass@127.0.0.1:7799",
+            "http://127.0.0.1:7799/v1",
+            "http://127.0.0.1:7799?mode=test",
+            "http://127.0.0.1:7799#fragment",
+        ] {
+            assert!(
+                parse_server_url(invalid).is_err(),
+                "invalid VieNeu server_url was accepted: {invalid}"
+            );
+        }
+    }
+
+    #[test]
     fn autostart_only_targets_loopback_url() {
         assert_eq!(loopback_port("http://127.0.0.1:7799").unwrap(), Some(7799));
         assert_eq!(loopback_port("http://127.42.0.9:7799").unwrap(), Some(7799));
-        assert_eq!(
-            loopback_port("http://localhost:7799/v1").unwrap(),
-            Some(7799)
-        );
+        assert!(loopback_port("http://localhost:7799/v1").is_err());
         assert_eq!(loopback_port("http://[::1]:7799").unwrap(), Some(7799));
         assert_eq!(loopback_port("https://tts.example.com:7799").unwrap(), None);
         assert_eq!(loopback_port("http://192.168.1.5:7799").unwrap(), None);
