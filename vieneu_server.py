@@ -6,6 +6,7 @@ import threading
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--mode", default="turbo", help="VieNeu-TTS mode: standard | turbo | fast | remote | xpu")
+parser.add_argument("--host", default="127.0.0.1", help="Loopback host/interface to bind")
 parser.add_argument("--port", type=int, default=7799, help="Port to listen on")
 parser.add_argument("--device", default="cpu", help="Device to run on: cpu | cuda")
 args, _ = parser.parse_known_args()
@@ -198,4 +199,4 @@ def tts_endpoint(req: TtsRequest):
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=args.port)
+    uvicorn.run(app, host=args.host, port=args.port)
