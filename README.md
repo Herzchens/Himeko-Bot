@@ -32,7 +32,7 @@
 
 ## Commands
 
-Himeko currently registers 16 global slash commands.
+Himeko currently registers 17 global slash commands.
 
 | Command | Description |
 |---|---|
@@ -44,6 +44,9 @@ Himeko currently registers 16 global slash commands.
 | `/reload` | Atomically reload reload-safe settings from `config.yml` |
 | `/add <id\|@user>` | Add a user to `allowed_users`; bot owner only |
 | `/remove <id\|@user>` | Remove a user from `allowed_users`; bot owner only |
+| `/vt add <abbreviation> <expansion>` | Add or update a TTS abbreviation; bot owner only |
+| `/vt remove <abbreviation>` | Remove a TTS abbreviation; bot owner only |
+| `/vt list` | List active TTS abbreviations; bot owner only |
 | `/echo <message>` | Send a message as the bot; owner-only |
 | `/makecustom` | Create randomized Valorant teams and choose a map |
 | `/up @user...` | Increase rank level for one or more users; Administrator required |

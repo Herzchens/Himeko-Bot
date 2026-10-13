@@ -22,6 +22,15 @@ pub(crate) enum AllowedUserMutation {
     NotFound,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AbbreviationMutation {
+    Added,
+    Updated { previous: String },
+    Unchanged,
+    Removed { previous: String },
+    NotFound,
+}
+
 pub(crate) async fn require_owner(ctx: Context<'_>) -> Result<bool, Error> {
     let config = ctx.data().config_snapshot().await;
     if ctx.author().id.get() == config.permissions.owner_id {
@@ -113,6 +122,125 @@ async fn mutate_allowed_user(
         "owner updated allowed_users"
     );
     Ok(result)
+}
+
+pub(crate) async fn add_abbreviation(
+    data: &Data,
+    actor_id: u64,
+    key: &str,
+    value: &str,
+) -> anyhow::Result<AbbreviationMutation> {
+    let _transaction = data.runtime.begin_reload().await;
+    let current = data.runtime_snapshot().await;
+    ensure_current_owner(actor_id, current.as_ref())?;
+
+    let raw = read_config_raw()?;
+    let disk = Config::parse(&raw)?;
+    let canonical = key.to_lowercase();
+
+    let disk_matches: Vec<(&String, &String)> = disk
+        .abbreviations
+        .iter()
+        .filter(|(candidate, _)| candidate.to_lowercase() == canonical)
+        .collect();
+    let runtime_matches: Vec<(&String, &String)> = current
+        .config
+        .abbreviations
+        .iter()
+        .filter(|(candidate, _)| candidate.to_lowercase() == canonical)
+        .collect();
+
+    let disk_is_canonical = disk_matches.len() == 1
+        && disk_matches[0].0 == &canonical
+        && disk_matches[0].1.as_str() == value;
+    let runtime_is_current = runtime_matches.len() == 1 && runtime_matches[0].1.as_str() == value;
+
+    if disk_is_canonical && runtime_is_current {
+        return Ok(AbbreviationMutation::Unchanged);
+    }
+
+    let previous = disk_matches
+        .first()
+        .map(|(_, previous)| (*previous).clone())
+        .or_else(|| {
+            runtime_matches
+                .first()
+                .map(|(_, previous)| (*previous).clone())
+        });
+
+    let write_needed = !disk_is_canonical;
+    let rendered = if write_needed {
+        upsert_abbreviation(&raw, &canonical, value)?
+    } else {
+        raw
+    };
+    let candidate = Config::parse(&rendered)?;
+    apply_candidate(data, current, candidate, &rendered, write_needed).await?;
+
+    let result = match previous {
+        Some(previous) if previous != value => AbbreviationMutation::Updated { previous },
+        Some(_) => AbbreviationMutation::Unchanged,
+        None => AbbreviationMutation::Added,
+    };
+
+    tracing::info!(
+        actor_id,
+        abbreviation = %canonical,
+        persisted = write_needed,
+        "owner added or updated abbreviation"
+    );
+    Ok(result)
+}
+
+pub(crate) async fn remove_abbreviation(
+    data: &Data,
+    actor_id: u64,
+    key: &str,
+) -> anyhow::Result<AbbreviationMutation> {
+    let _transaction = data.runtime.begin_reload().await;
+    let current = data.runtime_snapshot().await;
+    ensure_current_owner(actor_id, current.as_ref())?;
+
+    let raw = read_config_raw()?;
+    let disk = Config::parse(&raw)?;
+    let canonical = key.to_lowercase();
+
+    let disk_previous = disk
+        .abbreviations
+        .iter()
+        .find(|(candidate, _)| candidate.to_lowercase() == canonical)
+        .map(|(_, value)| value.clone());
+    let runtime_previous = current
+        .config
+        .abbreviations
+        .iter()
+        .find(|(candidate, _)| candidate.to_lowercase() == canonical)
+        .map(|(_, value)| value.clone());
+
+    if disk_previous.is_none() && runtime_previous.is_none() {
+        return Ok(AbbreviationMutation::NotFound);
+    }
+
+    let write_needed = disk_previous.is_some();
+    let rendered = if write_needed {
+        delete_abbreviation(&raw, &canonical)?
+    } else {
+        raw
+    };
+    let candidate = Config::parse(&rendered)?;
+    apply_candidate(data, current, candidate, &rendered, write_needed).await?;
+
+    let previous = disk_previous
+        .or(runtime_previous)
+        .expect("presence checked above");
+
+    tracing::info!(
+        actor_id,
+        abbreviation = %canonical,
+        persisted = write_needed,
+        "owner removed abbreviation"
+    );
+    Ok(AbbreviationMutation::Removed { previous })
 }
 
 fn ensure_current_owner(actor_id: u64, current: &RuntimeSnapshot) -> anyhow::Result<()> {
@@ -223,6 +351,66 @@ fn render_allowed_users(raw: &str, users: &[u64]) -> anyhow::Result<String> {
     Ok(join_lines(lines, trailing_newline))
 }
 
+fn upsert_abbreviation(raw: &str, key: &str, value: &str) -> anyhow::Result<String> {
+    let trailing_newline = raw.ends_with('\n');
+    let mut lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+
+    let Some((section_start, section_end)) = section_bounds(&lines, "abbreviations") else {
+        if !lines.is_empty() && !lines.last().is_some_and(|line| line.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push("abbreviations:".to_string());
+        lines.push(render_mapping_line(2, key, value)?);
+        return Ok(join_lines(lines, trailing_newline || !raw.is_empty()));
+    };
+
+    let child_indent = direct_child_indent(&lines, section_start, section_end);
+    let canonical = key.to_lowercase();
+    let matches: Vec<usize> = (section_start + 1..section_end)
+        .filter(|index| leading_spaces(&lines[*index]) == child_indent)
+        .filter(|index| {
+            parsed_mapping_key(&lines[*index])
+                .is_some_and(|candidate| candidate.to_lowercase() == canonical)
+        })
+        .collect();
+
+    let replacement = render_mapping_line(child_indent, &canonical, value)?;
+    if let Some(first) = matches.first().copied() {
+        lines[first] = replacement;
+        for index in matches.iter().copied().skip(1).rev() {
+            lines.remove(index);
+        }
+    } else {
+        let insertion = trailing_section_insertion(&lines, section_start, section_end);
+        lines.insert(insertion, replacement);
+    }
+
+    Ok(join_lines(lines, trailing_newline))
+}
+
+fn delete_abbreviation(raw: &str, key: &str) -> anyhow::Result<String> {
+    let trailing_newline = raw.ends_with('\n');
+    let mut lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+    let Some((section_start, section_end)) = section_bounds(&lines, "abbreviations") else {
+        return Ok(raw.to_string());
+    };
+    let child_indent = direct_child_indent(&lines, section_start, section_end);
+    let canonical = key.to_lowercase();
+
+    let matches: Vec<usize> = (section_start + 1..section_end)
+        .filter(|index| leading_spaces(&lines[*index]) == child_indent)
+        .filter(|index| {
+            parsed_mapping_key(&lines[*index])
+                .is_some_and(|candidate| candidate.to_lowercase() == canonical)
+        })
+        .collect();
+
+    for index in matches.into_iter().rev() {
+        lines.remove(index);
+    }
+    Ok(join_lines(lines, trailing_newline))
+}
+
 fn section_bounds(lines: &[String], section: &str) -> Option<(usize, usize)> {
     let header = format!("{section}:");
     let start = lines.iter().position(|line| {
@@ -285,6 +473,33 @@ fn mapping_key_prefix(line: &str, key: &str) -> bool {
         .is_some_and(|suffix| suffix.starts_with(':'))
 }
 
+fn parsed_mapping_key(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let value: serde_yaml::Value = serde_yaml::from_str(trimmed).ok()?;
+    let mapping = value.as_mapping()?;
+    if mapping.len() != 1 {
+        return None;
+    }
+    mapping.keys().next()?.as_str().map(str::to_owned)
+}
+
+fn render_mapping_line(indent: usize, key: &str, value: &str) -> anyhow::Result<String> {
+    let mut mapping = serde_yaml::Mapping::new();
+    mapping.insert(
+        serde_yaml::Value::String(key.to_string()),
+        serde_yaml::Value::String(value.to_string()),
+    );
+    let rendered = serde_yaml::to_string(&serde_yaml::Value::Mapping(mapping))?;
+    let rendered = rendered.trim_end_matches(&['\r', '\n'][..]);
+    if rendered.contains('\n') {
+        anyhow::bail!("abbreviation values must fit on one YAML line");
+    }
+    Ok(format!("{}{}", " ".repeat(indent), rendered))
+}
+
 fn join_lines(lines: Vec<String>, trailing_newline: bool) -> String {
     let mut rendered = lines.join("\n");
     if trailing_newline {
@@ -319,5 +534,22 @@ ai:
         assert!(rendered.contains("allowed_users: [2, 3, 4] # keep-users-comment"));
         assert!(rendered.contains("  ko: \"không\""));
         assert!(rendered.contains("# keep-abbreviation-comment"));
+    }
+
+    #[test]
+    fn abbreviation_upsert_is_case_insensitive_and_preserves_other_sections() {
+        let rendered = upsert_abbreviation(SAMPLE, "KO", "khum").expect("upsert");
+        assert_eq!(rendered.matches("ko: khum").count(), 1);
+        assert!(!rendered.contains("ko: \"không\""));
+        assert!(rendered.contains("allowed_users: [2, 3] # keep-users-comment"));
+        assert!(rendered.contains("# keep-abbreviation-comment"));
+    }
+
+    #[test]
+    fn abbreviation_delete_removes_only_matching_key() {
+        let rendered = delete_abbreviation(SAMPLE, "DM").expect("delete");
+        assert!(!rendered.contains("\"dm\": \"địt mẹ\""));
+        assert!(rendered.contains("ko: \"không\""));
+        assert!(rendered.contains("ai:"));
     }
 }

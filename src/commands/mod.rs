@@ -14,3 +14,4 @@ pub mod reload;
 pub mod remove;
 pub mod rescan;
 pub mod up;
+pub mod vt;

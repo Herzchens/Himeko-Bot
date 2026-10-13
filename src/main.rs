@@ -209,6 +209,7 @@ async fn main() -> anyhow::Result<()> {
                 commands::leaderboard::leaderboard(),
                 commands::autorename::autorename(),
                 commands::rescan::rescan(),
+                commands::vt::vt(),
                 commands::echo::echo(),
             ],
             event_handler: |ctx, event, framework, data| {
