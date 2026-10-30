@@ -199,6 +199,7 @@ async fn main() -> anyhow::Result<()> {
                 commands::access::add(),
                 commands::access::remove(),
                 commands::gender::gender(),
+                commands::info::info(),
                 commands::join::join(),
                 commands::leave::leave(),
                 commands::ping::ping(),
