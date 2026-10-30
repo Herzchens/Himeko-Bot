@@ -19,12 +19,22 @@ pub fn validate_admission_limit(text: &str, max_chars: usize) -> anyhow::Result<
     Ok(graphemes)
 }
 
+#[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait TtsEngine: Send + Sync {
     async fn synthesize(&self, text: &str, voice: &str) -> anyhow::Result<Vec<u8>>;
 
     async fn synthesize_chunks(&self, text: &str, voice: &str) -> anyhow::Result<Vec<Vec<u8>>> {
         Ok(vec![self.synthesize(text, voice).await?])
+    }
+
+    async fn synthesize_plan(&self, plan: &[(String, String)]) -> anyhow::Result<Vec<Vec<u8>>> {
+        let mut audio_chunks = Vec::new();
+        for (text, voice) in plan {
+            let chunks = self.synthesize_chunks(text, voice).await?;
+            audio_chunks.extend(chunks);
+        }
+        Ok(audio_chunks)
     }
 }
 
