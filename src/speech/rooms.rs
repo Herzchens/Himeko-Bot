@@ -441,13 +441,20 @@ impl Speech {
     /// nothing is read any more.
     pub async fn leave_behind(&self, context: &Context, server: GuildId) {
         let _moving = self.moving(server.get()).lock_owned().await;
-        if self.room(server.get()).is_some() || own_channel(context, server).is_none() {
+        if self.room(server.get()).is_some() {
             return;
         }
+        let Some(channel) = own_channel(context, server) else {
+            return;
+        };
         let Some(songbird) = songbird::get(context).await else {
             return;
         };
-        songbird.get_or_insert(server);
+        // Discord ignores a request to leave from a session that is not the one
+        // in the channel, so the place is taken over first.
+        if let Err(error) = songbird.join(server, channel).await {
+            tracing::warn!(%server, %error, "cannot take over an earlier voice session");
+        }
         match songbird.remove(server).await {
             Ok(()) => tracing::info!(%server, "left a voice channel of an earlier run"),
             Err(error) => tracing::warn!(%server, %error, "cannot leave an earlier voice channel"),
