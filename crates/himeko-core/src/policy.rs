@@ -1,0 +1,469 @@
+//! Who may use what.
+//!
+//! The order is fixed:
+//!
+//! 1. The bot owner may use everything, so that a wrong rule can be repaired.
+//! 2. A command that manages a server needs Discord's Manage Server there. No
+//!    rule replaces that.
+//! 3. Any matching deny refuses, whoever wrote it and whatever allows exist.
+//! 4. Where the owner's mode is a whitelist, one of the owner's allows has to
+//!    match. A server's own allows cannot open what the owner keeps closed.
+//! 5. Where the server's mode is a whitelist, one of its allows has to match.
+
+use std::collections::BTreeMap;
+
+macro_rules! names {
+    ($(#[$meta:meta])* $type:ident { $($variant:ident = $name:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum $type { $($variant),+ }
+
+        impl $type {
+            pub const ALL: &[Self] = &[$(Self::$variant),+];
+
+            pub const fn name(self) -> &'static str {
+                match self { $(Self::$variant => $name),+ }
+            }
+
+            pub fn from_name(name: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|item| item.name() == name)
+            }
+        }
+    };
+}
+
+names! {
+    Feature {
+        Speech = "speech",
+        Intelligence = "intelligence",
+        Assistance = "assistance",
+        Receptionist = "receptionist",
+        Community = "community",
+        Bulletin = "bulletin",
+        Gaming = "gaming",
+        Utilities = "utilities",
+        Administration = "administration",
+    }
+}
+
+names! {
+    Mode { Whitelist = "whitelist", Blacklist = "blacklist" }
+}
+
+names! {
+    Effect { Allow = "allow", Deny = "deny" }
+}
+
+impl Feature {
+    /// Speech and AI cost shared quota, so they start closed.
+    pub const fn default_mode(self) -> Mode {
+        match self {
+            Self::Speech | Self::Intelligence | Self::Assistance => Mode::Whitelist,
+            _ => Mode::Blacklist,
+        }
+    }
+}
+
+/// What Discord itself has to grant for a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Everyone,
+    ServerManager,
+    BotOwner,
+}
+
+/// Whose rule it is, and so where it applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Scope {
+    /// The bot owner's, everywhere.
+    Bot,
+    Server(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Subject {
+    Everyone,
+    User(u64),
+    Role(u64),
+    /// Everybody in one server. Only the bot owner's rules use it.
+    Server(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Target {
+    Everything,
+    Feature(Feature),
+    /// A full command path such as `vt add`; a parent covers what is below it.
+    Command(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Rule {
+    pub scope: Scope,
+    pub subject: Subject,
+    pub target: Target,
+    pub effect: Effect,
+}
+
+/// Taken from the authenticated event, never from text or a model.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Actor {
+    pub user: u64,
+    pub server: Option<u64>,
+    pub roles: Vec<u64>,
+    pub manages_server: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request<'a> {
+    pub feature: Feature,
+    pub command: &'a str,
+    pub level: Level,
+}
+
+/// The reason is kept, so that inspection shows what a check used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Owner,
+    Allowed,
+    NeedsBotOwner,
+    NeedsServerManager,
+    Denied(Rule),
+    NotWhitelisted(Scope),
+}
+
+impl Decision {
+    pub const fn is_allowed(&self) -> bool {
+        matches!(self, Self::Owner | Self::Allowed)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Policy {
+    owner: u64,
+    rules: Vec<Rule>,
+    modes: BTreeMap<(Scope, Feature), Mode>,
+}
+
+impl Policy {
+    pub fn new(owner: u64, rules: Vec<Rule>, modes: BTreeMap<(Scope, Feature), Mode>) -> Self {
+        Self {
+            owner,
+            rules,
+            modes,
+        }
+    }
+
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+
+    pub const fn is_owner(&self, user: u64) -> bool {
+        self.owner != 0 && self.owner == user
+    }
+
+    /// A server is open to its members unless it says otherwise.
+    pub fn mode(&self, scope: Scope, feature: Feature) -> Mode {
+        self.modes
+            .get(&(scope, feature))
+            .copied()
+            .unwrap_or(match scope {
+                Scope::Bot => feature.default_mode(),
+                Scope::Server(_) => Mode::Blacklist,
+            })
+    }
+
+    pub fn check(&self, actor: &Actor, request: &Request<'_>) -> Decision {
+        if self.is_owner(actor.user) {
+            return Decision::Owner;
+        }
+        match request.level {
+            Level::BotOwner => return Decision::NeedsBotOwner,
+            Level::ServerManager if actor.server.is_none() || !actor.manages_server => {
+                return Decision::NeedsServerManager;
+            }
+            _ => {}
+        }
+        let matching = || {
+            self.rules
+                .iter()
+                .filter(|rule| rule.matches(actor, request))
+        };
+        if let Some(rule) = matching().find(|rule| rule.effect == Effect::Deny) {
+            return Decision::Denied(rule.clone());
+        }
+        let allowed_by = |scope: Scope| {
+            matching().any(|rule| rule.effect == Effect::Allow && rule.scope == scope)
+        };
+        let layers = std::iter::once(Scope::Bot).chain(actor.server.map(Scope::Server));
+        for scope in layers {
+            if self.mode(scope, request.feature) == Mode::Whitelist && !allowed_by(scope) {
+                return Decision::NotWhitelisted(scope);
+            }
+        }
+        Decision::Allowed
+    }
+}
+
+impl Rule {
+    fn matches(&self, actor: &Actor, request: &Request<'_>) -> bool {
+        let here = match self.scope {
+            Scope::Bot => true,
+            Scope::Server(server) => actor.server == Some(server),
+        };
+        let them = match self.subject {
+            Subject::Everyone => true,
+            Subject::User(user) => user == actor.user,
+            Subject::Role(role) => actor.roles.contains(&role),
+            Subject::Server(server) => self.scope == Scope::Bot && actor.server == Some(server),
+        };
+        let this = match &self.target {
+            Target::Everything => true,
+            Target::Feature(feature) => *feature == request.feature,
+            Target::Command(path) => request
+                .command
+                .strip_prefix(path.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')),
+        };
+        here && them && this
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OWNER: u64 = 1;
+    const FRIEND: u64 = 2;
+    const GUEST: u64 = 3;
+    const SERVER: u64 = 100;
+    const SAY: Request<'static> = Request {
+        feature: Feature::Speech,
+        command: "join",
+        level: Level::Everyone,
+    };
+
+    fn actor(user: u64) -> Actor {
+        Actor {
+            user,
+            server: Some(SERVER),
+            roles: vec![7],
+            manages_server: false,
+        }
+    }
+
+    fn rule(scope: Scope, subject: Subject, target: Target, effect: Effect) -> Rule {
+        Rule {
+            scope,
+            subject,
+            target,
+            effect,
+        }
+    }
+
+    fn friend_may_speak() -> Rule {
+        rule(
+            Scope::Bot,
+            Subject::User(FRIEND),
+            Target::Feature(Feature::Speech),
+            Effect::Allow,
+        )
+    }
+
+    fn policy(rules: Vec<Rule>) -> Policy {
+        Policy::new(OWNER, rules, BTreeMap::new())
+    }
+
+    #[test]
+    fn speech_is_closed_and_utilities_are_open_by_default() {
+        let policy = policy(vec![friend_may_speak()]);
+        assert_eq!(policy.check(&actor(FRIEND), &SAY), Decision::Allowed);
+        assert_eq!(
+            policy.check(&actor(GUEST), &SAY),
+            Decision::NotWhitelisted(Scope::Bot)
+        );
+        let count = Request {
+            feature: Feature::Utilities,
+            command: "text count",
+            level: Level::Everyone,
+        };
+        assert_eq!(policy.check(&actor(GUEST), &count), Decision::Allowed);
+    }
+
+    #[test]
+    fn a_deny_beats_every_allow_in_any_order() {
+        let deny = rule(
+            Scope::Server(SERVER),
+            Subject::Role(7),
+            Target::Everything,
+            Effect::Deny,
+        );
+        for rules in [
+            vec![deny.clone(), friend_may_speak()],
+            vec![friend_may_speak(), deny.clone()],
+        ] {
+            assert_eq!(
+                policy(rules).check(&actor(FRIEND), &SAY),
+                Decision::Denied(deny.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_cannot_open_what_the_owner_keeps_closed() {
+        let local = rule(
+            Scope::Server(SERVER),
+            Subject::Everyone,
+            Target::Everything,
+            Effect::Allow,
+        );
+        assert_eq!(
+            policy(vec![local]).check(&actor(GUEST), &SAY),
+            Decision::NotWhitelisted(Scope::Bot)
+        );
+        let whole = rule(
+            Scope::Bot,
+            Subject::Server(SERVER),
+            Target::Feature(Feature::Speech),
+            Effect::Allow,
+        );
+        assert_eq!(
+            policy(vec![whole]).check(&actor(GUEST), &SAY),
+            Decision::Allowed
+        );
+        // A server's rule that names another server has no meaning.
+        let forged = rule(
+            Scope::Server(SERVER),
+            Subject::Server(SERVER),
+            Target::Everything,
+            Effect::Deny,
+        );
+        assert_eq!(
+            policy(vec![friend_may_speak(), forged]).check(&actor(FRIEND), &SAY),
+            Decision::Allowed
+        );
+    }
+
+    #[test]
+    fn a_server_can_narrow_further() {
+        let modes = BTreeMap::from([((Scope::Server(SERVER), Feature::Speech), Mode::Whitelist)]);
+        let closed = Policy::new(OWNER, vec![friend_may_speak()], modes.clone());
+        assert_eq!(
+            closed.check(&actor(FRIEND), &SAY),
+            Decision::NotWhitelisted(Scope::Server(SERVER))
+        );
+        let elsewhere = Actor {
+            server: Some(200),
+            ..actor(FRIEND)
+        };
+        assert_eq!(closed.check(&elsewhere, &SAY), Decision::Allowed);
+        let local = rule(
+            Scope::Server(SERVER),
+            Subject::Role(7),
+            Target::Feature(Feature::Speech),
+            Effect::Allow,
+        );
+        let open = Policy::new(OWNER, vec![friend_may_speak(), local], modes);
+        assert_eq!(open.check(&actor(FRIEND), &SAY), Decision::Allowed);
+    }
+
+    #[test]
+    fn rules_never_replace_discord_permissions() {
+        let all = rule(
+            Scope::Bot,
+            Subject::User(FRIEND),
+            Target::Everything,
+            Effect::Allow,
+        );
+        let policy = policy(vec![all]);
+        let manage = Request {
+            feature: Feature::Administration,
+            command: "settings",
+            level: Level::ServerManager,
+        };
+        assert_eq!(
+            policy.check(&actor(FRIEND), &manage),
+            Decision::NeedsServerManager
+        );
+        let manager = Actor {
+            manages_server: true,
+            ..actor(FRIEND)
+        };
+        assert_eq!(policy.check(&manager, &manage), Decision::Allowed);
+        assert_eq!(
+            policy.check(
+                &Actor {
+                    server: None,
+                    ..manager.clone()
+                },
+                &manage
+            ),
+            Decision::NeedsServerManager
+        );
+        let own = Request {
+            level: Level::BotOwner,
+            ..manage
+        };
+        assert_eq!(policy.check(&manager, &own), Decision::NeedsBotOwner);
+    }
+
+    #[test]
+    fn the_owner_can_always_repair() {
+        let lockout = rule(
+            Scope::Bot,
+            Subject::Everyone,
+            Target::Everything,
+            Effect::Deny,
+        );
+        let policy = policy(vec![lockout]);
+        assert_eq!(policy.check(&actor(OWNER), &SAY), Decision::Owner);
+        assert!(!policy.check(&actor(FRIEND), &SAY).is_allowed());
+        // An unset owner is nobody, not user 0.
+        assert!(!Policy::default().is_owner(0));
+    }
+
+    #[test]
+    fn a_command_rule_covers_its_subcommands_only() {
+        let deny = |path: &str| {
+            rule(
+                Scope::Bot,
+                Subject::Everyone,
+                Target::Command(path.into()),
+                Effect::Deny,
+            )
+        };
+        let add = Request {
+            feature: Feature::Utilities,
+            command: "vt add",
+            level: Level::Everyone,
+        };
+        assert!(
+            !policy(vec![deny("vt")])
+                .check(&actor(GUEST), &add)
+                .is_allowed()
+        );
+        assert!(
+            !policy(vec![deny("vt add")])
+                .check(&actor(GUEST), &add)
+                .is_allowed()
+        );
+        assert!(
+            policy(vec![deny("v")])
+                .check(&actor(GUEST), &add)
+                .is_allowed()
+        );
+        assert!(
+            policy(vec![deny("vt list")])
+                .check(&actor(GUEST), &add)
+                .is_allowed()
+        );
+    }
+
+    #[test]
+    fn names_round_trip() {
+        for feature in Feature::ALL {
+            assert_eq!(Feature::from_name(feature.name()), Some(*feature));
+        }
+        assert_eq!(Mode::from_name("other"), None);
+    }
+}

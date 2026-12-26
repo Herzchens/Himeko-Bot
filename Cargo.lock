@@ -717,6 +717,8 @@ name = "himeko-core"
 version = "0.1.0"
 dependencies = [
  "lingua",
+ "rand",
+ "thiserror",
  "unicode-properties",
  "unicode-script",
  "unicode-segmentation",

@@ -7,6 +7,8 @@ license = "AGPL-3.0-only"
 description = "Domain rules of Himeko, free of Discord, network and storage"
 
 [dependencies]
+rand = "0.10"
+thiserror = "2"
 lingua = { version = "1.8.0", default-features = false, features = ["chinese", "english", "japanese", "korean", "vietnamese"] }
 unicode-properties = { version = "0.1", default-features = false, features = ["emoji"] }
 unicode-script = "0.5.8"
