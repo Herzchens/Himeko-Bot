@@ -63,7 +63,7 @@ impl EventHandler for Handler {
                 .bulletin
                 .saw(user, server.get(), channel, crate::app::now());
         }
-        self.learn_prefix(&message).await;
+        self.learn_prefix(&context, &message).await;
         let speak = self.app.speech.hear(&self.app, &context, &message);
         let answer = self.app.intelligence.hear(&self.app, &context, &message);
         let (spoken, answered) = tokio::join!(speak, answer);
@@ -228,15 +228,16 @@ struct From<'a> {
 
 impl Handler {
     /// A bot's reply shows which prefix it listens to.
-    async fn learn_prefix(&self, message: &Message) {
-        let (Some(server), Some(asked)) = (message.guild_id, &message.referenced_message) else {
+    async fn learn_prefix(&self, context: &Context, message: &Message) {
+        let Some(server) = message.guild_id.map(GuildId::get) else {
             return;
         };
-        if !message.author.bot || message.webhook_id.is_some() || asked.author.bot {
+        let bot = message.author.id.get();
+        // What Himeko says herself is no answer to other bots' commands.
+        if bot == context.cache.current_user().id.get() {
             return;
         }
-        let (server, bot) = (server.get(), message.author.id.get());
-        if let Some(prefix) = self.app.speech.answered(server, bot, asked) {
+        if let Some(prefix) = self.app.speech.learn(server, message) {
             match self
                 .app
                 .store

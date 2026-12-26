@@ -11,7 +11,7 @@ use crate::call::{Answer, Call, Failure, Reply};
 use crate::config::Provider;
 use crate::registry::{Choice, Kind, Opt, Spec};
 use crate::speech::audio;
-use crate::speech::rooms::{Request_, Room, Unheard, listeners, speakable};
+use crate::speech::rooms::{Request_, Room, Unheard, learn, listeners, speakable};
 use crate::speech::session::order_at;
 
 const GENDERS: &[Choice] = &[
@@ -890,18 +890,22 @@ async fn prefix_remove(call: &Call) -> Answer {
 
 async fn prefix_list(call: &Call) -> Answer {
     let known = call.app.speech.prefixes(call.server()?.get());
-    if known.is_empty() {
-        return Ok(Reply::text(
-            call.say("Chưa có tiền tố nào.", "No prefixes yet."),
-        ));
-    }
-    Ok(Reply::text(
-        known
-            .iter()
-            .map(|prefix| format!("`{prefix}`"))
-            .collect::<Vec<_>>()
-            .join(" "),
-    ))
+    let list = |prefixes: &[&str]| {
+        let quoted: Vec<String> = prefixes.iter().map(|one| format!("`{one}`")).collect();
+        quoted.join(" ")
+    };
+    let known: Vec<&str> = known.iter().map(String::as_str).collect();
+    let own = if known.is_empty() {
+        call.say("chưa có", "none yet").to_owned()
+    } else {
+        list(&known)
+    };
+    Ok(Reply::text(format!(
+        "{} {own}\n{} {} `owo` `o` `rpg`",
+        call.say("Của máy chủ này:", "Of this server:"),
+        call.say("Có sẵn:", "Built in:"),
+        list(himeko_core::prefix::COMMON),
+    )))
 }
 
 async fn prefix_scan(call: &Call) -> Answer {
@@ -912,21 +916,13 @@ async fn prefix_scan(call: &Call) -> Answer {
         .await?;
     let mut learner = himeko_core::prefix::Learner::default();
     let mut found = Vec::new();
-    for answer in messages.iter().filter(|message| message.author.bot) {
-        if let Some(asked) = answer
-            .referenced_message
-            .as_ref()
-            .filter(|asked| !asked.author.bot)
-            && let Some(prefix) = learner.answered(
-                server,
-                answer.author.id.get(),
-                asked.id.get(),
-                &asked.content,
-            )
-        {
+    let me = call.context.cache.current_user().id;
+    // Discord gives the newest first.
+    for message in messages.iter().rev().filter(|other| other.author.id != me) {
+        if let Some(prefix) = learn(&mut learner, server, message) {
             call.app
                 .store
-                .add_prefix(server, answer.author.id.get(), prefix.clone(), true)
+                .add_prefix(server, message.author.id.get(), prefix.clone(), true)
                 .await?;
             call.app.speech.know_prefix(server, prefix.clone());
             found.push(format!("`{prefix}`"));

@@ -159,6 +159,25 @@ impl EventHandler for Shared {
     }
 }
 
+/// Follows who answers whom, message by message in the order they were written.
+/// Returns a prefix that became certain.
+pub fn learn(learner: &mut prefix::Learner, server: u64, message: &Message) -> Option<String> {
+    let (channel, at) = (message.channel_id.get(), message.timestamp.unix_timestamp());
+    if !message.author.bot {
+        learner.wrote(channel, message.id.get(), &message.content, at);
+        return None;
+    }
+    if message.webhook_id.is_some() {
+        return None;
+    }
+    let bot = message.author.id.get();
+    match &message.referenced_message {
+        Some(asked) if asked.author.bot => None,
+        Some(asked) => learner.answered(server, bot, asked.id.get(), &asked.content),
+        None => learner.followed(server, channel, bot, at),
+    }
+}
+
 /// Follows one voice connection.
 struct ConnectionWatch {
     app: Weak<App>,
@@ -467,9 +486,9 @@ impl Speech {
         }
     }
 
-    /// A bot answered a message. Returns a prefix that became certain.
-    pub fn answered(&self, server: u64, bot: u64, message: &Message) -> Option<String> {
-        lock(&self.learner).answered(server, bot, message.id.get(), &message.content)
+    /// Returns a prefix that became certain.
+    pub fn learn(&self, server: u64, message: &Message) -> Option<String> {
+        learn(&mut lock(&self.learner), server, message)
     }
 
     /// Languages, voices and requests for a text.
@@ -594,7 +613,8 @@ impl Speech {
         let user = actor.user;
         let locale = settings.locale.unwrap_or_default();
         let known = self.prefixes(server.get());
-        let command = prefix::is_command(&message.content, known.iter().map(String::as_str));
+        let command = prefix::is_command(&message.content, known.iter().map(String::as_str))
+            || prefix::is_common(&message.content);
         if command && !settings.speech.announce_commands {
             return Ok(());
         }
