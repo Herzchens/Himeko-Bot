@@ -8,7 +8,7 @@ use crate::call::{Failure, Reply};
 
 /// Goes up whenever the text below changes in meaning, such as with another
 /// provider. Everybody is asked again then.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Proof that somebody accepted the present terms. The model cannot be asked
 /// without one, so no way to it can forget to check.
@@ -29,12 +29,12 @@ impl Accepted {
 /// The terms, with buttons that work for whoever clicks them.
 pub fn show(locale: Locale) -> Reply {
     let text = locale.pick(
-        "• Nội dung cuộc trò chuyện của bạn sẽ được sử dụng để huấn luyện, cải thiện dịch vụ và cá nhân hóa trải nghiệm.\n\
+        "• Nội dung cuộc trò chuyện của bạn sẽ được gửi tới dịch vụ AI bên ngoài và sử dụng để huấn luyện, cải thiện dịch vụ và cá nhân hóa trải nghiệm.\n\
         • Khi cần, tin nhắn liên quan trong kênh và tài liệu của máy chủ cũng được gửi kèm. Ai không muốn thì dùng `/privacy hide`.\n\
         • Vui lòng đừng nhắn thông tin đăng nhập hay thông tin tài khoản khi đang giao tiếp với mình. Mình có bộ xử lý trường hợp này nhưng không thể lọc hết được.\n\
         • Mình có thể mắc sai sót, hãy kiểm tra lại.\n\n\
         Bạn có thể rút lại bất cứ lúc nào bằng lệnh `/privacy terms`.",
-        "• What you say in our conversations will be used for training, to improve the service and to personalize your experience.\n\
+        "• What you say in our conversations will be sent to external AI services and used for training, to improve the service and to personalize your experience.\n\
         • If they are needed, related messages of the channel and documents of the server are sent along. Whoever does not want that can use `/privacy hide`.\n\
         • Please do not send login or account details while talking with me. I have a filter for that, but it cannot catch everything.\n\
         • I can make mistakes, so please check what I say.\n\n\
