@@ -4,12 +4,13 @@ use std::collections::BTreeSet;
 
 use himeko_core::maps::{self, Series};
 use himeko_core::policy::Feature;
+use himeko_core::settings::Locale;
 use himeko_store::Activity;
 use serenity::all::{ChannelId, Permissions, UserId};
 
 use super::run;
 use super::voice::companions;
-use crate::boards::matches::{Match, first_maps, mentioned};
+use crate::boards::matches::{Match, first_maps, mentioned, unknown_names};
 use crate::boards::{CLOSED, NOT_YOURS, Said, close, direct, directs, started};
 use crate::call::{Answer, Call, Failure, Reply};
 use crate::gateway::member_in;
@@ -283,6 +284,18 @@ fn gather(call: &Call, voice: bool) -> Result<Vec<u64>, Failure> {
     let mut people = if voice { companions(call)? } else { Vec::new() };
     people.extend(mentioned(call.text("add").unwrap_or_default()));
     let without = mentioned(call.text("without").unwrap_or_default());
+    let typed: Vec<String> = ["add", "without"]
+        .into_iter()
+        .flat_map(|name| unknown_names(call.text(name).unwrap_or_default()))
+        .collect();
+    if !typed.is_empty() {
+        return Err(Failure::refuse(format!(
+            "{} {}. {}",
+            call.say("Mình không nhận ra:", "I did not recognise:"),
+            crate::call::shorten(&himeko_core::greeting::escape(&typed.join(", ")), 500),
+            call.say("Hãy gõ @ rồi chọn tên.", "Type @ and pick the name.")
+        )));
+    }
     let guild = call.context.cache.guild(call.server()?);
     let mut seen = BTreeSet::new();
     people.retain(|user| {
@@ -510,12 +523,32 @@ async fn apart(call: &Call) -> Answer {
 
 async fn exclude(call: &Call) -> Answer {
     let maps = split(call.text("maps").unwrap_or_default());
-    host(call, move |game| {
+    let game = host(call, move |game| {
+        let known = |map: &String| game.pool.iter().any(|own| own.eq_ignore_ascii_case(map));
+        if !maps.iter().all(known) {
+            return Err((
+                "Trận này không có map đó. Xem các map bằng `/maps list`.",
+                "This match has no such map. `/maps list` shows them.",
+            ));
+        }
         game.excluded = maps;
         Ok(())
     })
     .await?;
-    Ok(changed(call))
+    let left = game.body.excluded.join(", ");
+    Ok(Reply::text(format!(
+        "{} {}. {}",
+        call.say("Map bị loại:", "Maps left out:"),
+        if left.is_empty() {
+            call.say("không có", "none")
+        } else {
+            &left
+        },
+        call.say(
+            "Áp dụng khi quay hoặc cấm chọn map lần tới.",
+            "It counts the next time maps are drawn or chosen."
+        )
+    )))
 }
 
 /// Discord's own permission decides who may move people.
@@ -633,14 +666,28 @@ async fn list(call: &Call) -> Answer {
 }
 
 async fn random(call: &Call) -> Answer {
-    let maps = pool(call, call.text("game").unwrap_or_default()).await?;
-    let chosen = maps::random(
-        &mut rand::rng(),
-        &maps,
-        &split(call.text("without").unwrap_or_default()),
-        series(call),
-    )
-    .map_err(|_| no_maps(call))?;
+    let game = call.text("game").unwrap_or_default();
+    let maps = pool(call, game).await?;
+    if maps.is_empty() {
+        return Err(no_maps(call));
+    }
+    let without = split(call.text("without").unwrap_or_default());
+    let series = series(call);
+    let chosen = maps::random(&mut rand::rng(), &maps, &without, series).map_err(|_| {
+        let left = maps
+            .iter()
+            .filter(|map| !without.iter().any(|no| no.eq_ignore_ascii_case(map)))
+            .count();
+        let (game, need) = (himeko_core::greeting::escape(game), series.maps());
+        Failure::refuse(match call.locale {
+            Locale::Vi => format!(
+                "{game} chỉ còn {left} map, BO{need} cần {need}. Chọn ít ván hơn hoặc thêm map bằng `/maps set`."
+            ),
+            Locale::En => format!(
+                "{game} has only {left} maps left; best of {need} needs {need}. Choose a shorter series or add maps with `/maps set`."
+            ),
+        })
+    })?;
     Ok(Reply::text(format!("🗺️ **{}**", chosen.join("** → **"))))
 }
 
@@ -671,7 +718,10 @@ async fn set(call: &Call) -> Answer {
         )));
     }
     Ok(Reply::text(format!(
-        "{} ({count})",
-        call.say("Đã lưu danh sách map.", "The maps were saved.")
+        "{} {count}.",
+        call.say(
+            "Đã lưu danh sách map. Số map:",
+            "The maps were saved. How many:"
+        )
     )))
 }

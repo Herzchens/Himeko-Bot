@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use himeko_core::ballot::Ballots;
+use himeko_core::settings::Locale;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -46,6 +47,8 @@ pub struct NewActivity {
     pub channel: u64,
     pub creator: u64,
     pub closes: Option<i64>,
+    /// The language of whoever makes it.
+    pub locale: Locale,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,10 +62,12 @@ pub struct Activity<T> {
     pub body: T,
     pub open: bool,
     pub closes: Option<i64>,
+    /// Missing in what was made before languages were stored.
+    pub locale: Option<Locale>,
     pub choices: Ballots,
 }
 
-const COLUMNS: &str = "id, kind, server, channel, message, creator, body, open, closes";
+const COLUMNS: &str = "id, kind, server, channel, message, creator, body, open, closes, locale";
 
 fn read<T: DeserializeOwned>(connection: &Connection, row: &Row<'_>) -> Result<Activity<T>> {
     let id = row.get(0)?;
@@ -89,6 +94,9 @@ fn read<T: DeserializeOwned>(connection: &Connection, row: &Row<'_>) -> Result<A
         body: serde_json::from_str(&body)?,
         open: row.get(7)?,
         closes: row.get(8)?,
+        locale: row
+            .get::<_, Option<String>>(9)?
+            .and_then(|code| Locale::from_code(&code)),
         choices,
     })
 }
@@ -112,8 +120,8 @@ impl Store {
         let body = serde_json::to_string(body)?;
         self.write(move |tx| {
             tx.execute(
-                "INSERT INTO activity (kind, server, channel, creator, body, closes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![new.kind.name(), new.server, new.channel, new.creator, body, new.closes],
+                "INSERT INTO activity (kind, server, channel, creator, body, closes, locale) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![new.kind.name(), new.server, new.channel, new.creator, body, new.closes, new.locale.code()],
             )?;
             Ok(tx.query_row("SELECT last_insert_rowid()", [], |row| row.get(0))?)
         })
@@ -180,6 +188,22 @@ impl Store {
         .await
     }
 
+    /// Closes what was shown in messages that are gone now. Nothing is drawn or
+    /// told. Returns how many there were.
+    pub async fn drop_activities(&self, messages: Vec<u64>) -> Result<usize> {
+        self.write(move |tx| {
+            let mut dropped = 0;
+            for message in messages {
+                dropped += tx.execute(
+                    "UPDATE activity SET open = 0 WHERE message = ?1 AND open = 1",
+                    [message],
+                )?;
+            }
+            Ok(dropped)
+        })
+        .await
+    }
+
     /// What should have closed by now.
     pub async fn due_activities(&self, now: i64) -> Result<Vec<(u64, Kind)>> {
         self.call(move |connection| {
@@ -230,7 +254,29 @@ mod tests {
         channel: 2,
         creator: 3,
         closes: Some(100),
+        locale: Locale::En,
     };
+
+    #[tokio::test]
+    async fn a_board_without_its_message_is_over() {
+        let store = Store::in_memory().await.unwrap();
+        let id = store.start_activity(POLL, &String::new()).await.unwrap();
+        let place = |poll: &mut Activity<String>| {
+            poll.message = Some(77);
+            Ok::<_, ()>(())
+        };
+        store
+            .change_activity(Kind::Poll, id, place)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.drop_activities(vec![76]).await.unwrap(), 0);
+        assert_eq!(store.drop_activities(vec![76, 77]).await.unwrap(), 1);
+        assert!(store.due_activities(1000).await.unwrap().is_empty());
+        let poll: Activity<String> = store.activity(Kind::Poll, id).await.unwrap().unwrap();
+        assert_eq!((poll.open, poll.locale), (false, Some(Locale::En)));
+    }
 
     #[tokio::test]
     async fn votes_cast_at_once_are_all_counted_and_replaced() {

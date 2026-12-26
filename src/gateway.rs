@@ -85,6 +85,7 @@ impl EventHandler for Handler {
     ) {
         let memory = &self.app.intelligence.memory;
         memory.unhear(channel.get(), message.get());
+        self.drop_boards(vec![message.get()]).await;
     }
 
     async fn message_delete_bulk(
@@ -94,10 +95,12 @@ impl EventHandler for Handler {
         messages: Vec<MessageId>,
         _: Option<GuildId>,
     ) {
-        for message in messages {
+        for message in &messages {
             let memory = &self.app.intelligence.memory;
             memory.unhear(channel.get(), message.get());
         }
+        let messages = messages.iter().map(|message| message.get()).collect();
+        self.drop_boards(messages).await;
     }
 
     async fn guild_member_addition(&self, context: Context, member: Member) {
@@ -301,6 +304,8 @@ struct From<'a> {
 enum Shown {
     /// The message with the button.
     Instead(Reply),
+    /// The same, and something for whoever clicked.
+    Both(Reply, &'static str),
     /// Nothing there, but there is something to say.
     Below(Reply),
     Nothing,
@@ -331,7 +336,18 @@ async fn in_time<T>(
 
 impl Timed {
     async fn reply(self, http: &Http, click: &ComponentInteraction) -> serenity::Result<()> {
+        if let Shown::Both(reply, told) = self.shown {
+            if self.waits {
+                click.edit_response(http, edit(reply)).await?;
+            } else {
+                let response = CreateInteractionResponse::UpdateMessage(update(reply));
+                click.create_response(http, response).await?;
+            }
+            let told = follow(Reply::text(told).private());
+            return click.create_followup(http, told).await.map(drop);
+        }
         match (self.shown, self.waits) {
+            (Shown::Both(..), _) => Ok(()),
             (Shown::Instead(reply), true) => click.edit_response(http, edit(reply)).await.map(drop),
             (Shown::Below(reply), true) => {
                 click.create_followup(http, follow(reply)).await.map(drop)
@@ -343,7 +359,7 @@ impl Timed {
                         CreateInteractionResponse::UpdateMessage(update(reply))
                     }
                     Shown::Below(reply) => first(reply),
-                    Shown::Nothing => CreateInteractionResponse::Acknowledge,
+                    Shown::Nothing | Shown::Both(..) => CreateInteractionResponse::Acknowledge,
                 };
                 click.create_response(http, response).await
             }
@@ -352,6 +368,15 @@ impl Timed {
 }
 
 impl Handler {
+    /// A poll or a giveaway whose message was deleted is over.
+    async fn drop_boards(&self, messages: Vec<u64>) {
+        match self.app.store.drop_activities(messages).await {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "boards ended because their messages were deleted"),
+            Err(error) => tracing::warn!(%error, "cannot end a deleted board"),
+        }
+    }
+
     /// A bot's reply shows which prefix it listens to.
     async fn learn_prefix(&self, context: &Context, message: &Message) {
         let Some(server) = message.guild_id.map(GuildId::get) else {
@@ -529,7 +554,8 @@ impl Handler {
             Err(error) => return (Shown::Below(failed(id, error, locale)), false),
         }
         match boards::press(&self.app, &actor, locale, id, values).await {
-            Ok(Some(Pressed::Shows(reply))) => (Shown::Instead(reply), true),
+            Ok(Some(Pressed::Shows(reply, None))) => (Shown::Instead(reply), true),
+            Ok(Some(Pressed::Shows(reply, Some(told)))) => (Shown::Both(reply, told), true),
             Ok(Some(Pressed::Same)) => (Shown::Nothing, false),
             Ok(Some(Pressed::Refused(why))) => (Shown::Below(Reply::text(why).private()), false),
             // Of an older version, for example.

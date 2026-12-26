@@ -21,7 +21,7 @@ fn bar(part: usize, whole: usize) -> String {
         "{}{} {}%",
         "▰".repeat(filled),
         "▱".repeat(10 - filled),
-        (part * 100).checked_div(whole).unwrap_or(0)
+        (part * 100 + whole / 2).checked_div(whole).unwrap_or(0)
     )
 }
 
@@ -43,6 +43,14 @@ fn ends<T>(board: &Activity<T>, locale: Locale) -> String {
 fn only(role: Option<u64>, locale: Locale) -> String {
     role.map(|role| format!("\n{} <@&{role}>", locale.pick("Dành cho", "For")))
         .unwrap_or_default()
+}
+
+/// A vote that is gone could be a slip.
+fn taken_back(board: &himeko_core::ballot::Ballots, user: u64) -> Option<Said> {
+    (!board.contains_key(&user)).then_some((
+        "Bạn đã rút phiếu. Bấm lại nếu muốn bầu.",
+        "You took your vote back. Press again to vote.",
+    ))
 }
 
 /// Clicking the same option again takes it back.
@@ -96,6 +104,10 @@ impl Board for Poll {
             board.body.count(),
             board.body.multiple,
         )
+    }
+
+    fn told(board: &Activity<Self>, user: u64) -> Option<Said> {
+        taken_back(&board.choices, user)
     }
 
     fn finish(_: &mut Activity<Self>) {}
@@ -182,6 +194,10 @@ impl Board for Vote {
             3,
             false,
         )
+    }
+
+    fn told(board: &Activity<Self>, user: u64) -> Option<Said> {
+        taken_back(&board.choices, user)
     }
 
     fn finish(_: &mut Activity<Self>) {}
@@ -411,6 +427,42 @@ impl Board for Giveaway {
         Ok(())
     }
 
+    fn told(board: &Activity<Self>, user: u64) -> Option<Said> {
+        Some(if board.choices.contains_key(&user) {
+            (
+                "Bạn đã tham gia. Bấm lần nữa để rút.",
+                "You are in. Press again to withdraw.",
+            )
+        } else {
+            (
+                "Bạn đã rút. Bấm lần nữa để tham gia lại.",
+                "You are out. Press again to join.",
+            )
+        })
+    }
+
+    fn drawn(board: &Activity<Self>) -> Vec<u64> {
+        board.body.drawn.clone().unwrap_or_default()
+    }
+
+    fn replace(board: &mut Activity<Self>, absent: &[u64]) {
+        let body = &mut board.body;
+        let Some(drawn) = &mut body.drawn else {
+            return;
+        };
+        let before = drawn.len();
+        drawn.retain(|user| !absent.contains(user));
+        body.replaced.extend(absent);
+        let left: Vec<u64> = board
+            .choices
+            .keys()
+            .copied()
+            .filter(|user| !drawn.contains(user) && !body.replaced.contains(user))
+            .collect();
+        let count = (before - drawn.len()).min(left.len());
+        drawn.extend(lottery::draw(&mut rand::rng(), &left, count).unwrap_or_default());
+    }
+
     fn finish(board: &mut Activity<Self>) {
         if board.body.drawn.is_none() {
             let entries: Vec<u64> = board.choices.keys().copied().collect();
@@ -589,5 +641,29 @@ mod tests {
             Suggestion::render(&suggestion, Locale::Vi).rows.is_empty()
                 && Status::from_name("x").is_none()
         );
+    }
+
+    #[test]
+    fn whoever_left_does_not_win() {
+        let mut board = board(Giveaway {
+            prize: "x".into(),
+            winners: 2,
+            role: None,
+            drawn: None,
+            replaced: Vec::new(),
+        });
+        for user in 1..=4 {
+            board.choices.insert(user, BTreeSet::from([0]));
+        }
+        Giveaway::finish(&mut board);
+        let gone = Giveaway::drawn(&board)[0];
+        Giveaway::replace(&mut board, &[gone]);
+        let drawn = Giveaway::drawn(&board);
+        assert!(drawn.len() == 2 && !drawn.contains(&gone));
+        for _ in 0..2 {
+            let absent = Giveaway::drawn(&board);
+            Giveaway::replace(&mut board, &absent);
+        }
+        assert!(Giveaway::drawn(&board).is_empty());
     }
 }

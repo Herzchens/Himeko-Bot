@@ -54,8 +54,12 @@ const NOT_IN: Said = (
 const NO_TEAMS: Said = ("Chưa chia đội.", "There are no teams yet.");
 const NO_TEAM: Said = ("Không có đội đó.", "There is no such team.");
 const NO_MAPS: Said = (
-    "Game này chưa có đủ map. Dùng `/maps set` để thêm.",
-    "There are not enough maps for this game. Add some with `/maps set`.",
+    "Game này chưa có đủ map cho số ván đã chọn. Thêm map bằng `/maps set`.",
+    "This game does not have enough maps for so many rounds. Add some with `/maps set`.",
+);
+const CHOOSING: Said = (
+    "Đang cấm chọn map, hãy chọn xong đã nhé.",
+    "The teams are still choosing maps; finish that first.",
 );
 
 const fn why(error: &Impossible) -> Said {
@@ -107,6 +111,11 @@ impl Match {
         self.teams.iter().position(|team| team.contains(&player))
     }
 
+    /// Whether the teams are still choosing maps.
+    fn is_choosing(&self) -> bool {
+        self.veto.as_ref().is_some_and(|veto| veto.turn().is_some())
+    }
+
     fn sizes_now(&self) -> Vec<usize> {
         match self.even_up_to {
             Some(most) => teams::even_sizes(self.players.len().min(most), self.sizes.len()),
@@ -129,10 +138,20 @@ impl Match {
             teams::divide(&mut rand::rng(), &self.players, &wishes).map_err(|error| why(&error))?;
         self.teams = division.teams;
         self.reserve = division.reserve;
-        for (team, captain) in self.captains.iter_mut().enumerate() {
-            if captain.is_some_and(|captain| !self.teams[team].contains(&captain)) {
-                *captain = None;
+        // A captain who changed sides leads the new team if nobody else does.
+        let leaders: Vec<u64> = self.captains.iter().copied().flatten().collect();
+        self.captains.fill(None);
+        for leader in leaders {
+            if let Some(team) = self.team_of(leader)
+                && let Some(captain) = self.captains.get_mut(team)
+                && captain.is_none()
+            {
+                *captain = Some(leader);
             }
+        }
+        // Other teams would not have banned and picked the same.
+        if self.veto.is_some() {
+            self.start_veto()?;
         }
         Ok(())
     }
@@ -329,8 +348,8 @@ impl Board for Match {
                 };
                 if !may {
                     return Err((
-                        "Chưa tới lượt bạn chọn map.",
-                        "It is not your turn to choose a map.",
+                        "Chỉ đội trưởng 👑 của đội đang tới lượt được chọn; đội chưa có đội trưởng thì người tạo trận chọn. Đặt đội trưởng: `/match player`.",
+                        "Only the captain 👑 of the team whose turn it is chooses; without one, the match's creator does. Set a captain: `/match player`.",
                     ));
                 }
                 veto.act(team, values.first().ok_or(NO_MAPS)?)
@@ -349,6 +368,14 @@ impl Board for Match {
                 if body.teams.is_empty() {
                     return Err(NO_TEAMS);
                 }
+                if body.is_choosing() {
+                    return Err(CHOOSING);
+                }
+                if let Some(veto) = &mut body.veto {
+                    for (team, ..) in &mut veto.done {
+                        *team = 1 - (*team).min(1);
+                    }
+                }
                 body.teams.rotate_left(1);
                 body.captains.rotate_left(1);
                 Ok(())
@@ -358,6 +385,9 @@ impl Board for Match {
             "final" => {
                 if body.teams.is_empty() {
                     return Err(NO_TEAMS);
+                }
+                if body.is_choosing() {
+                    return Err(CHOOSING);
                 }
                 body.last = true;
                 board.closes = Some(crate::app::now());
@@ -421,8 +451,28 @@ impl Board for Match {
                     Action::Ban => locale.pick("cấm một map", "ban a map"),
                     Action::Pick => locale.pick("chọn một map", "pick a map"),
                 };
-                text.push(format!("➡️ **{}**: {action}", body.team_name(team, locale)));
+                let who = body
+                    .captains
+                    .get(team)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(board.creator);
+                text.push(format!(
+                    "➡️ **{}**: {action} ({} <@{who}>)",
+                    body.team_name(team, locale),
+                    locale.pick("người chọn:", "chosen by")
+                ));
             }
+        }
+        if !body.last && !body.reserve.is_empty() {
+            text.push(
+                locale
+                    .pick(
+                        "-# Người vào sau ở Dự bị cho tới khi người tạo trận bấm **Chia đội**.",
+                        "-# Whoever joins later is in reserve until the creator presses **Shuffle teams**.",
+                    )
+                    .to_owned(),
+            );
         }
         if body.last {
             text.push(format!("**{}**", locale.pick("Đã chốt", "Final")));
@@ -533,6 +583,28 @@ pub fn mentioned(text: &str) -> Vec<u64> {
         }
     }
     found
+}
+
+/// What is neither a mention nor a word between two of them.
+pub fn unknown_names(text: &str) -> Vec<String> {
+    let mut rest = String::new();
+    let mut parts = text.split('<');
+    rest.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        match part.split_once('>') {
+            Some((mention, after)) if !mentioned(&format!("<{mention}>")).is_empty() => {
+                rest.push(',');
+                rest.push_str(after);
+            }
+            _ => rest.push_str(part),
+        }
+    }
+    rest.split([',', ';', '\n'])
+        .map(str::trim)
+        .filter(|name| name.chars().any(char::is_alphanumeric))
+        .filter(|name| !["và", "and", "với"].contains(&name.to_lowercase().as_str()))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Chooses the first maps of a new match at random, if there are enough.
@@ -713,5 +785,33 @@ mod tests {
     #[test]
     fn nobody_has_the_number_zero() {
         assert_eq!(super::mentioned("<@0> <@!5> <@5> <@00>"), [5]);
+    }
+
+    #[test]
+    fn typed_names_are_noticed() {
+        assert!(unknown_names("<@1> <@!2>, <@3> và <@4>").is_empty());
+        assert_eq!(unknown_names("Tuấn, <@1>, Lan"), ["Tuấn", "Lan"]);
+        assert_eq!(unknown_names("<@1> Lan"), ["Lan"]);
+    }
+
+    #[test]
+    fn maps_are_chosen_again_after_a_shuffle_and_before_the_end() {
+        let mut game = game(4, 10);
+        game.body.sizes = vec![2, 2];
+        game.body.captains = vec![None, None];
+        game.body.pool = ["A", "B", "C"].map(String::from).to_vec();
+        game.body.shuffle().unwrap();
+        game.body.captains[0] = Some(game.body.teams[0][0]);
+        game.body.start_veto().unwrap();
+        let host = person(game.creator);
+        let map = [String::from("A")];
+        let captain = person(game.body.captains[0].unwrap());
+        Match::press(&mut game, &captain, "map", &map).unwrap();
+        assert_eq!(Match::press(&mut game, &host, "final", &[]), Err(CHOOSING));
+        assert_eq!(Match::press(&mut game, &host, "swap", &[]), Err(CHOOSING));
+        Match::press(&mut game, &host, "shuffle", &[]).unwrap();
+        assert!(game.body.veto.as_ref().unwrap().done.is_empty());
+        // The captain leads whatever team they are in now.
+        assert_eq!(game.body.captains.iter().flatten().count(), 1);
     }
 }

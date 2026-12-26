@@ -25,8 +25,8 @@ const QUESTION: Opt = Opt::new("question", Kind::Text(250), "Câu hỏi", "Quest
 const OPTIONS: Opt = Opt::new(
     "options",
     Kind::Text(1000),
-    "2 đến 10 lựa chọn, cách nhau bằng dấu |",
-    "2 to 10 options, separated by |",
+    "2 đến 10 lựa chọn, ví dụ: phở | bún | cơm",
+    "2 to 10 options, such as: pho | noodles | rice",
 )
 .required();
 const DURATION: Opt = Opt::new(
@@ -207,21 +207,15 @@ pub const COMMANDS: &[Spec] = &[
 
 fn options(call: &Call, longest: usize) -> Result<Vec<String>, Failure> {
     let mut options: Vec<String> = Vec::new();
-    for option in call
-        .text("options")
-        .unwrap_or_default()
-        .split(['|', '\n'])
-        .map(str::trim)
-        .filter(|option| !option.is_empty())
-    {
-        if !options.iter().any(|known| known == option) {
-            options.push(option.to_owned());
+    for option in crate::call::pieces(call.text("options").unwrap_or_default()) {
+        if !options.contains(&option) {
+            options.push(option);
         }
     }
     if !(2..=10).contains(&options.len()) {
         return Err(Failure::refuse(call.say(
-            "Cần 2 đến 10 lựa chọn khác nhau, cách nhau bằng dấu |.",
-            "Give 2 to 10 different options, separated by |.",
+            "Cần 2 đến 10 lựa chọn khác nhau, ví dụ: `phở | bún | cơm`.",
+            "Give 2 to 10 different options, for example `pho | noodles | rice`.",
         )));
     }
     if let Some(long) = options
@@ -355,7 +349,19 @@ async fn suggestion_channel(call: &Call) -> Answer {
             settings.suggestion_channel = channel
         })
         .await?;
-    Ok(Reply::text(call.say("Đã lưu.", "Saved.")))
+    Ok(Reply::text(match channel {
+        Some(channel) => format!(
+            "{} <#{channel}>. {}",
+            call.say("Góp ý sẽ được đăng ở", "Suggestions will be posted in"),
+            call.say(
+                "Mọi người gửi bằng `/suggest`.",
+                "People send them with `/suggest`."
+            )
+        ),
+        None => call
+            .say("Đã tắt góp ý.", "Suggestions are off now.")
+            .to_owned(),
+    }))
 }
 
 async fn suggestion_status(call: &Call) -> Answer {

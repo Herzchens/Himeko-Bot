@@ -230,3 +230,29 @@ pub fn shorten(text: &str, limit: usize) -> String {
     short.push('…');
     short
 }
+/// What somebody listed: separated by `|`, or else by commas and lines.
+pub fn pieces(text: &str) -> Vec<String> {
+    let signs: &[char] = if text.contains('|') {
+        &['|', '\n']
+    } else {
+        &[',', ';', '\n']
+    };
+    text.split(signs)
+        .map(str::trim)
+        .filter(|piece| !piece.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_are_read_as_people_write_them() {
+        for text in ["phở | bún|cơm", "phở, bún, cơm,", "phở\nbún\ncơm"] {
+            assert_eq!(pieces(text), ["phở", "bún", "cơm"], "{text}");
+        }
+        assert_eq!(pieces("1,5 lít | 2 lít"), ["1,5 lít", "2 lít"]);
+    }
+}

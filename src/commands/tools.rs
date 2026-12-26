@@ -42,8 +42,8 @@ const ZONES: Opt = Opt::new(
 const ITEMS: Opt = Opt::new(
     "items",
     Kind::Text(3000),
-    "Cách nhau bằng dấu phẩy",
-    "Separated by commas",
+    "Cách nhau bằng dấu phẩy hoặc |",
+    "Separated by commas or |",
 )
 .required();
 const ZONE: Opt = Opt::new(
@@ -239,11 +239,7 @@ async fn own_zone(call: &Call) -> Result<String, Failure> {
 }
 
 fn list(text: &str) -> Vec<String> {
-    text.split([',', ';', '\n'])
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(str::to_owned)
-        .collect()
+    crate::call::pieces(text)
 }
 
 fn table(call: &Call, at: Timestamp, names: &[String]) -> Result<String, Failure> {

@@ -54,6 +54,20 @@ pub trait Board: Serialize + DeserializeOwned + Send + Sync + Sized + 'static {
     /// The command that makes them. Whoever may not use it may not press either.
     const COMMAND: &'static str = Self::KIND.name();
 
+    /// What whoever just clicked is told alone, because the board does not show
+    /// it.
+    fn told(_: &Activity<Self>, _user: u64) -> Option<Said> {
+        None
+    }
+
+    /// Who won something by chance.
+    fn drawn(_: &Activity<Self>) -> Vec<u64> {
+        Vec::new()
+    }
+
+    /// Draws others instead of those.
+    fn replace(_: &mut Activity<Self>, _absent: &[u64]) {}
+
     /// Changes the board, or says why not.
     fn press(
         board: &mut Activity<Self>,
@@ -137,6 +151,7 @@ pub async fn start<B: Board>(
         channel: channel.get(),
         creator: call.actor.user,
         closes,
+        locale: call.locale,
     };
     let id = call.app.store.start_activity(new, &body).await?;
     let board = call
@@ -249,16 +264,20 @@ async fn locale_of<B>(app: &App, board: &Activity<B>) -> Locale {
     if let Some(locale) = shared.and_then(|settings| settings.locale) {
         return locale;
     }
+    if let Some(locale) = board.locale {
+        return locale;
+    }
     let creator = app.user(board.creator).await.ok();
     creator
         .and_then(|creator| creator.locale)
         .unwrap_or_default()
 }
 
-/// Brings the message up to date.
-async fn show<B: Board>(app: &App, context: &Context, board: &Activity<B>) {
+/// Brings the message up to date. Returns whether it is still there, as far as
+/// one can tell.
+async fn show<B: Board>(app: &App, context: &Context, board: &Activity<B>) -> bool {
     let Some(message) = board.message else {
-        return;
+        return true;
     };
     let reply = B::render(board, locale_of(app, board).await);
     let edit = EditMessage::new()
@@ -271,7 +290,56 @@ async fn show<B: Board>(app: &App, context: &Context, board: &Activity<B>) {
         .await
     {
         tracing::info!(id = board.id, %error, "cannot update a board; its message may be gone");
+        return !is_missing(&error);
     }
+    true
+}
+
+fn is_missing(error: &serenity::Error) -> bool {
+    matches!(error, serenity::Error::Http(error)
+        if error.status_code().is_some_and(|status| status.as_u16() == 404))
+}
+
+/// Those who were drawn but left the server are replaced.
+async fn replace_absent<B: Board>(
+    app: &App,
+    context: &Context,
+    mut board: Activity<B>,
+) -> Result<Activity<B>, himeko_store::Error> {
+    let server = serenity::all::GuildId::new(board.server);
+    let mut present = BTreeSet::new();
+    for _ in 0..20 {
+        let mut absent = Vec::new();
+        for user in B::drawn(&board) {
+            if present.contains(&user) {
+                continue;
+            }
+            // Only a clear answer counts: a failure must not cost a prize.
+            match context
+                .http
+                .get_member(server, serenity::all::UserId::new(user))
+                .await
+            {
+                Err(error) if is_missing(&error) => absent.push(user),
+                _ => {
+                    present.insert(user);
+                }
+            }
+        }
+        if absent.is_empty() {
+            break;
+        }
+        let changed = change::<B, _>(app, board.id, move |board| {
+            B::replace(board, &absent);
+            Ok(())
+        })
+        .await?;
+        let Ok(changed) = changed else {
+            break;
+        };
+        board = changed;
+    }
+    Ok(board)
 }
 
 /// First the result is stored, then it is told, and only then is the board
@@ -291,12 +359,15 @@ async fn settle<B: Board>(
         Ok(())
     })
     .await?;
-    let Ok(mut board) = decided else {
+    let Ok(board) = decided else {
         return Ok(());
     };
+    let mut board = replace_absent(app, context, board).await?;
     board.open = false;
-    show(app, context, &board).await;
-    if let Some(reply) = B::announce(&board, locale_of(app, &board).await)
+    // Whoever deleted the message did not want a result.
+    let there = show(app, context, &board).await;
+    if there
+        && let Some(reply) = B::announce(&board, locale_of(app, &board).await)
         && let Err(error) = ChannelId::new(board.channel)
             .send_message(&context.http, crate::gateway::message(reply))
             .await
@@ -359,8 +430,8 @@ async fn close_due(app: &Arc<App>, context: &Context) -> Result<u64, himeko_stor
 }
 
 pub enum Pressed {
-    /// Replaces the message that was clicked.
-    Shows(Reply),
+    /// Replaces the message that was clicked. The rest is for whoever clicked.
+    Shows(Reply, Option<&'static str>),
     Refused(String),
     /// The second half of a double click.
     Same,
@@ -424,7 +495,9 @@ pub async fn catch_up(app: &App, context: &Context, custom_id: &str) {
 async fn show_again(app: &App, context: &Context, kind: &str, id: u64) {
     async fn again<B: Board>(app: &App, context: &Context, id: u64) {
         match app.store.activity::<B>(B::KIND, id).await {
-            Ok(Some(board)) => show(app, context, &board).await,
+            Ok(Some(board)) => {
+                show(app, context, &board).await;
+            }
             Ok(None) => {}
             Err(error) => tracing::warn!(id, %error, "cannot read a board again"),
         }
@@ -524,39 +597,44 @@ async fn pressed<B: Board>(
     match changed {
         Ok(board) => {
             app.boards.notify_one();
-            Ok(Pressed::Shows(B::render(
-                &board,
-                locale_of(app, &board).await,
-            )))
+            let told = B::told(&board, actor.user).map(|(vi, en)| locale.pick(vi, en));
+            let shown = B::render(&board, locale_of(app, &board).await);
+            Ok(Pressed::Shows(shown, told))
         }
         Err((vi, en)) => Ok(Pressed::Refused(locale.pick(vi, en).to_owned())),
     }
 }
 
-/// `90`, `30m`, `2h`, `1d12h`: seconds. A bare number is minutes.
+/// `90`, `30m`, `2h`, `1h30`, `1 giờ`, `1d12h`: seconds. A bare number is
+/// minutes.
 pub fn duration(text: &str) -> Option<i64> {
-    let text = text.trim().to_lowercase();
+    let text = himeko_core::search::fold(text.trim());
     if let Ok(minutes) = text.parse::<u32>() {
         return Some(i64::from(minutes) * 60);
     }
-    let (mut total, mut digits) = (0_i64, String::new());
-    for c in text.chars().filter(|c| !c.is_whitespace()) {
-        if c.is_ascii_digit() {
-            digits.push(c);
-            continue;
-        }
-        let unit = match c {
-            's' => 1,
-            'm' | 'p' => 60,
-            'h' | 'g' => 3600,
-            'd' | 'n' => 86_400,
-            'w' | 't' => 604_800,
+    let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let (mut total, mut rest, mut before) = (0_i64, text.as_str(), 0);
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit());
+        let (number, after) = rest.split_at(digits.unwrap_or(rest.len()));
+        let word = after
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(after.len());
+        let (word, after) = after.split_at(word);
+        let unit = match word {
+            // `1h30`
+            "" if before == 3600 && number.len() == 2 => 60,
+            "s" | "sec" | "second" | "seconds" | "giay" => 1,
+            "m" | "p" | "min" | "mins" | "minute" | "minutes" | "phut" => 60,
+            "h" | "g" | "hour" | "hours" | "gio" | "tieng" => 3600,
+            "d" | "n" | "day" | "days" | "ngay" => 86_400,
+            "w" | "t" | "week" | "weeks" | "tuan" => 604_800,
             _ => return None,
         };
-        total = total.checked_add(digits.parse::<i64>().ok()?.checked_mul(unit)?)?;
-        digits.clear();
+        total = total.checked_add(number.parse::<i64>().ok()?.checked_mul(unit)?)?;
+        (rest, before) = (after, unit);
     }
-    (digits.is_empty() && total > 0).then_some(total)
+    (total > 0).then_some(total)
 }
 
 /// When something ends that was given a duration.
@@ -570,8 +648,8 @@ pub fn ends(call: &Call, name: &str, default: i64) -> Result<i64, Failure> {
         .map(|seconds| now() + seconds)
         .ok_or_else(|| {
             Failure::refuse(call.say(
-                "Thời lượng viết như 30m, 2h hoặc 1d12h; từ 30 giây tới 60 ngày.",
-                "Write a duration such as 30m, 2h or 1d12h, between 30 seconds and 60 days.",
+                "Thời lượng viết như `30 phút`, `2 giờ` hoặc `1 ngày 12 giờ`; từ 30 giây tới 60 ngày.",
+                "Write a duration such as `30 minutes`, `2 hours` or `1 day 12 hours`, between 30 seconds and 60 days.",
             ))
         })
 }
@@ -589,6 +667,11 @@ mod tests {
             ("1d12h", 129_600),
             ("1 D", 86_400),
             ("45s", 45),
+            ("1h30", 5400),
+            ("1 giờ", 3600),
+            ("30 phút", 1800),
+            ("2 ngày 3 tiếng", 183_600),
+            ("1 week", 604_800),
         ] {
             assert_eq!(duration(text), Some(seconds), "{text}");
         }
@@ -621,6 +704,7 @@ mod tests {
             body,
             open: true,
             closes: None,
+            locale: None,
             choices: Default::default(),
         }
     }

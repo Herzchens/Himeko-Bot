@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::{Error, Result};
 
 /// Only ever appended to: a released step is never edited.
-pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
 
 /// Server 0 stands for the bot owner's own, global scope.
 const V1: &str = "
@@ -159,6 +159,12 @@ CREATE TABLE room (
     owner INTEGER NOT NULL,
     text INTEGER NOT NULL
 ) STRICT;
+";
+
+/// The language in which a board was made, and a way to find it by its message.
+const V5: &str = "
+ALTER TABLE activity ADD COLUMN locale TEXT;
+CREATE INDEX activity_message ON activity (message) WHERE open = 1;
 ";
 
 /// Questions and answers, kept for a while to see what goes wrong.
