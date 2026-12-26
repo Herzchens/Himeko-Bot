@@ -2,6 +2,7 @@
 
 pub mod ballot;
 pub mod flood;
+pub mod greeting;
 pub mod guard;
 pub mod lottery;
 pub mod maps;

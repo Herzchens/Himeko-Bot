@@ -17,6 +17,7 @@ use songbird::SerenityInit as _;
 
 use crate::app::App;
 use crate::call::{Answer, Arg, Args, Call, Failure, Reply};
+use crate::commands::reception::greet;
 use crate::confirm::Refused;
 use crate::registry::{self, Spec};
 
@@ -56,6 +57,35 @@ impl EventHandler for Handler {
         }
         if let Err(error) = answered {
             tracing::warn!(%error, "cannot answer a message");
+        }
+    }
+
+    async fn guild_member_addition(&self, context: Context, member: Member) {
+        let greeting = greet(
+            &self.app,
+            &context,
+            member.guild_id,
+            &member.user,
+            member.display_name(),
+            true,
+        );
+        if let Err(error) = greeting.await {
+            tracing::warn!(%error, "cannot welcome somebody");
+        }
+    }
+
+    async fn guild_member_removal(
+        &self,
+        context: Context,
+        server: GuildId,
+        user: User,
+        member: Option<Member>,
+    ) {
+        let name = member
+            .as_ref()
+            .map_or_else(|| user.display_name(), Member::display_name);
+        if let Err(error) = greet(&self.app, &context, server, &user, name, false).await {
+            tracing::warn!(%error, "cannot say goodbye");
         }
     }
 

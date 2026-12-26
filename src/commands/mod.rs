@@ -4,6 +4,7 @@ mod access;
 mod ai;
 mod basic;
 mod operate;
+pub mod reception;
 mod server;
 mod voice;
 
@@ -18,12 +19,15 @@ pub const ALL: &[&[Spec]] = &[
     operate::COMMANDS,
     voice::COMMANDS,
     ai::COMMANDS,
+    reception::COMMANDS,
 ];
 
 /// Vietnamese and English description of a group of subcommands.
 pub fn group(root: &str) -> (&'static str, &'static str) {
     match root {
         "access" => ("Ai được dùng tính năng nào", "Who may use which feature"),
+        "greeting" => ("Lời chào và tạm biệt", "Welcome and goodbye"),
+        "onboarding" => ("Hướng dẫn người mới", "The newcomers' guide"),
         "conversation" => ("Cách Himeko trò chuyện", "How Himeko talks"),
         "knowledge" => ("Tài liệu của máy chủ", "The server's documents"),
         "prefix" => ("Lệnh của bot khác", "Commands of other bots"),
