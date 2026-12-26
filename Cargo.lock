@@ -483,6 +483,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fallible-iterator"
+version = "0.3.0"
+source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+
+[[package]]
+name = "fallible-streaming-iterator"
+version = "0.1.9"
+source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -528,6 +538,11 @@ dependencies = [
 [[package]]
 name = "fnv"
 version = "1.0.7"
+source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+
+[[package]]
+name = "foldhash"
+version = "0.2.0"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
 
 [[package]]
@@ -689,6 +704,17 @@ source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f289
 name = "hashbrown"
 version = "0.17.2"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+dependencies = [
+ "foldhash",
+]
+
+[[package]]
+name = "hashlink"
+version = "0.12.3"
+source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+dependencies = [
+ "hashbrown 0.17.2",
+]
 
 [[package]]
 name = "heck"
@@ -722,6 +748,20 @@ dependencies = [
  "unicode-properties",
  "unicode-script",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "himeko-store"
+version = "0.1.0"
+dependencies = [
+ "himeko-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1083,6 +1123,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libsqlite3-sys"
+version = "0.41.0"
+source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "vcpkg",
+]
+
+[[package]]
 name = "lingua"
 version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1153,6 +1203,12 @@ checksum = "45ef9a92dce65c6e9fea7f2343e51de8b5b9cd764fa8ae3592c4ba3edd992d4a"
 dependencies = [
  "include_dir",
 ]
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litemap"
@@ -1631,6 +1687,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusqlite"
+version = "0.44.0"
+source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+dependencies = [
+ "bitflags",
+ "fallible-iterator",
+ "fallible-streaming-iterator",
+ "hashlink",
+ "libsqlite3-sys",
+ "smallvec",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.5"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
@@ -1642,6 +1711,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
+]
+
+[[package]]
+name = "rustix"
+version = "1.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2160,6 +2242,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.4",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.24"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
@@ -2490,6 +2585,11 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
 
 [[package]]
 name = "want"
