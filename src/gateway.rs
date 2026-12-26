@@ -299,12 +299,19 @@ impl Handler {
         let reply = tokio::select! {
             reply = &mut running => reply,
             () = tokio::time::sleep(PATIENCE) => {
-                let waiting = CreateInteractionResponseMessage::new().ephemeral(spec.private);
+                let hidden = is_hidden(spec, &call.args);
+                let waiting = CreateInteractionResponseMessage::new().ephemeral(hidden);
                 command.create_response(&http, CreateInteractionResponse::Defer(waiting)).await?;
                 let reply = running.await;
                 if reply.content.is_empty() && reply.embeds.is_empty() && reply.files.is_empty() {
                     let done = locale.pick("Xong.", "Done.");
                     return command.edit_response(&http, EditInteractionResponse::new().content(done)).await.map(drop);
+                }
+                if reply.private && !hidden {
+                    // Everybody saw the question, but the answer is not for them.
+                    let done = locale.pick("Mình trả lời riêng cho bạn nhé.", "I answered you in private.");
+                    command.edit_response(&http, EditInteractionResponse::new().content(done)).await?;
+                    return command.create_followup(&http, follow(reply)).await.map(drop);
                 }
                 return command.edit_response(&http, edit(reply)).await.map(drop);
             }
@@ -468,6 +475,12 @@ impl Handler {
         }
         click.edit_response(&http, edit(reply)).await.map(drop)
     }
+}
+
+/// Whether Discord may show only the caller that an answer is on its way.
+/// The answer that follows is seen by the same people.
+fn is_hidden(spec: &Spec, args: &Args) -> bool {
+    spec.private || matches!(args.get("private"), Some(Arg::Boolean(true)))
 }
 
 /// Runs a command and turns a failure into something to read.
@@ -636,4 +649,18 @@ async fn stop_requested() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_private_question_is_hidden_while_it_waits() {
+        let ask = registry::find("ask").unwrap();
+        let args = |private| Args::from([("private".to_owned(), Arg::Boolean(private))]);
+        assert!(is_hidden(ask, &args(true)));
+        assert!(!is_hidden(ask, &args(false)) && !is_hidden(ask, &Args::new()));
+        assert!(is_hidden(registry::find("whisper").unwrap(), &Args::new()));
+    }
 }
