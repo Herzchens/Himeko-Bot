@@ -96,24 +96,43 @@ fn read(custom_id: &str) -> Option<Click> {
     }
 }
 
-/// A click below the terms. It only ever concerns whoever clicked.
+pub struct Pressed {
+    pub reply: Reply,
+    pub accepted: bool,
+}
+
+/// A click below the terms. It only ever concerns whoever clicked. `waiting` if
+/// their question is answered right after.
 pub async fn press(
     app: &App,
     user: u64,
     locale: Locale,
     custom_id: &str,
-) -> Result<Option<Reply>, Failure> {
+    waiting: bool,
+) -> Result<Option<Pressed>, Failure> {
     let Some(click) = read(custom_id) else {
         return Ok(None);
     };
     let text = match click {
-        Click::Outdated => return Ok(Some(show(locale, false).private())),
+        Click::Outdated => {
+            return Ok(Some(Pressed {
+                reply: show(locale, false).private(),
+                accepted: false,
+            }));
+        }
         Click::Accept => {
             app.change_user(user, |user| user.terms = VERSION).await?;
-            locale.pick(
-                "Xong rồi! Từ giờ bạn cứ nhắc tên mình hoặc dùng `/ask` để trò chuyện nhé.",
-                "All set! Mention me or use `/ask` whenever you want to talk.",
-            )
+            if waiting {
+                locale.pick(
+                    "Cảm ơn bạn! Để mình trả lời câu lúc nãy nhé.",
+                    "Thank you! Let me answer your question.",
+                )
+            } else {
+                locale.pick(
+                    "Xong rồi! Từ giờ bạn cứ nhắc tên mình hoặc dùng `/ask` để trò chuyện nhé.",
+                    "All set! Mention me or use `/ask` whenever you want to talk.",
+                )
+            }
         }
         Click::Withdraw => {
             let accepted = app.user(user).await?.terms != 0;
@@ -132,7 +151,10 @@ pub async fn press(
             }
         }
     };
-    Ok(Some(Reply::text(text).private()))
+    Ok(Some(Pressed {
+        reply: Reply::text(text).private(),
+        accepted: click == Click::Accept,
+    }))
 }
 
 #[cfg(test)]

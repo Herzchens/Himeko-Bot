@@ -10,9 +10,9 @@ use serenity::all::{
     ChannelId, Client, Command, CommandInteraction, ComponentInteraction,
     ComponentInteractionDataKind, Context, CreateAutocompleteResponse, CreateInteractionResponse,
     CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage,
-    EditInteractionResponse, EventHandler, GatewayIntents, GuildId, Http, Interaction, Member,
-    Message, MessageFlags, Permissions, Ready, ResolvedOption, ResolvedTarget, ResolvedValue,
-    ResumedEvent, User, UserId, VoiceState,
+    EditInteractionResponse, EventHandler, GatewayIntents, GuildId, Interaction, Member, Message,
+    MessageFlags, Permissions, Ready, ResolvedOption, ResolvedTarget, ResolvedValue, ResumedEvent,
+    User, UserId, VoiceState,
 };
 use serenity::async_trait;
 use songbird::SerenityInit as _;
@@ -203,6 +203,25 @@ pub async fn member_in(
     Some((member, permissions))
 }
 
+/// The message that a clicked one answers, if whoever clicked wrote it.
+async fn asked_by(context: &Context, click: &ComponentInteraction) -> Option<Message> {
+    let mut question = match &click.message.referenced_message {
+        Some(question) => (**question).clone(),
+        None => {
+            let id = click.message.message_reference.as_ref()?.message_id?;
+            click
+                .channel_id
+                .message(&context.http, id)
+                .await
+                .inspect_err(|error| tracing::debug!(%error, "cannot read the question again"))
+                .ok()?
+        }
+    };
+    // Only messages that arrive as events say where they are.
+    question.guild_id = click.guild_id;
+    (question.author.id == click.user.id).then_some(question)
+}
+
 /// The language to answer somebody in.
 pub async fn locale(
     app: &App,
@@ -374,7 +393,8 @@ impl Handler {
     }
 
     /// A click on a poll, a match or the like.
-    async fn press(&self, http: &Http, click: &ComponentInteraction) -> serenity::Result<()> {
+    async fn press(&self, context: &Context, click: &ComponentInteraction) -> serenity::Result<()> {
+        let http = &context.http;
         let actor = actor(&click.user, click.guild_id, click.member.as_ref());
         let fallback = Locale::choose(None, None, &click.locale);
         let locale = locale(&self.app, actor.user, actor.server, &click.locale)
@@ -385,13 +405,8 @@ impl Handler {
             _ => Vec::new(),
         };
         let id = &click.data.custom_id;
-        match crate::intelligence::terms::press(&self.app, actor.user, locale, id).await {
-            Ok(None) => {}
-            Ok(Some(reply)) => return click.create_response(http, first(reply)).await,
-            Err(error) => {
-                let reply = first(failed(id, error, locale));
-                return click.create_response(http, reply).await;
-            }
+        if id.starts_with("terms:") {
+            return self.press_terms(context, click, actor, locale).await;
         }
         match crate::bulletin::delivery::press(&self.app, &actor, locale, id).await {
             Ok(None) => {}
@@ -412,11 +427,63 @@ impl Handler {
         click.create_response(http, response).await
     }
 
+    /// Changes the message with the terms if it is theirs, and answers the
+    /// question that brought them up.
+    async fn press_terms(
+        &self,
+        context: &Context,
+        click: &ComponentInteraction,
+        actor: Actor,
+        locale: Locale,
+    ) -> serenity::Result<()> {
+        let id = &click.data.custom_id;
+        let question = asked_by(context, click).await;
+        let pressed = crate::intelligence::terms::press(
+            &self.app,
+            actor.user,
+            locale,
+            id,
+            question.is_some(),
+        );
+        let pressed = match pressed.await {
+            Ok(None) => return Ok(()),
+            Ok(Some(pressed)) => pressed,
+            Err(error) => {
+                let reply = first(failed(id, error, locale));
+                return click.create_response(&context.http, reply).await;
+            }
+        };
+        let hidden = click
+            .message
+            .flags
+            .is_some_and(|flags| flags.contains(MessageFlags::EPHEMERAL));
+        let response = if hidden || question.is_some() {
+            let mut reply = pressed.reply;
+            reply.private = hidden;
+            CreateInteractionResponse::UpdateMessage(update(reply))
+        } else {
+            // Somebody else's: the buttons stay for whoever asked.
+            first(pressed.reply)
+        };
+        click.create_response(&context.http, response).await?;
+        if pressed.accepted
+            && let Some(question) = question
+            && let Err(error) = self
+                .app
+                .intelligence
+                .hear_from(&self.app, context, &question, actor)
+                .await
+        {
+            tracing::warn!(%error, "cannot answer after the terms were accepted");
+        }
+        Ok(())
+    }
+
     async fn click(&self, context: Context, click: &ComponentInteraction) -> serenity::Result<()> {
         let http = Arc::clone(&context.http);
         let mut parts = click.data.custom_id.splitn(3, ':');
         if parts.next() != Some("confirm") {
-            return self.press(&http, click).await;
+            return self.press(&context, click).await;
         }
         let action = parts.next().unwrap_or_default();
         let key = parts

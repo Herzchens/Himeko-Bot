@@ -559,6 +559,18 @@ impl Intelligence {
         context: &Context,
         message: &Written,
     ) -> Result<(), Failure> {
+        let actor = crate::gateway::author(context, message);
+        self.hear_from(app, context, message, actor).await
+    }
+
+    /// The same if it is already known who wrote the message.
+    pub async fn hear_from(
+        &self,
+        app: &Arc<App>,
+        context: &Context,
+        message: &Written,
+        actor: himeko_core::policy::Actor,
+    ) -> Result<(), Failure> {
         if message.author.bot
             || message.webhook_id.is_some()
             || !self.config.get().intelligence.enabled
@@ -581,7 +593,6 @@ impl Intelligence {
         if !addressed && !open_channel {
             return Ok(());
         }
-        let actor = crate::gateway::author(context, message);
         let own = app.user(actor.user).await?;
         let (channel, at) = (message.channel_id.get(), now());
         let spec =
