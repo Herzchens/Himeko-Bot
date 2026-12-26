@@ -164,7 +164,13 @@ impl EventHandler for Shared {
 pub fn learn(learner: &mut prefix::Learner, server: u64, message: &Message) -> Option<String> {
     let (channel, at) = (message.channel_id.get(), message.timestamp.unix_timestamp());
     if !message.author.bot {
-        learner.wrote(channel, message.id.get(), &message.content, at);
+        learner.wrote(
+            channel,
+            message.id.get(),
+            message.author.id.get(),
+            &message.content,
+            at,
+        );
         return None;
     }
     if message.webhook_id.is_some() {
@@ -282,11 +288,30 @@ async fn tell(context: &Context, channel: u64, text: &str) {
     }
 }
 
+/// Prefixes of a server after which nothing is learned any more.
+const MOST_LEARNED: usize = 30;
+/// Songbird tries several times, each up to ten seconds.
+const JOINING: Duration = Duration::from_secs(20);
+
+/// Why Himeko did not get into a channel.
+#[derive(Debug, thiserror::Error)]
+pub enum NotJoined {
+    #[error("the voice server did not answer in time")]
+    Late,
+    #[error("{0}")]
+    Refused(String),
+}
+
 /// Why a text is not read.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unheard {
     Nothing,
-    TooLong { characters: usize, limit: usize },
+    TooLong {
+        characters: usize,
+        limit: usize,
+    },
+    /// It would take too many requests.
+    TooMixed,
     Full,
     NoRoom,
 }
@@ -305,6 +330,12 @@ impl Unheard {
                     "The message has {characters} characters; the limit is {limit}, so I did not read it."
                 ),
             },
+            Self::TooMixed => locale
+                .pick(
+                    "Tin này đổi qua lại giữa các ngôn ngữ quá nhiều lần nên mình không đọc. Bạn tách ra vài tin nhé.",
+                    "This message switches between languages too often, so I did not read it. Please split it up.",
+                )
+                .to_owned(),
             Self::Full => locale
                 .pick("Hàng đợi đang đầy.", "The queue is full.")
                 .to_owned(),
@@ -376,19 +407,32 @@ impl Speech {
         channel: ChannelId,
         owner: u64,
         text: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), NotJoined> {
         let songbird = songbird::get(context)
             .await
-            .ok_or("songbird is not registered")?;
+            .ok_or_else(|| NotJoined::Refused("songbird is not registered".into()))?;
         if let Some(old) = lock(&self.rooms).remove(&server.get()) {
             old.session.close();
         }
-        let call = match songbird.join(server, channel).await {
-            Ok(call) => call,
-            Err(error) => {
+        let joining = tokio::time::timeout(JOINING, songbird.join(server, channel)).await;
+        let call = match joining {
+            Ok(Ok(call)) => call,
+            failed => {
                 // A half-open call would block the next attempt.
                 let _ = songbird.remove(server).await;
-                return Err(error.to_string());
+                // Discord's answer to that would end the next attempt as well.
+                for _ in 0..10 {
+                    if own_channel(context, server).is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                return Err(match failed {
+                    Ok(Err(error)) if !error.to_string().contains("timed out") => {
+                        NotJoined::Refused(error.to_string())
+                    }
+                    _ => NotJoined::Late,
+                });
             }
         };
         let session = Session::start(
@@ -523,8 +567,16 @@ impl Speech {
         }
     }
 
+    pub fn forget_prefixes(&self, server: u64) {
+        lock(&self.prefixes).remove(&server);
+    }
+
     /// Returns a prefix that became certain.
     pub fn learn(&self, server: u64, message: &Message) -> Option<String> {
+        // Managers can still add more by hand.
+        if self.prefixes(server).len() >= MOST_LEARNED {
+            return None;
+        }
         learn(&mut lock(&self.learner), server, message)
     }
 
@@ -568,7 +620,7 @@ impl Speech {
         let pieces = self.pieces(app, server, user, text).await?;
         Ok(match pieces.len() {
             0 => Err(Unheard::Nothing),
-            count if count > MOST_PIECES => Err(Unheard::TooLong { characters, limit }),
+            count if count > MOST_PIECES => Err(Unheard::TooMixed),
             _ => Ok(pieces),
         })
     }
@@ -860,8 +912,11 @@ fn is_public_to_listeners(
                     .view_channel()
             })
     };
+    let listeners = listeners(guild, room.channel);
     !private
-        && listeners(guild, room.channel).into_iter().all(|user| {
+        // With nobody there it is not known who will hear it.
+        && !listeners.is_empty()
+        && listeners.into_iter().all(|user| {
             guild.members.get(&user).map_or_else(
                 || everyone(guild),
                 |member| guild.user_permissions_in(channel, member).view_channel(),

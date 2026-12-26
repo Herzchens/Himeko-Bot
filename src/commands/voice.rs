@@ -11,7 +11,7 @@ use crate::call::{Answer, Call, Failure, Reply};
 use crate::config::Provider;
 use crate::registry::{Choice, Kind, Opt, Spec};
 use crate::speech::audio;
-use crate::speech::rooms::{Request_, Room, Unheard, learn, listeners, speakable};
+use crate::speech::rooms::{NotJoined, Request_, Room, Unheard, learn, listeners, speakable};
 use crate::speech::session::order_at;
 
 const GENDERS: &[Choice] = &[
@@ -426,7 +426,13 @@ async fn join(call: &Call) -> Answer {
             call.say("Mình đã vào", "I joined")
         ))),
         Err(error) => {
-            tracing::warn!(%server, %channel, error, "cannot join");
+            tracing::warn!(%server, %channel, %error, "cannot join");
+            if matches!(error, NotJoined::Late) {
+                return Err(Failure::refuse(call.say(
+                    "Máy chủ thoại của Discord không trả lời kịp. Bạn thử lại sau một lát nhé.",
+                    "Discord's voice server did not answer in time. Please try again in a moment.",
+                )));
+            }
             Err(Failure::refuse(call.say(
                 "Mình không vào được kênh đó. Hãy kiểm tra quyền Kết nối và Nói của mình.",
                 "I cannot join that channel. Please check my Connect and Speak permissions.",
@@ -746,12 +752,23 @@ pub(super) async fn set_ban(call: &Call, features: &'static [Feature], banned: b
             .speech
             .silence(if everywhere { None } else { call.actor.server }, user);
     }
+    let banned_everywhere = !everywhere
+        && call.app.policy.get().rules().iter().any(|rule| {
+            rule.scope == Scope::Bot
+                && rule.subject == Subject::User(user)
+                && rule.effect == Effect::Deny
+                && matches!(rule.target, Target::Feature(feature) if features.contains(&feature))
+        });
     let text = match (banned, changed) {
         (true, true) => call.say("đã bị cấm.", "is banned now."),
         (true, false) => call.say("đã bị cấm từ trước rồi.", "was banned already."),
         (false, true) => call.say(
             "đã được gỡ cấm. Ở chế độ whitelist vẫn cần được cấp phép.",
             "is no longer banned. In whitelist mode they still need to be allowed.",
+        ),
+        (false, false) if banned_everywhere => call.say(
+            "bị chủ bot cấm ở mọi nơi, chỉ chủ bot gỡ được.",
+            "is banned everywhere, which only the bot owner can undo.",
         ),
         (false, false) => call.say("không bị cấm.", "was not banned."),
     };

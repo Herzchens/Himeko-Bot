@@ -4,7 +4,7 @@
 //! being synthesized while one is playing. Everything that belongs to a message
 //! lives in its [`Item`], so dropping it cancels its requests and its sound.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -153,6 +153,27 @@ pub type Line = (u64, String);
 #[derive(Debug, PartialEq, Eq)]
 pub struct Full;
 
+/// Takes out the newest message of whoever fills the queue, if that is not the
+/// one who wants to say something. Nobody can keep the others from being heard.
+fn make_room(state: &mut State, user: u64) -> bool {
+    let mut waiting = HashMap::<u64, usize>::new();
+    for item in &state.waiting {
+        *waiting.entry(item.said.user).or_default() += 1;
+    }
+    let own = waiting.get(&user).copied().unwrap_or_default();
+    let Some((most, count)) = waiting.into_iter().max_by_key(|(_, count)| *count) else {
+        return false;
+    };
+    if count <= own + 1 {
+        return false;
+    }
+    let last = state
+        .waiting
+        .iter()
+        .rposition(|item| item.said.user == most);
+    last.and_then(|at| state.waiting.remove(at)).is_some()
+}
+
 impl Session {
     /// Starts the worker, which ends when the session is closed.
     pub fn start(voice: Arc<dyn Voice>, output: Arc<dyn Output>, health: Arc<Health>) -> Arc<Self> {
@@ -179,7 +200,8 @@ impl Session {
 
     pub fn say(&self, said: Said) -> Result<(), Full> {
         let mut state = self.state();
-        if state.closed || state.waiting.len() >= LONGEST_QUEUE {
+        if state.closed || state.waiting.len() >= LONGEST_QUEUE && !make_room(&mut state, said.user)
+        {
             return Err(Full);
         }
         state.next += 1;
@@ -807,5 +829,22 @@ mod tests {
             (0, 0)
         );
         assert_eq!(room.session.say(said(1, &["z"])), Err(Full));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nobody_fills_the_queue_for_everybody_else() {
+        let room = room(Attribution::Disabled);
+        for _ in 0..200 {
+            let _ = room.session.say(said(1, &["slow"]));
+        }
+        for user in 2..=11 {
+            for _ in 0..2 {
+                assert_eq!(room.session.say(said(user, &["x"])), Ok(()), "{user}");
+            }
+        }
+        let (_, waiting, _) = room.session.queue();
+        assert_eq!(waiting.len(), LONGEST_QUEUE);
+        assert_eq!(waiting.iter().filter(|(user, _)| *user != 1).count(), 20);
+        room.session.close();
     }
 }

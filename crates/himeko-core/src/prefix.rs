@@ -35,12 +35,14 @@ fn candidate(message: &str) -> Option<&str> {
 /// Whether the message uses one of the known prefixes.
 pub fn is_command<'a>(message: &str, prefixes: impl IntoIterator<Item = &'a str>) -> bool {
     prefixes.into_iter().any(|prefix| {
+        // `$100`, `-5` and `.5` are amounts.
+        let amounts = matches!(prefix, "$" | "-" | "." | "+");
         !prefix.is_empty()
             && message
                 .get(..prefix.len())
                 .filter(|start| start.eq_ignore_ascii_case(prefix))
                 .and_then(|_| message[prefix.len()..].chars().next())
-                .is_some_and(char::is_alphanumeric)
+                .is_some_and(|c| c.is_alphanumeric() && !(amounts && c.is_numeric()))
     })
 }
 
@@ -145,7 +147,9 @@ pub fn is_common(message: &str) -> bool {
     let called = WORDS.iter().any(|(names, commands)| {
         let after = |command: &str| commands.contains(&command);
         // `owo` alone is an answer to the bot too, and `owohunt` works.
-        (names.contains(&first.as_str()) && second.as_deref().map_or(names.contains(&"owo"), after))
+        (names.contains(&first.as_str())
+            && (first != "o" || is_bare(message))
+            && second.as_deref().map_or(names.contains(&"owo"), after))
             || first
                 .strip_prefix("owo")
                 .is_some_and(|rest| names.contains(&"owo") && after(rest))
@@ -156,6 +160,15 @@ pub fn is_common(message: &str) -> bool {
             && message.trim_start()[prefix.len()..].starts_with(|c: char| c.is_ascii_alphabetic())
     });
     called || signed || is_request(message)
+}
+
+/// Whether only numbers and mentions follow the command. "o" is also how people
+/// say "oh", so anything more is talk.
+fn is_bare(message: &str) -> bool {
+    message
+        .split_whitespace()
+        .skip(2)
+        .all(|word| word.starts_with("<@") || word.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// A command with nothing but a link, such as `s.p https://…`. Nobody misses
@@ -172,10 +185,30 @@ fn is_request(message: &str) -> bool {
 /// Learns from bots that reply to messages with the same prefix.
 #[derive(Debug, Default)]
 pub struct Learner {
-    /// By server, bot and prefix: the different commands that were answered.
-    seen: HashMap<(u64, u64, String), HashSet<u64>>,
+    /// By server, bot and prefix.
+    seen: HashMap<(u64, u64, String), Seen>,
     /// By channel: the last message of a person, if it looks like a command.
-    last: HashMap<u64, (u64, String, i64)>,
+    last: HashMap<u64, Asked>,
+}
+
+/// The evidence that a bot listens to a prefix.
+#[derive(Debug, Default)]
+struct Seen {
+    /// Different commands that were answered, no more than needed.
+    messages: HashSet<u64>,
+    /// Who wrote them, as far as the bot only wrote something afterwards. That
+    /// may be chance, or somebody who wants a word not to be read any more.
+    people: HashSet<u64>,
+    /// The bot replied to one of them.
+    direct: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Asked {
+    message: u64,
+    user: u64,
+    command: String,
+    at: i64,
 }
 
 /// So many answered messages are needed.
@@ -185,14 +218,20 @@ const SOON: i64 = 5;
 
 impl Learner {
     /// A person wrote something.
-    pub fn wrote(&mut self, channel: u64, id: u64, message: &str, at: i64) {
+    pub fn wrote(&mut self, channel: u64, id: u64, user: u64, message: &str, at: i64) {
         if self.last.len() >= 2000 {
             self.last.clear();
         }
         if candidate(message).is_some() {
             // The command is enough, not what it was about.
             let command = message.split_whitespace().next().unwrap_or_default();
-            self.last.insert(channel, (id, command.to_owned(), at));
+            let asked = Asked {
+                message: id,
+                user,
+                command: command.to_owned(),
+                at,
+            };
+            self.last.insert(channel, asked);
         } else {
             self.last.remove(&channel);
         }
@@ -200,10 +239,11 @@ impl Learner {
 
     /// A bot wrote something without saying what it answers.
     pub fn followed(&mut self, server: u64, channel: u64, bot: u64, at: i64) -> Option<String> {
-        let (id, command, asked) = self.last.get(&channel)?.clone();
-        (0..=SOON)
-            .contains(&(at - asked))
-            .then(|| self.answered(server, bot, id, &command))?
+        let asked = self.last.get(&channel)?.clone();
+        if !(0..=SOON).contains(&(at - asked.at)) {
+            return None;
+        }
+        self.note(server, bot, asked.message, Some(asked.user), &asked.command)
     }
 
     /// A bot replied to `message`. Returns the prefix once it is certain.
@@ -214,14 +254,41 @@ impl Learner {
         message_id: u64,
         message: &str,
     ) -> Option<String> {
+        self.note(server, bot, message_id, None, message)
+    }
+
+    fn note(
+        &mut self,
+        server: u64,
+        bot: u64,
+        message_id: u64,
+        user: Option<u64>,
+        message: &str,
+    ) -> Option<String> {
         let prefix = candidate(message)?.to_ascii_lowercase();
+        // `...` and `!!` begin ordinary sentences.
+        if ["..", "--", "!!", "??"]
+            .iter()
+            .any(|row| prefix.contains(row))
+        {
+            return None;
+        }
         if self.seen.len() >= 2000 {
             self.seen.clear();
         }
         let key = (server, bot, prefix.clone());
-        let messages = self.seen.entry(key.clone()).or_default();
-        messages.insert(message_id);
-        if messages.len() < EVIDENCE {
+        let seen = self.seen.entry(key.clone()).or_default();
+        if seen.messages.len() < EVIDENCE {
+            seen.messages.insert(message_id);
+        }
+        match user {
+            Some(user) if seen.people.len() < 2 => {
+                seen.people.insert(user);
+            }
+            Some(_) => {}
+            None => seen.direct = true,
+        }
+        if seen.messages.len() < EVIDENCE || !(seen.direct || seen.people.len() > 1) {
             return None;
         }
         self.seen.remove(&key);
@@ -282,7 +349,7 @@ mod tests {
         let mut learner = Learner::default();
         let round = |learner: &mut Learner, id: u64, text: &str, wait: i64| {
             let at = i64::try_from(id).unwrap() * 100;
-            learner.wrote(5, id, text, at);
+            learner.wrote(5, id, id, text, at);
             learner.followed(1, 5, 9, at + wait)
         };
         assert_eq!(round(&mut learner, 1, "s.p https://a.b", 1), None);
@@ -291,8 +358,8 @@ mod tests {
         assert_eq!(round(&mut learner, 3, "s.p https://a.b", 30), None);
         assert_eq!(round(&mut learner, 4, "chào cả nhà", 1), None);
         // Somebody wrote something else in between.
-        learner.wrote(5, 5, "s.skip", 1000);
-        learner.wrote(5, 6, "hay quá", 1000);
+        learner.wrote(5, 5, 5, "s.skip", 1000);
+        learner.wrote(5, 6, 6, "hay quá", 1000);
         assert_eq!(learner.followed(1, 5, 9, 1001), None);
         assert_eq!(round(&mut learner, 7, "s.skip", 1), Some("s.".into()));
     }
@@ -363,5 +430,41 @@ mod tests {
             !is_command("! wow", ["!"]) && !is_command("!!", ["!"]) && !is_command("chào", ["!"])
         );
         assert!(!is_command("đ", ["!!"]) && !is_command("x", [""]));
+    }
+
+    #[test]
+    fn talk_that_only_begins_like_a_command_is_read() {
+        for talk in ["O b ơi vào game", "o team mình thắng rồi", "o help em với"] {
+            assert!(!is_common(talk), "{talk}");
+        }
+        for command in [
+            "o hunt",
+            "O b",
+            "o cf 100",
+            "o pray <@5>",
+            "owo team add 1",
+            "owo",
+        ] {
+            assert!(is_common(command), "{command}");
+        }
+        for (message, prefix) in [("$100 lận", "$"), ("-5 độ", "-"), (".5 điểm", ".")] {
+            assert!(!is_command(message, [prefix]), "{message}");
+        }
+        assert!(is_command("$daily", ["$"]) && is_command("!8ball", ["!"]));
+    }
+
+    #[test]
+    fn one_person_cannot_teach_by_writing_before_a_bot() {
+        let mut learner = Learner::default();
+        for id in 0..20 {
+            learner.wrote(1, id, 7, "-hay quá", id as i64 * 10);
+            assert_eq!(learner.followed(1, 1, 50, id as i64 * 10 + 1), None);
+        }
+        learner.wrote(1, 99, 8, "-play x", 500);
+        assert_eq!(learner.followed(1, 1, 50, 501), Some("-".into()));
+        // Dots and dashes in a row are ordinary writing.
+        for id in 0..9 {
+            assert_eq!(learner.answered(1, 50, id, "...hay"), None);
+        }
     }
 }

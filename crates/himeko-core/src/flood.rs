@@ -79,8 +79,9 @@ impl Watch {
         let total = self.heard.iter().map(|old| old.cost).sum::<usize>() + cost;
         let flooding = same > limits.repeats * patience
             || self.heard.len() + 1 > limits.messages * patience
-            || total > limits.speech
-            || pads_itself(spoken);
+            // One long message is a story, not a flood.
+            || (!self.heard.is_empty() && total > limits.speech)
+            || pads_itself(spoken, if feeling { 200 } else { 40 });
 
         // Bounded even if the limits are set very high.
         if self.heard.len() >= 64 {
@@ -144,9 +145,9 @@ fn is_feeling(essence: &str) -> bool {
 }
 
 /// One message that says the same words over and over at length.
-fn pads_itself(spoken: &str) -> bool {
+fn pads_itself(spoken: &str, long: usize) -> bool {
     let words: Vec<String> = spoken.split_whitespace().map(str::to_lowercase).collect();
-    if words.len() < 40 {
+    if words.len() < long {
         return false;
     }
     let mut different = words.clone();
@@ -238,5 +239,22 @@ mod tests {
     fn different_numbers_are_different_messages() {
         assert_ne!(essence("phòng 11"), essence("phòng 1"));
         assert_eq!(essence("haaaaha ha"), "ha");
+    }
+
+    #[test]
+    fn one_long_message_is_no_flood() {
+        let story: Vec<String> = (0..600).map(|i| format!("từ{i}")).collect();
+        assert_eq!(
+            say(&mut Watch::default(), 0, &story.join(" ")),
+            Verdict::Fine
+        );
+        assert_eq!(
+            say(&mut Watch::default(), 0, &"ha ".repeat(45)),
+            Verdict::Fine
+        );
+        assert_eq!(
+            say(&mut Watch::default(), 0, &"ha ".repeat(900)),
+            Verdict::Warned
+        );
     }
 }
