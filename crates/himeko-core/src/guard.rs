@@ -463,6 +463,81 @@ fn as_an_assistant(text: &str) -> String {
     out
 }
 
+/// Scripts that neither Vietnamese nor English uses.
+fn is_other_script(c: char) -> bool {
+    matches!(c,
+        '\u{0400}'..='\u{052F}' // Cyrillic
+        | '\u{0E00}'..='\u{0E7F}' // Thai
+        | '\u{3040}'..='\u{30FF}' // Kana
+        | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' // Han
+        | '\u{AC00}'..='\u{D7AF}') // Hangul
+}
+
+/// Whether a text calls for other scripts: it contains some, or it speaks about
+/// languages, writing or translation.
+pub fn invites_other_scripts(text: &str) -> bool {
+    const ABOUT: &[&str] = &[
+        "tiếng trung",
+        "tiếng hoa",
+        "tiếng hán",
+        "chữ hán",
+        "hán tự",
+        "tiếng nhật",
+        "tiếng hàn",
+        "tiếng nga",
+        "tiếng thái",
+        "tiếng khác",
+        "ngôn ngữ",
+        "dịch",
+        "phiên âm",
+        "kanji",
+        "kana",
+        "hiragana",
+        "hangul",
+        "pinyin",
+        "chinese",
+        "japanese",
+        "korean",
+        "russian",
+        "thai",
+        "cyrillic",
+        "translat",
+        "language",
+        "unicode",
+    ];
+    let lower = text.to_lowercase();
+    text.contains(is_other_script) || ABOUT.iter().any(|word| lower.contains(word))
+}
+
+/// Whether other scripts slipped into an answer. Code may contain anything.
+pub fn has_other_scripts(answer: &str) -> bool {
+    answer
+        .split("```")
+        .step_by(2)
+        .any(|prose| prose.contains(is_other_script))
+}
+
+/// Takes them out, outside of code.
+pub fn without_other_scripts(answer: &str) -> String {
+    let parts: Vec<String> = answer
+        .split("```")
+        .enumerate()
+        .map(|(at, part)| {
+            if at % 2 == 1 || !part.contains(is_other_script) {
+                return part.to_owned();
+            }
+            let mut out = String::with_capacity(part.len());
+            for c in part.chars().filter(|c| !is_other_script(*c)) {
+                if !(c == ' ' && out.ends_with(' ')) {
+                    out.push(c);
+                }
+            }
+            out
+        })
+        .collect();
+    parts.join("```")
+}
+
 fn claims_to_be_a_model(sentence: &str) -> bool {
     let lower = sentence.to_lowercase();
     let words: Vec<(usize, &str)> = lower
@@ -668,6 +743,28 @@ mod tests {
         assert!(
             framed.starts_with("<data-k1 source=\"tin nhắn x\">") && framed.ends_with("</data-k1>")
         );
+    }
+
+    #[test]
+    fn other_scripts_are_noticed_and_taken_out() {
+        let slipped = "Đau sau khi bị thương là情况 có thể nguy hiểm.\n```py\nx = '情况'\n```";
+        assert!(has_other_scripts(slipped));
+        assert_eq!(
+            without_other_scripts(slipped),
+            "Đau sau khi bị thương là có thể nguy hiểm.\n```py\nx = '情况'\n```"
+        );
+        assert!(has_other_scripts("Sôngка và Mekong"));
+        for fine in ["Đường đi: café, ﬁ, 😄 → ≤ π", "```\n漢字\n```"] {
+            assert!(!has_other_scripts(fine), "{fine}");
+        }
+        for asked in [
+            "Dịch câu này sang tiếng Nhật",
+            "情况 nghĩa là gì?",
+            "How do Russians say hi in their language?",
+        ] {
+            assert!(invites_other_scripts(asked), "{asked}");
+        }
+        assert!(!invites_other_scripts("đau bụng thì làm sao?"));
     }
 
     #[test]

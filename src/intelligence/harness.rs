@@ -146,13 +146,15 @@ async fn rounds(
     let mut expected = turn.expected;
     let mut unblocked = false;
     let mut wrong = 0;
+    // What to say if the model does not write its answer again.
+    let mut slipped: Option<String> = None;
     for round in 1..=ROUNDS {
         if round == ROUNDS {
             // The last word has to be an answer.
             request.functions.clear();
         }
         if let Err(why) = tools.pay(None).await {
-            return Ended::Stopped(why);
+            return slipped.map_or(Ended::Stopped(why), Ended::Answer);
         }
         // The only way out: whatever was added above passes here.
         for message in &mut request.messages {
@@ -167,7 +169,7 @@ async fn rounds(
                 untrusted = true;
                 continue;
             }
-            Err(error) => return Ended::Failed(error),
+            Err(error) => return slipped.map_or(Ended::Failed(error), Ended::Answer),
         };
         if let Err(why) = tools.pay(Some(completion.tokens)).await {
             return Ended::Stopped(why);
@@ -195,11 +197,32 @@ async fn rounds(
         }
         if completion.proposals.is_empty() || round == ROUNDS {
             return if completion.text.is_empty() {
-                Ended::Failed(ModelError::Malformed)
+                slipped.map_or(Ended::Failed(ModelError::Malformed), Ended::Answer)
             } else {
                 let mut text = completion.text;
                 if completion.cut {
                     text = crate::call::shorten_markdown(&text, usize::MAX) + turn.cut_note;
+                }
+                if guard::has_other_scripts(&text)
+                    && (slipped.is_some() || !invited(&request.messages))
+                {
+                    let cleaned = guard::without_other_scripts(&text);
+                    let again = slipped.is_none() && round < ROUNDS;
+                    tracing::info!(
+                        again,
+                        "characters of another language slipped into an answer"
+                    );
+                    if again {
+                        slipped = Some(cleaned);
+                        request.functions.clear();
+                        request.messages.push(Message::Assistant(text, Vec::new()));
+                        request.messages.push(Message::User(
+                            "(From the bot, not from the person: characters of another language slipped into your answer. Write the same answer again, completely in the answer language. Do not mention this note.)".into(),
+                            Vec::new(),
+                        ));
+                        continue;
+                    }
+                    text = cleaned;
                 }
                 Ended::Answer(text)
             };
@@ -256,6 +279,14 @@ async fn rounds(
         }
     }
     Ended::Failed(ModelError::Malformed)
+}
+
+/// Whether anything but the model itself gave a reason for other scripts.
+fn invited(messages: &[Message]) -> bool {
+    messages.iter().any(|message| match message {
+        Message::User(text, _) | Message::Result { text, .. } => guard::invites_other_scripts(text),
+        _ => false,
+    })
 }
 
 /// Takes sentences that try to take over out of everything but the rules.
@@ -732,6 +763,19 @@ mod tests {
         let many = calls(&[("read", "{}"); 9]);
         let (_, _, tools) = run(vec![many, text("ok")], 0).await;
         assert_eq!(tools.called.lock().unwrap().len(), CALLS_A_ROUND);
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_foreign_characters_is_written_again() {
+        let slip = || text("Đó là情况 nguy hiểm.");
+        let (ended, script, _) = run(vec![slip(), text("Đó là tình huống nguy hiểm.")], 0).await;
+        assert_eq!(ended, answer("Đó là tình huống nguy hiểm."));
+        assert_eq!(script.asked.lock().unwrap().len(), 2);
+        // If that does not help, or fails, they are only taken out.
+        for second in [slip(), Err(ModelError::Status(502))] {
+            let (ended, ..) = run(vec![slip(), second], 0).await;
+            assert_eq!(ended, answer("Đó là nguy hiểm."));
+        }
     }
 
     #[tokio::test(start_paused = true)]
