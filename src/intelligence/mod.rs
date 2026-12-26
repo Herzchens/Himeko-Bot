@@ -317,8 +317,8 @@ impl Intelligence {
         let mut reply = compose(text, shown);
         if !ask.unasked && guard::redact(&ask.question, &secrets) != ask.question {
             reply.content.push_str(call.say(
-                "\n-# Mình đã bỏ phần trông giống mật khẩu hoặc khóa bí mật trước khi gửi cho AI. Nếu đó là thật, bạn nên đổi nó.",
-                "\n-# I took out what looked like a password or a secret key before asking the AI. If it was real, please change it.",
+                "\n-# Mình đã bỏ phần trông giống mật khẩu hoặc khóa bí mật trước khi gửi đi. Nếu đó là thật, bạn nên đổi nó.",
+                "\n-# I took out what looked like a password or a secret key before sending it. If it was real, please change it.",
             ));
         }
         Ok(Some(reply))
@@ -357,8 +357,8 @@ impl Intelligence {
                 "A safety filter keeps me from answering this. Please try to put it differently.",
             ),
             ModelError::Exhausted => call.say(
-                "Hôm nay mình hết lượt AI miễn phí rồi, mai mình nói chuyện tiếp nhé.",
-                "The free AI allowance of today is used up. Let us talk again tomorrow.",
+                "Hôm nay mình hết lượt trò chuyện rồi, mai mình nói chuyện tiếp nhé.",
+                "The chats of today are used up. Let us talk again tomorrow.",
             ),
             _ => call.say(
                 "Mình đang không nghĩ ra được câu trả lời. Bạn thử lại sau ít phút nhé.",
@@ -525,16 +525,16 @@ impl Intelligence {
         if all.requests >= total {
             return Err(call
                 .say(
-                    "Hôm nay mình hết lượt AI chung rồi, mai nhé.",
-                    "The shared AI allowance of today is used up.",
+                    "Hôm nay mình hết lượt trò chuyện chung rồi, mai nhé.",
+                    "The chats that everybody shares are used up for today.",
                 )
                 .to_owned());
         }
         if own.requests >= ai.daily_per_user && !call.is_owner() {
             return Err(call
                 .say(
-                    "Bạn dùng hết lượt AI hôm nay rồi, mai mình nói chuyện tiếp nhé.",
-                    "You have used up your AI allowance of today.",
+                    "Bạn dùng hết lượt trò chuyện hôm nay rồi, mai mình nói chuyện tiếp nhé.",
+                    "You have used up your chats of today.",
                 )
                 .to_owned());
         }

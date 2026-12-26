@@ -404,6 +404,14 @@ fn as_an_assistant(text: &str) -> String {
         ("trợ lý trí tuệ nhân tạo", "trợ lý ảo"),
         ("trí tuệ nhân tạo", "trợ lý ảo"),
         ("trợ lý AI", "trợ lý ảo"),
+        ("thư viện viên AI", "thư viện viên ảo"),
+        ("thủ thư AI", "thủ thư ảo"),
+        ("mô hình ngôn ngữ lớn", "trợ lý ảo"),
+        ("mô hình ngôn ngữ", "trợ lý ảo"),
+        ("chương trình máy tính", "trợ lý ảo"),
+        ("chatbot", "trợ lý ảo"),
+        ("a language model", "a virtual assistant"),
+        ("a chatbot", "a virtual assistant"),
         ("an AI assistant", "a virtual assistant"),
         ("an AI", "a virtual assistant"),
         ("AI", "trợ lý ảo"),
@@ -415,7 +423,8 @@ fn as_an_assistant(text: &str) -> String {
             .filter(|word| !word.is_empty())
             .skip_while(|word| {
                 let word = word.to_lowercase();
-                !SELVES.contains(&word.as_str()) && word != "i'm" && word != "i’m"
+                // "Với tư cách là một AI, mình ..."
+                !SELVES.contains(&word.as_str()) && !["i'm", "i’m", "cách"].contains(&word.as_str())
             });
         let contracted = words.next().is_some_and(|word| word.contains(['\'', '’']));
         let verb = words.find(|word| !BETWEEN.contains(&word.to_lowercase().as_str()));
@@ -428,7 +437,15 @@ fn as_an_assistant(text: &str) -> String {
         let found = start.and_then(|start| {
             NAMES.iter().find_map(|(name, new)| {
                 let at = start + sentence[start..].find(name)?;
-                let near = sentence[start..at].chars().count() <= 25;
+                let between = &sentence[start..at];
+                // Past these she speaks about something else.
+                let near = between.chars().count() <= 40
+                    && !between.split_whitespace().any(|word| {
+                        [
+                            "và", "nhưng", "nghĩ", "thích", "về", "dùng", "and", "but", "about",
+                        ]
+                        .contains(&word.to_lowercase().as_str())
+                    });
                 let whole = !sentence[at + name.len()..].starts_with(char::is_alphanumeric)
                     && !sentence[..at].ends_with(char::is_alphanumeric);
                 (near && whole).then_some((at, name.len(), *new))
@@ -666,6 +683,22 @@ mod tests {
                 "I'm just a virtual assistant, sorry.",
             ),
             ("I am an AI assistant.", "I am a virtual assistant."),
+            (
+                "Mình là Himeko, thư viện viên AI thân thiện của các bạn đây!",
+                "Mình là Himeko, thư viện viên ảo thân thiện của các bạn đây!",
+            ),
+            (
+                "Seiko, mình là AI thôi nên không làm người yêu ảo được đâu nha",
+                "Seiko, mình là trợ lý ảo thôi nên không làm người yêu ảo được đâu nha",
+            ),
+            (
+                "Với tư cách là một AI, mình không ăn được.",
+                "Với tư cách là một trợ lý ảo, mình không ăn được.",
+            ),
+            (
+                "Mình chỉ là một chatbot thôi.",
+                "Mình chỉ là một trợ lý ảo thôi.",
+            ),
         ] {
             assert_eq!(keep_identity(said, "Himeko"), meant);
         }
@@ -674,6 +707,7 @@ mod tests {
             "AI là viết tắt của trí tuệ nhân tạo.",
             "Mình nghĩ môn AI khó đấy.",
             "Mình là Himeko. AI đang phát triển nhanh.",
+            "Mình là Himeko và mình nghĩ AI khó đấy.",
         ] {
             assert_eq!(keep_identity(same, "Himeko"), same);
         }
