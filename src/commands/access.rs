@@ -145,6 +145,27 @@ pub const COMMANDS: &[Spec] = &[
     .owner()
     .changes(),
     Spec::new(
+        "mode",
+        Feature::Administration,
+        "Mở giọng nói và AI cho mọi người, hoặc chỉ người được cho phép",
+        "Open speech and AI to everybody, or only to those who are allowed",
+        run!(mode_everywhere),
+    )
+    .options(&[
+        Opt::new("mode", Kind::Text(10), "Chế độ", "Mode")
+            .required()
+            .choices(MODES),
+        Opt::new(
+            "feature",
+            Kind::Text(20),
+            "Chỉ một tính năng",
+            "Only one feature",
+        )
+        .choices(FEATURES),
+    ])
+    .owner()
+    .changes(),
+    Spec::new(
         "remove",
         Feature::Administration,
         "Thu lại quyền dùng giọng nói và AI",
@@ -397,6 +418,36 @@ async fn mode(call: &Call) -> Answer {
         feature.name(),
         mode.name(),
         call.say("Các luật cũ vẫn được giữ.", "Existing rules were kept.")
+    )))
+}
+
+/// For the whole bot. In a server, `access` is only shown to its managers.
+async fn mode_everywhere(call: &Call) -> Answer {
+    let mode = call
+        .text("mode")
+        .and_then(Mode::from_name)
+        .ok_or_else(|| Failure::Internal("mode without its argument".into()))?;
+    let features = call
+        .text("feature")
+        .and_then(Feature::from_name)
+        .map_or_else(|| LEGACY.to_vec(), |feature| vec![feature]);
+    let _one_at_a_time = call.app.changing.lock().await;
+    for feature in &features {
+        call.app.store.set_mode(Scope::Bot, *feature, mode).await?;
+    }
+    call.app.refresh_policy().await?;
+    let names: Vec<String> = features
+        .iter()
+        .map(|feature| format!("`{}`", feature.name()))
+        .collect();
+    Ok(Reply::text(format!(
+        "{}: **{}**. {}",
+        names.join(", "),
+        mode.name(),
+        call.say(
+            "Áp dụng cho toàn bot. Các luật cũ vẫn được giữ.",
+            "This holds for the whole bot. Existing rules were kept."
+        )
     )))
 }
 

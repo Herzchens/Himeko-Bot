@@ -145,6 +145,7 @@ This list is made from the command table by a test. Options in `[ ]` may be left
 | `/access mode feature mode [scope]` | Choose whether a feature is open or closed by default | Server |
 | `/access reset` | Remove every rule of this server | Server |
 | `/add user` | Let a person use speech and AI | Owner |
+| `/mode mode [feature]` | Open speech and AI to everybody, or only to those who are allowed | Owner |
 | `/remove user` | Take speech and AI access back | Owner |
 | `/settings show` | Show this server's settings | Server |
 | `/settings language language` | This server's default language | Server |

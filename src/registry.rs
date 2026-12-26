@@ -521,6 +521,14 @@ mod tests {
     }
 
     #[test]
+    fn the_owner_can_open_the_bot_without_managing_a_server() {
+        for path in ["add", "remove", "mode"] {
+            let spec = find(path).unwrap();
+            assert!(spec.level == Level::BotOwner && spec.place == Place::Anywhere);
+        }
+    }
+
+    #[test]
     fn what_destroys_or_belongs_to_the_owner_is_not_offered_to_the_model() {
         for spec in all().filter(|spec| spec.tool) {
             assert!(
