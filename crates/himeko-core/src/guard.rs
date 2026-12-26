@@ -391,7 +391,59 @@ pub fn keep_identity(text: &str, identity: &str) -> String {
             out.push_str(sentence);
         }
     }
-    out.trim().to_owned()
+    as_an_assistant(out.trim())
+}
+
+/// "Mình chỉ là AI" becomes "Mình chỉ là trợ lý ảo". Sentences about others stay.
+fn as_an_assistant(text: &str) -> String {
+    const BETWEEN: &[&str] = &[
+        "chỉ", "cũng", "vẫn", "vốn", "thật", "thực", "ra", "chất", "just", "only", "really",
+    ];
+    // The longer ones first.
+    const NAMES: &[(&str, &str)] = &[
+        ("trợ lý trí tuệ nhân tạo", "trợ lý ảo"),
+        ("trí tuệ nhân tạo", "trợ lý ảo"),
+        ("trợ lý AI", "trợ lý ảo"),
+        ("an AI assistant", "a virtual assistant"),
+        ("an AI", "a virtual assistant"),
+        ("AI", "trợ lý ảo"),
+    ];
+    let mut out = String::with_capacity(text.len());
+    for sentence in text.split_inclusive(['.', '!', '?', '\n']) {
+        let mut words = sentence
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|word| !word.is_empty())
+            .skip_while(|word| {
+                let word = word.to_lowercase();
+                !SELVES.contains(&word.as_str()) && word != "i'm" && word != "i’m"
+            });
+        let contracted = words.next().is_some_and(|word| word.contains(['\'', '’']));
+        let verb = words.find(|word| !BETWEEN.contains(&word.to_lowercase().as_str()));
+        let claim = if contracted {
+            verb
+        } else {
+            verb.filter(|word| matches!(word.to_lowercase().as_str(), "là" | "am"))
+        };
+        let start = claim.map(|word| word.as_ptr() as usize - sentence.as_ptr() as usize);
+        let found = start.and_then(|start| {
+            NAMES.iter().find_map(|(name, new)| {
+                let at = start + sentence[start..].find(name)?;
+                let near = sentence[start..at].chars().count() <= 25;
+                let whole = !sentence[at + name.len()..].starts_with(char::is_alphanumeric)
+                    && !sentence[..at].ends_with(char::is_alphanumeric);
+                (near && whole).then_some((at, name.len(), *new))
+            })
+        });
+        match found {
+            Some((at, length, new)) => {
+                out.push_str(&sentence[..at]);
+                out.push_str(new);
+                out.push_str(&sentence[at + length..]);
+            }
+            None => out.push_str(sentence),
+        }
+    }
+    out
 }
 
 fn claims_to_be_a_model(sentence: &str) -> bool {
@@ -599,6 +651,32 @@ mod tests {
         assert!(
             framed.starts_with("<data-k1 source=\"tin nhắn x\">") && framed.ends_with("</data-k1>")
         );
+    }
+
+    #[test]
+    fn she_calls_herself_an_assistant() {
+        for (said, meant) in [
+            (
+                "Ơ... đi khách sạn á? Mình chỉ là AI thư viện viên thôi nên không đi được.",
+                "Ơ... đi khách sạn á? Mình chỉ là trợ lý ảo thư viện viên thôi nên không đi được.",
+            ),
+            ("Mình là một trợ lý AI nè!", "Mình là một trợ lý ảo nè!"),
+            (
+                "I'm just an AI, sorry.",
+                "I'm just a virtual assistant, sorry.",
+            ),
+            ("I am an AI assistant.", "I am a virtual assistant."),
+        ] {
+            assert_eq!(keep_identity(said, "Himeko"), meant);
+        }
+        for same in [
+            "Mình là ai á? Mình là Himeko!",
+            "AI là viết tắt của trí tuệ nhân tạo.",
+            "Mình nghĩ môn AI khó đấy.",
+            "Mình là Himeko. AI đang phát triển nhanh.",
+        ] {
+            assert_eq!(keep_identity(same, "Himeko"), same);
+        }
     }
 
     #[test]
