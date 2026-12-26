@@ -128,7 +128,7 @@ impl Failure {
 
     pub fn reply(&self, locale: Locale) -> Reply {
         match self {
-            Self::Terms => crate::intelligence::terms::show(locale),
+            Self::Terms => crate::intelligence::terms::show(locale, false),
             _ => Reply::text(self.text(locale)),
         }
     }

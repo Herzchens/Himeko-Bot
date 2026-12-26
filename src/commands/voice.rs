@@ -168,8 +168,8 @@ pub const COMMANDS: &[Spec] = &[
     .menu(),
     setting(
         "bantts",
-        "Cấm một người dùng giọng nói (TTS)",
-        "Ban somebody from speech (TTS)",
+        "Không đọc tin của một người nữa (tắt tiếng họ)",
+        "Mute somebody for speech: their messages are not read aloud",
         run!(ban),
     )
     .options(&[USER, EVERYWHERE]),

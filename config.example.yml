@@ -43,7 +43,8 @@ intelligence:
   #
   # data lists all that may ever be sent there; if no service may get a request,
   # it is not answered:
-  #   question   what somebody asks, with the names of person, server and channel
+  #   question   what somebody asks and asked Himeko to remember, with the names
+  #              of person, server and channel
   #   functions  results of the bot's own functions
   #   others     messages of other people
   #   knowledge  documents and instructions of the server

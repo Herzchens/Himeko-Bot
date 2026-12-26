@@ -191,7 +191,8 @@ impl Default for Intelligence {
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Data {
-    /// What the person asks, with the names of the person, server and channel.
+    /// What the person asks and asked Himeko to remember, with the names of
+    /// the person, server and channel.
     Question,
     /// What the bot's own functions returned.
     Functions,

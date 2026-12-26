@@ -106,6 +106,59 @@ pub const COMMANDS: &[Spec] = &[
     .private()
     .by_hand(),
     Spec::new(
+        "memory add",
+        Feature::Intelligence,
+        "Dặn Himeko luôn nhớ một điều về bạn",
+        "Have Himeko always remember something about you",
+        run!(remember),
+    )
+    .options(&[
+        Opt::new(
+            "content",
+            Kind::Text(300),
+            "Điều cần nhớ",
+            "What to remember",
+        )
+        .required(),
+        Opt::new("reason", Kind::Text(200), "Lý do", "Why"),
+    ])
+    .changes()
+    .private(),
+    Spec::new(
+        "memory list",
+        Feature::Intelligence,
+        "Xem những điều Himeko nhớ về bạn",
+        "See what Himeko remembers about you",
+        run!(memories),
+    )
+    .private(),
+    Spec::new(
+        "memory remove",
+        Feature::Intelligence,
+        "Xóa một điều Himeko nhớ về bạn",
+        "Delete something Himeko remembers about you",
+        run!(unlearn),
+    )
+    .options(&[Opt::new(
+        "id",
+        Kind::Integer(1, i64::MAX >> 11),
+        "Số trong /memory list",
+        "Number in /memory list",
+    )
+    .required()])
+    .changes()
+    .private(),
+    Spec::new(
+        "memory clear",
+        Feature::Intelligence,
+        "Xóa mọi điều Himeko nhớ về bạn",
+        "Delete everything Himeko remembers about you",
+        run!(unlearn_all),
+    )
+    .destroys()
+    .private()
+    .by_hand(),
+    Spec::new(
         "usage",
         Feature::Intelligence,
         "Lượt AI bạn đã dùng hôm nay",
@@ -363,6 +416,106 @@ async fn forget(call: &Call) -> Answer {
     Ok(Reply::text(call.say(
         "Mình quên hết những gì bạn vừa kể rồi.",
         "I have forgotten what you just told me.",
+    )))
+}
+
+/// Memories of one person. All of them go along with every question.
+const MEMORIES: usize = 30;
+
+async fn remember(call: &Call) -> Answer {
+    let line = |name| {
+        let text = call.text(name).unwrap_or_default();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let (body, reason) = (line("content"), line("reason"));
+    if body.is_empty() {
+        return Err(Failure::refuse(
+            call.say("Bạn muốn mình nhớ gì nào?", "What should I remember?"),
+        ));
+    }
+    let config = call.app.config.get();
+    let secrets = config.secrets();
+    if [&body, &reason]
+        .iter()
+        .any(|text| himeko_core::guard::redact(text, &secrets) != **text)
+    {
+        return Err(Failure::refuse(call.say(
+            "Cái này trông giống mật khẩu hoặc khóa bí mật nên mình không lưu đâu.",
+            "That looks like a password or a secret key, so I will not store it.",
+        )));
+    }
+    let reason = (!reason.is_empty()).then_some(reason);
+    let stored = call
+        .app
+        .store
+        .remember(call.actor.user, body.clone(), reason, now(), MEMORIES)
+        .await?;
+    if !stored {
+        return Err(Failure::refuse(call.say(
+            "Mình nhớ đủ 30 điều về bạn rồi. Bạn xóa bớt bằng `/memory remove` nhé.",
+            "I already remember 30 things about you. Please delete one with `/memory remove`.",
+        )));
+    }
+    Ok(Reply::text(format!(
+        "{} {body}",
+        call.say("Mình nhớ rồi:", "I will remember:")
+    )))
+}
+
+async fn memories(call: &Call) -> Answer {
+    let memories = call.app.store.memories(call.actor.user).await?;
+    if memories.is_empty() {
+        return Ok(Reply::text(call.say(
+            "Mình chưa ghi nhớ gì về bạn. Bạn cứ dặn mình trong lúc trò chuyện, hoặc dùng `/memory add`.",
+            "I remember nothing about you yet. Just tell me while we talk, or use `/memory add`.",
+        )));
+    }
+    let mut text = String::new();
+    for memory in memories {
+        text.push_str(&format!("`{}` {}", memory.id, memory.body));
+        if let Some(reason) = memory.reason {
+            text.push_str(&format!(" — *{reason}*"));
+        }
+        text.push('\n');
+    }
+    text.push_str(call.say(
+        "-# Xóa một điều: `/memory remove`. Xóa hết: `/memory clear`.",
+        "-# Delete one: `/memory remove`. Delete all: `/memory clear`.",
+    ));
+    if text.chars().count() <= 1900 {
+        return Ok(Reply::text(text));
+    }
+    let mut reply = Reply::default();
+    reply.files.push(serenity::all::CreateAttachment::bytes(
+        text.into_bytes(),
+        "memories.md",
+    ));
+    Ok(reply)
+}
+
+async fn unlearn(call: &Call) -> Answer {
+    let id = call.integer("id").unwrap_or_default();
+    if call.app.store.forget_memory(call.actor.user, id).await? {
+        Ok(Reply::text(
+            call.say("Mình quên điều đó rồi.", "I have forgotten that."),
+        ))
+    } else {
+        Err(Failure::refuse(call.say(
+            "Không có số đó trong `/memory list` của bạn.",
+            "That number is not in your `/memory list`.",
+        )))
+    }
+}
+
+async fn unlearn_all(call: &Call) -> Answer {
+    let removed = call.app.store.forget_memories(call.actor.user).await?;
+    call.app.intelligence.memory.forget_user(call.actor.user);
+    Ok(Reply::text(format!(
+        "{} ({removed})",
+        call.say(
+            "Mình quên hết những gì đã nhớ về bạn rồi.",
+            "I have forgotten everything I remembered about you."
+        )
     )))
 }
 

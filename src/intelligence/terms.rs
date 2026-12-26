@@ -8,7 +8,7 @@ use crate::call::{Failure, Reply};
 
 /// Goes up whenever the text below changes in meaning, such as with another
 /// provider. Everybody is asked again then.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Proof that somebody accepted the present terms. The model cannot be asked
 /// without one, so no way to it can forget to check.
@@ -27,16 +27,18 @@ impl Accepted {
 }
 
 /// The terms, with buttons that work for whoever clicks them.
-pub fn show(locale: Locale) -> Reply {
+pub fn show(locale: Locale, accepted: bool) -> Reply {
     let text = locale.pick(
         "• Nội dung cuộc trò chuyện của bạn sẽ được gửi tới dịch vụ AI bên ngoài và sử dụng để huấn luyện, cải thiện dịch vụ và cá nhân hóa trải nghiệm.\n\
         • Khi cần, tin nhắn liên quan trong kênh và tài liệu của máy chủ cũng được gửi kèm. Ai không muốn thì dùng `/privacy hide`.\n\
         • Vui lòng đừng nhắn thông tin đăng nhập hay thông tin tài khoản khi đang giao tiếp với mình. Mình có bộ xử lý trường hợp này nhưng không thể lọc hết được.\n\
+        • Những điều bạn dặn mình ghi nhớ được lưu lại và gửi kèm khi bạn trò chuyện. Xem hoặc xóa bằng `/memory list`.\n\
         • Mình có thể mắc sai sót, hãy kiểm tra lại.\n\n\
         Bạn có thể rút lại bất cứ lúc nào bằng lệnh `/privacy terms`.",
         "• What you say in our conversations will be sent to external AI services and used for training, to improve the service and to personalize your experience.\n\
         • If they are needed, related messages of the channel and documents of the server are sent along. Whoever does not want that can use `/privacy hide`.\n\
         • Please do not send login or account details while talking with me. I have a filter for that, but it cannot catch everything.\n\
+        • What you ask me to remember is stored and sent along when you talk with me. See or delete it with `/memory list`.\n\
         • I can make mistakes, so please check what I say.\n\n\
         You can withdraw at any time with `/privacy terms`.",
     );
@@ -53,14 +55,26 @@ pub fn show(locale: Locale) -> Reply {
             ))
             .description(text),
     );
-    reply.rows = vec![CreateActionRow::Buttons(vec![
-        button("yes", locale.pick("Đồng ý", "Accept"), ButtonStyle::Success),
-        button(
+    let buttons = if accepted {
+        reply.content = locale
+            .pick("Bạn đã đồng ý rồi nhé.", "You are all set.")
+            .to_owned();
+        vec![button(
             "no",
-            locale.pick("Không / Rút lại", "No / Withdraw"),
+            locale.pick("Rút lại", "Withdraw"),
             ButtonStyle::Secondary,
-        ),
-    ])];
+        )]
+    } else {
+        vec![
+            button("yes", locale.pick("Đồng ý", "Accept"), ButtonStyle::Success),
+            button(
+                "no",
+                locale.pick("Để sau", "Not now"),
+                ButtonStyle::Secondary,
+            ),
+        ]
+    };
+    reply.rows = vec![CreateActionRow::Buttons(buttons)];
     reply
 }
 
@@ -93,21 +107,29 @@ pub async fn press(
         return Ok(None);
     };
     let text = match click {
-        Click::Outdated => return Ok(Some(show(locale).private())),
+        Click::Outdated => return Ok(Some(show(locale, false).private())),
         Click::Accept => {
             app.change_user(user, |user| user.terms = VERSION).await?;
             locale.pick(
-                "Cảm ơn bạn! Giờ bạn hỏi lại mình câu lúc nãy nhé.",
-                "Thank you! Now ask me again.",
+                "Xong rồi! Từ giờ bạn cứ nhắc tên mình hoặc dùng `/ask` để trò chuyện nhé.",
+                "All set! Mention me or use `/ask` whenever you want to talk.",
             )
         }
         Click::Withdraw => {
+            let accepted = app.user(user).await?.terms != 0;
             app.change_user(user, |user| user.terms = 0).await?;
             app.intelligence.memory.forget_user(user);
-            locale.pick(
-                "Đã ghi nhận. Mình không gửi câu hỏi nào của bạn cho AI và đã quên những gì bạn vừa nói với mình.",
-                "Noted. I send none of your questions to the AI, and I forgot what you just told me.",
-            )
+            if accepted {
+                locale.pick(
+                    "Mình đã rút lại đồng ý và quên những gì bạn vừa kể. Đổi ý thì dùng `/privacy terms` nhé. Những điều bạn dặn mình nhớ vẫn còn, xóa bằng `/memory clear`.",
+                    "I withdrew your consent and forgot what you just told me. If you change your mind, use `/privacy terms`. What you asked me to remember is still there; `/memory clear` deletes it.",
+                )
+            } else {
+                locale.pick(
+                    "Không sao cả! Khi nào muốn trò chuyện, bạn dùng `/privacy terms` nhé.",
+                    "No problem! Use `/privacy terms` whenever you want to talk.",
+                )
+            }
         }
     };
     Ok(Some(Reply::text(text).private()))
@@ -136,7 +158,7 @@ mod tests {
     #[test]
     fn the_terms_name_no_provider() {
         for locale in [Locale::Vi, Locale::En] {
-            let shown = format!("{:?}", show(locale).embeds).to_lowercase();
+            let shown = format!("{:?}", show(locale, false).embeds).to_lowercase();
             for name in ["cloudflare", "gemma", "kado", "vireonix", "groq"] {
                 assert!(!shown.contains(name), "{name}");
             }

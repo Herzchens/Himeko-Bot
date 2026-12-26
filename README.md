@@ -59,7 +59,7 @@ Both use unofficial interfaces of Google and Microsoft that may stop working at 
 
 ## Privacy
 
-Messages are not stored. Questions to Himeko, with the few messages they need, go to the AI providers you configured, and only the kinds of information you allowed each of them, once whoever asks has accepted the terms (`/privacy terms`); texts read aloud go to the speech provider. `/privacy` shows and deletes what is kept about you, and keeps your messages out of other people's questions.
+Messages are not stored, except what people ask Himeko to remember about them (`/memory list`). Questions to Himeko, with the few messages they need, go to the AI providers you configured, and only the kinds of information you allowed each of them, once whoever asks has accepted the terms (`/privacy terms`); texts read aloud go to the speech provider. `/privacy` shows and deletes what is kept about you, and keeps your messages out of other people's questions.
 
 ## Running it on a server
 

@@ -33,6 +33,10 @@ This list is made from the command table by a test. Options in `[ ]` may be left
 | `/ask question [picture] [private]` | Ask Himeko | Everyone |
 | `/whisper question [picture]` | Ask Himeko in private | Everyone |
 | `/forget` | Forget what you just told Himeko | Everyone |
+| `/memory add content [reason]` | Have Himeko always remember something about you | Everyone |
+| `/memory list` | See what Himeko remembers about you | Everyone |
+| `/memory remove id` | Delete something Himeko remembers about you | Everyone |
+| `/memory clear` | Delete everything Himeko remembers about you | Everyone |
 | `/usage` | Your AI use today | Everyone |
 
 ## Assistance
@@ -154,7 +158,7 @@ This list is made from the command table by a test. Options in `[ ]` may be left
 | `/leaveguild [server_id]` | Leave a server | Owner |
 | `/reload` | Load configuration, dictionary and rules again | Owner |
 | `/diagnostics` | The state of the bot | Owner |
-| `/bantts user [everywhere]` | Ban somebody from speech (TTS) | Server |
+| `/bantts user [everywhere]` | Mute somebody for speech: their messages are not read aloud | Server |
 | `/unbantts user [everywhere]` | Lift a speech ban | Server |
 | `/pardon user` | Clear somebody's speech penalties | Owner |
 | `/vt add word meaning` | Add or change how a word is read | Owner |
