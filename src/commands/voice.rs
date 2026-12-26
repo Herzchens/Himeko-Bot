@@ -341,6 +341,27 @@ fn room(call: &Call) -> Result<Room, Failure> {
         .ok_or_else(|| Failure::refuse(Unheard::NoRoom.text(call.locale)))
 }
 
+/// The people in the caller's voice channel, without bots.
+pub(super) fn companions(call: &Call) -> Result<Vec<u64>, Failure> {
+    let channel = voice_channel(call)?.ok_or_else(|| {
+        Failure::refuse(call.say(
+            "Bạn vào kênh thoại trước nhé.",
+            "Please join a voice channel first.",
+        ))
+    })?;
+    let guild = call.context.cache.guild(call.server()?);
+    let mut people: Vec<u64> = guild
+        .map(|guild| {
+            listeners(&guild, channel.get())
+                .into_iter()
+                .map(|user| user.get())
+                .collect()
+        })
+        .unwrap_or_default();
+    people.sort_unstable();
+    Ok(people)
+}
+
 fn voice_channel(call: &Call) -> Result<Option<ChannelId>, Failure> {
     let guild = call.context.cache.guild(call.server()?);
     Ok(guild.and_then(|guild| guild.voice_states.get(&call.user_id())?.channel_id))

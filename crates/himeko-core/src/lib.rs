@@ -15,3 +15,4 @@ pub mod settings;
 pub mod speaker;
 pub mod teams;
 pub mod text;
+pub mod textutil;

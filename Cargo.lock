@@ -908,10 +908,12 @@ dependencies = [
 name = "himeko-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "lingua",
  "rand 0.10.5",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.24",
  "unicode-normalization",
  "unicode-properties",
@@ -2307,6 +2309,8 @@ name = "serde_json"
 version = "1.0.157"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
 dependencies = [
+ "foldhash",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
