@@ -1,0 +1,7 @@
+[advisories]
+ignore = []
+
+# Unsound, unmaintained and yanked crates fail the build too.
+[output]
+deny = ["warnings"]
+quiet = false

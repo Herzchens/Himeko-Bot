@@ -1,6 +1,11 @@
-# Licenses and sources of every dependency.
+# Licenses, sources and banned crates. `cargo audit` checks the advisories,
+# with the settings in `.cargo/audit.toml`.
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "x86_64-apple-darwin"]
 
 [licenses]
+# All compatible with AGPL-3.0.
 allow = [
     "0BSD",
     "AGPL-3.0-only",
@@ -22,7 +27,10 @@ unused-allowed-license = "allow"
 [bans]
 multiple-versions = "allow"
 wildcards = "allow"
+# One TLS stack: no OpenSSL.
+deny = ["openssl-sys", "native-tls"]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = ["https://github.com/Herzchens/Arsenal"]
