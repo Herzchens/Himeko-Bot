@@ -29,20 +29,16 @@ impl Accepted {
 /// The terms, with buttons that work for whoever clicks them.
 pub fn show(locale: Locale) -> Reply {
     let text = locale.pick(
-        "Trước khi trò chuyện với mình, bạn đọc qua nhé:\n\
-        • Câu hỏi, ảnh bạn gửi kèm và vài câu vừa nói với mình được gửi tới dịch vụ AI bên ngoài là **Cloudflare Workers AI** để viết câu trả lời.\n\
+        "• Nội dung cuộc trò chuyện của bạn sẽ được sử dụng để huấn luyện, cải thiện dịch vụ và cá nhân hóa trải nghiệm.\n\
         • Khi cần, tin nhắn liên quan trong kênh và tài liệu của máy chủ cũng được gửi kèm. Ai không muốn thì dùng `/privacy hide`.\n\
-        • Mình cố bỏ mật khẩu và khóa bí mật trước khi gửi nhưng không nhận ra được hết, và không đọc được chữ trong ảnh. Đừng gửi thông tin nhạy cảm.\n\
-        • AI có thể trả lời sai. Hãy tự kiểm tra những chuyện quan trọng.\n\
-        • Miễn phí, có giới hạn mỗi ngày.\n\n\
-        Bạn rút lại bất cứ lúc nào bằng `/privacy terms`. Chưa đồng ý thì mình không gửi gì đi.",
-        "Before you talk with me, please read this:\n\
-        • Your question, the pictures you attach and what we just talked about go to an external AI service, **Cloudflare Workers AI**, which writes the answer.\n\
-        • If they are needed, related messages of the channel and documents of the server go along. Whoever does not want that can use `/privacy hide`.\n\
-        • I try to take out passwords and secret keys first, but I do not recognize all of them and cannot read text in pictures. Please send nothing sensitive.\n\
-        • AI can be wrong. Check for yourself whatever matters.\n\
-        • It is free, with a daily limit.\n\n\
-        You can withdraw at any time with `/privacy terms`. Until you accept, I send nothing.",
+        • Vui lòng đừng nhắn thông tin đăng nhập hay thông tin tài khoản khi đang giao tiếp với mình. Mình có bộ xử lý trường hợp này nhưng không thể lọc hết được.\n\
+        • Mình có thể mắc sai sót, hãy kiểm tra lại.\n\n\
+        Bạn có thể rút lại bất cứ lúc nào bằng lệnh `/privacy terms`.",
+        "• What you say in our conversations will be used for training, to improve the service and to personalize your experience.\n\
+        • If they are needed, related messages of the channel and documents of the server are sent along. Whoever does not want that can use `/privacy hide`.\n\
+        • Please do not send login or account details while talking with me. I have a filter for that, but it cannot catch everything.\n\
+        • I can make mistakes, so please check what I say.\n\n\
+        You can withdraw at any time with `/privacy terms`.",
     );
     let button = |action: &str, label: &str, style| {
         CreateButton::new(format!("terms:{action}:{VERSION}"))
@@ -131,6 +127,17 @@ mod tests {
         // Seeing the former notice was not consent.
         let former: UserSettings = serde_json::from_str(r#"{"informed": true}"#).unwrap();
         assert!(Accepted::by(&former).is_none());
+    }
+
+    /// To people there is only Himeko.
+    #[test]
+    fn the_terms_name_no_provider() {
+        for locale in [Locale::Vi, Locale::En] {
+            let shown = format!("{:?}", show(locale).embeds).to_lowercase();
+            for name in ["cloudflare", "gemma", "kado", "vireonix", "groq"] {
+                assert!(!shown.contains(name), "{name}");
+            }
+        }
     }
 
     #[test]
