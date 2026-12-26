@@ -8,6 +8,14 @@ use serde::de::DeserializeOwned;
 
 use crate::{Result, Store};
 
+/// Something a person asked Himeko to remember.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Memory {
+    pub id: i64,
+    pub body: String,
+    pub reason: Option<String>,
+}
+
 /// What one person used on one day.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
@@ -159,12 +167,82 @@ impl Store {
         .await
     }
 
+    /// The oldest first.
+    pub async fn memories(&self, user: u64) -> Result<Vec<Memory>> {
+        self.call(move |connection| {
+            let mut found = connection.prepare_cached(
+                "SELECT id, body, reason FROM memory WHERE user = ?1 ORDER BY id",
+            )?;
+            let rows = found.query_map([user], |row| {
+                Ok(Memory {
+                    id: row.get(0)?,
+                    body: row.get(1)?,
+                    reason: row.get(2)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    /// Nothing is added beyond `most`. The same text again only gets the new
+    /// reason. Returns whether it is remembered.
+    pub async fn remember(
+        &self,
+        user: u64,
+        body: String,
+        reason: Option<String>,
+        at: i64,
+        most: usize,
+    ) -> Result<bool> {
+        self.write(move |tx| {
+            let known = tx.execute(
+                "UPDATE memory SET reason = coalesce(?3, reason) WHERE user = ?1 AND body = ?2",
+                params![user, body, reason],
+            )?;
+            if known > 0 {
+                return Ok(true);
+            }
+            let count: i64 = tx.query_row(
+                "SELECT count(*) FROM memory WHERE user = ?1",
+                [user],
+                |row| row.get(0),
+            )?;
+            if usize::try_from(count).unwrap_or(usize::MAX) >= most {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO memory (user, body, reason, at) VALUES (?1, ?2, ?3, ?4)",
+                params![user, body, reason, at],
+            )?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Only one's own.
+    pub async fn forget_memory(&self, user: u64, id: i64) -> Result<bool> {
+        self.write(move |tx| {
+            let removed = tx.execute(
+                "DELETE FROM memory WHERE user = ?1 AND id = ?2",
+                params![user, id],
+            )?;
+            Ok(removed > 0)
+        })
+        .await
+    }
+
+    pub async fn forget_memories(&self, user: u64) -> Result<usize> {
+        self.write(move |tx| Ok(tx.execute("DELETE FROM memory WHERE user = ?1", [user])?))
+            .await
+    }
+
     /// Everything stored about one person. Penalties, permission rules and what
     /// they created for others are the community's records, not theirs.
     pub async fn forget_user(&self, user: u64) -> Result<usize> {
         self.write(move |tx| {
             let mut removed = 0;
-            for table in ["user_settings", "usage", "entry"] {
+            for table in ["user_settings", "usage", "entry", "memory"] {
                 removed += tx.execute(&format!("DELETE FROM {table} WHERE user = ?1"), [user])?;
             }
             for table in ["outbox", "subscription"] {
@@ -269,6 +347,29 @@ mod tests {
         store.forget_user(1).await.unwrap();
         assert_eq!(store.sanctions().await.unwrap().len(), 1);
         assert!(store.pardon(1).await.unwrap() && !store.pardon(1).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn memories_belong_to_one_person() {
+        let store = Store::in_memory().await.unwrap();
+        let add = |user, body: &str, reason: Option<&str>| {
+            store.remember(user, body.into(), reason.map(Into::into), 0, 2)
+        };
+        assert!(add(1, "đừng nhắc X", None).await.unwrap());
+        assert!(add(1, "gọi là Chén", None).await.unwrap());
+        assert!(!add(1, "thêm nữa", None).await.unwrap());
+        // Known already: no second row, and the reason is filled in.
+        assert!(add(1, "đừng nhắc X", Some("không thích")).await.unwrap());
+        assert!(add(2, "đừng nhắc X", None).await.unwrap());
+        let own = store.memories(1).await.unwrap();
+        assert_eq!(own.len(), 2);
+        assert_eq!(own[0].reason.as_deref(), Some("không thích"));
+        assert!(!store.forget_memory(2, own[0].id).await.unwrap());
+        assert!(store.forget_memory(1, own[0].id).await.unwrap());
+        assert_eq!(store.forget_memories(1).await.unwrap(), 1);
+        assert_eq!(store.memories(2).await.unwrap().len(), 1);
+        store.forget_user(2).await.unwrap();
+        assert!(store.memories(2).await.unwrap().is_empty());
     }
 
     #[tokio::test]

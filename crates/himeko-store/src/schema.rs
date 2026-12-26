@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::{Error, Result};
 
 /// Only ever appended to: a released step is never edited.
-pub(crate) const MIGRATIONS: &[&str] = &[V1];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2];
 
 /// Server 0 stands for the bot owner's own, global scope.
 const V1: &str = "
@@ -137,6 +137,18 @@ CREATE TABLE outbox (
 CREATE INDEX outbox_due ON outbox (urgent DESC, due) WHERE done = 0;
 
 CREATE TABLE imported (source TEXT PRIMARY KEY, at INTEGER NOT NULL) STRICT, WITHOUT ROWID;
+";
+
+/// What people asked Himeko to remember about them.
+const V2: &str = "
+CREATE TABLE memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    reason TEXT,
+    at INTEGER NOT NULL,
+    UNIQUE (user, body)
+) STRICT;
 ";
 
 /// A database written by a newer version is refused before it is touched.
