@@ -1,7 +1,7 @@
 //! Settings of a server, and the servers the bot is in.
 
 use himeko_core::policy::Feature;
-use himeko_core::settings::{Locale, ServerSettings};
+use himeko_core::settings::{Invalid, Locale, ServerSettings, Setting};
 use serenity::all::GuildId;
 
 use super::{FEATURES, run};
@@ -140,14 +140,150 @@ fn servers(app: &crate::app::App, typed: &str) -> Vec<String> {
 
 async fn show(call: &Call) -> Answer {
     let settings = call.settings().await?;
-    let text = settings.export();
-    if text.len() > 1800 {
-        return Ok(
-            Reply::text(call.say("Cài đặt hiện tại:", "Current settings:"))
-                .file("settings.json", text),
-        );
-    }
-    Ok(Reply::text(format!("```json\n{text}\n```")))
+    Ok(Reply::text(crate::call::shorten(
+        &in_words(call, &settings),
+        1900,
+    )))
+}
+
+/// What is in force, for people who do not read JSON.
+fn in_words(call: &Call, settings: &ServerSettings) -> String {
+    let say = |vi: &'static str, en: &'static str| call.say(vi, en);
+    let onoff = |on: bool| {
+        if on {
+            say("bật", "on")
+        } else {
+            say("tắt", "off")
+        }
+    };
+    let channel = |id: Option<u64>| {
+        id.map_or(say("chưa đặt", "not set").to_owned(), |id| {
+            format!("<#{id}>")
+        })
+    };
+    let channels = |ids: &std::collections::BTreeSet<u64>| {
+        let mut all: Vec<String> = ids.iter().take(10).map(|id| format!("<#{id}>")).collect();
+        if ids.len() > 10 {
+            all.push(format!("+{}", ids.len() - 10));
+        }
+        if all.is_empty() {
+            say("chưa có", "none").to_owned()
+        } else {
+            all.join(" ")
+        }
+    };
+    let label = |path: &str, option: &str, value: &str| {
+        crate::registry::find(path)
+            .and_then(|spec| spec.options.iter().find(|one| one.name == option))
+            .and_then(|one| one.choices.iter().find(|(name, ..)| *name == value))
+            .map_or_else(
+                || value.to_owned(),
+                |(_, vi, en)| call.locale.pick(vi, en).to_owned(),
+            )
+    };
+    let name = |value: serde_json::Result<serde_json::Value>| {
+        value
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
+    let (speech, talk) = (&settings.speech, &settings.conversation);
+    let off: Vec<String> = settings
+        .disabled
+        .iter()
+        .map(|one| format!("`{one}`"))
+        .collect();
+    [
+        format!(
+            "**{}** {} · {}",
+            say("Ngôn ngữ, múi giờ:", "Language, time zone:"),
+            settings
+                .locale
+                .map_or(say("theo từng người", "each person's own"), |locale| {
+                    locale.pick("Tiếng Việt", "English")
+                }),
+            settings
+                .timezone
+                .as_deref()
+                .unwrap_or(say("mặc định của bot", "the bot's default"))
+        ),
+        format!(
+            "**{}** {}",
+            say("Tính năng đã tắt:", "Switched off:"),
+            if off.is_empty() {
+                say("không có", "nothing").to_owned()
+            } else {
+                off.join(" ")
+            }
+        ),
+        format!(
+            "**{}** {} · {} {} · {} {} · 24/7 {} · {} {}",
+            say("Đọc tin:", "Reading:"),
+            label(
+                "speech input",
+                "mode",
+                &name(serde_json::to_value(speech.input))
+            ),
+            say("kênh liên kết:", "linked:"),
+            channels(&speech.linked_channels),
+            say("tối đa", "at most"),
+            if speech.max_chars == 0 {
+                say("không giới hạn", "no limit").to_owned()
+            } else {
+                format!("{} {}", speech.max_chars, say("ký tự", "characters"))
+            },
+            onoff(speech.always),
+            say("tự vào lại", "returns by itself"),
+            onoff(speech.rejoin)
+        ),
+        format!(
+            "**{}** {} · {} {} · {} {}",
+            say("Trò chuyện:", "Conversation:"),
+            label(
+                "conversation mode",
+                "mode",
+                &name(serde_json::to_value(talk.participation))
+            ),
+            say("kênh mở:", "open channels:"),
+            channels(&talk.channels),
+            say("chỉ dẫn riêng", "instructions"),
+            if talk.instructions.is_empty() {
+                say("chưa có", "none")
+            } else {
+                say("có", "yes")
+            }
+        ),
+        format!(
+            "**{}** {} {} · {} {}",
+            say("Chào, tạm biệt:", "Greetings:"),
+            say("chào ở", "welcome in"),
+            channel(settings.welcome.channel),
+            say("tạm biệt ở", "goodbye in"),
+            channel(settings.goodbye.channel)
+        ),
+        format!(
+            "**{}** {} · {} {} · {} {}",
+            say("Hướng dẫn `/start`:", "Guide of `/start`:"),
+            onoff(settings.onboarding.enabled),
+            say("nội quy", "rules"),
+            channel(settings.onboarding.rules_channel),
+            say("số kênh:", "channels:"),
+            settings.onboarding.guide.len()
+        ),
+        format!(
+            "**{}** {}",
+            say("Góp ý:", "Suggestions:"),
+            channel(settings.suggestion_channel)
+        ),
+        format!(
+            "-# {}",
+            say(
+                "Ai được dùng gì: `/access list`. Bản đầy đủ dạng tệp: `/settings export`.",
+                "Who may use what: `/access list`. Everything as a file: `/settings export`."
+            )
+        ),
+    ]
+    .join("\n")
 }
 
 async fn language(call: &Call) -> Answer {
@@ -201,10 +337,44 @@ async fn feature(call: &Call) -> Answer {
 async fn export(call: &Call) -> Answer {
     let settings = call.settings().await?;
     Ok(Reply::text(call.say(
-        "Cài đặt của máy chủ. Tệp không chứa bí mật nào.",
-        "This server's settings. The file holds no secrets.",
+        "Cài đặt của máy chủ. Tệp không có bí mật, và không gồm luật truy cập, lệnh cấm, tài liệu hay tiền tố.",
+        "This server's settings. The file holds no secrets, and no access rules, bans, documents or prefixes.",
     ))
     .file("himeko-settings.json", settings.export()))
+}
+
+fn wrong(call: &Call, error: &Invalid) -> String {
+    match (error, call.locale) {
+        (error, Locale::En) => error.to_string(),
+        (Invalid::Format(why), Locale::Vi) => {
+            format!("đây không phải tệp cài đặt hợp lệ (`{why}`)")
+        }
+        (Invalid::Unknown(name), Locale::Vi) => format!("không có cài đặt `{name}`"),
+        (Invalid::Range(name), Locale::Vi) => {
+            format!("giá trị của `{name}` quá dài hoặc ngoài khoảng cho phép")
+        }
+    }
+}
+
+fn place(call: &Call, setting: Setting) -> &'static str {
+    match setting {
+        Setting::Welcome => call.say("lời chào (`/welcome`)", "welcome (`/welcome`)"),
+        Setting::Goodbye => call.say("lời tạm biệt (`/goodbye`)", "goodbye (`/goodbye`)"),
+        Setting::Rules => call.say("kênh nội quy", "rules channel"),
+        Setting::Suggestions => call.say(
+            "kênh góp ý (`/suggestion channel`)",
+            "suggestions (`/suggestion channel`)",
+        ),
+        Setting::Linked => call.say(
+            "kênh được đọc (`/speech link`)",
+            "channels read aloud (`/speech link`)",
+        ),
+        Setting::Conversation => call.say(
+            "kênh trò chuyện (`/conversation open`)",
+            "conversation channels (`/conversation open`)",
+        ),
+        Setting::Guide => call.say("hướng dẫn người mới", "guide for newcomers"),
+    }
 }
 
 async fn import(call: &Call) -> Answer {
@@ -224,8 +394,9 @@ async fn import(call: &Call) -> Answer {
     })?;
     let mut settings = ServerSettings::import(&text).map_err(|error| {
         Failure::refuse(format!(
-            "{} {error}",
-            call.say("Mình không nhận tệp này:", "I cannot take this file:")
+            "{} {}",
+            call.say("Mình không nhận tệp này:", "I cannot take this file:"),
+            wrong(call, &error)
         ))
     })?;
     if settings
@@ -239,22 +410,28 @@ async fn import(call: &Call) -> Answer {
         )));
     }
     let server = call.server()?;
-    let foreign =
-        settings.keep_channels(|id| crate::gateway::has_channel(&call.context, server, id));
-    call.app
+    let lost = settings.keep_channels(|id| crate::gateway::has_channel(&call.context, server, id));
+    let settings = call
+        .app
         .change_server(server.get(), move |old| *old = settings)
         .await?;
+    if !settings.is_enabled(Feature::Speech) {
+        let speech = &call.app.speech;
+        speech.switched_off(&call.app, &call.context, server).await;
+    }
     let mut text = call
         .say("Đã thay toàn bộ cài đặt.", "All settings were replaced.")
         .to_owned();
-    if foreign > 0 {
-        text.push_str(&format!(
-            " {} **{foreign}**.",
-            call.say(
-                "Số kênh bị bỏ vì không thuộc máy chủ này:",
-                "Channels left out because they are not in this server:"
-            )
+    if !lost.is_empty() {
+        text.push(' ');
+        text.push_str(call.say(
+            "⚠️ Các mục sau mất kênh vì kênh đó không thuộc máy chủ này, bạn đặt lại nhé:",
+            "⚠️ These lost a channel that is not in this server; please set them again:",
         ));
+        for (setting, id) in lost {
+            text.push_str(&format!("\n• {}: `{id}`", place(call, setting)));
+        }
+        text = crate::call::shorten(&text, 1900);
     }
     Ok(Reply::text(text))
 }
@@ -340,6 +517,11 @@ async fn forget(call: &Call) -> Answer {
 
 async fn leave(call: &Call) -> Answer {
     let id = chosen(call)?;
+    if call.context.cache.guild(id).is_none() {
+        return Err(Failure::refuse(
+            call.say("Mình không ở trong máy chủ đó.", "I am not in that server."),
+        ));
+    }
     id.leave(&call.context.http).await?;
     Ok(Reply::text(format!(
         "{} `{id}`. {}",

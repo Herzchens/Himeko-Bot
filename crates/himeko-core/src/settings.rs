@@ -242,6 +242,18 @@ pub struct ServerSettings {
     pub maps: BTreeMap<String, Vec<String>>,
 }
 
+/// A setting that names channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Setting {
+    Welcome,
+    Goodbye,
+    Rules,
+    Suggestions,
+    Linked,
+    Conversation,
+    Guide,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Invalid {
     #[error("it is not a settings file: {0}")]
@@ -305,27 +317,38 @@ impl ServerSettings {
 
     /// Takes out the channels that are not `here`, such as those of another
     /// server whose settings were imported. Returns how many there were.
-    pub fn keep_channels(&mut self, here: impl Fn(u64) -> bool) -> usize {
-        let mut removed = 0;
-        for channel in [
-            &mut self.welcome.channel,
-            &mut self.goodbye.channel,
-            &mut self.onboarding.rules_channel,
-            &mut self.suggestion_channel,
+    /// Returns the settings that lost a channel, and which one.
+    pub fn keep_channels(&mut self, here: impl Fn(u64) -> bool) -> Vec<(Setting, u64)> {
+        let mut lost = Vec::new();
+        for (setting, channel) in [
+            (Setting::Welcome, &mut self.welcome.channel),
+            (Setting::Goodbye, &mut self.goodbye.channel),
+            (Setting::Rules, &mut self.onboarding.rules_channel),
+            (Setting::Suggestions, &mut self.suggestion_channel),
         ] {
-            removed += usize::from(channel.take_if(|id| !here(*id)).is_some());
+            lost.extend(channel.take_if(|id| !here(*id)).map(|id| (setting, id)));
         }
-        for channels in [
-            &mut self.speech.linked_channels,
-            &mut self.conversation.channels,
+        for (setting, channels) in [
+            (Setting::Linked, &mut self.speech.linked_channels),
+            (Setting::Conversation, &mut self.conversation.channels),
         ] {
-            let before = channels.len();
+            lost.extend(
+                channels
+                    .iter()
+                    .filter(|id| !here(**id))
+                    .map(|id| (setting, *id)),
+            );
             channels.retain(|id| here(*id));
-            removed += before - channels.len();
         }
-        let before = self.onboarding.guide.len();
-        self.onboarding.guide.retain(|id, _| here(*id));
-        removed + before - self.onboarding.guide.len()
+        let guide = &mut self.onboarding.guide;
+        lost.extend(
+            guide
+                .keys()
+                .filter(|id| !here(**id))
+                .map(|id| (Setting::Guide, *id)),
+        );
+        guide.retain(|id, _| here(*id));
+        lost
     }
 
     /// Holds no secret: secrets are never part of a server's settings.
@@ -477,8 +500,10 @@ mod tests {
                 "onboarding":{"rules_channel":4103,"guide":{"4000":"a","4104":"b"}}}"#,
         )
         .unwrap();
-        assert_eq!(settings.keep_channels(|id| id == 4000), 6);
-        assert_eq!(settings.keep_channels(|id| id == 4000), 0);
+        let lost = settings.keep_channels(|id| id == 4000);
+        assert_eq!(lost.len(), 6);
+        assert!(lost.iter().all(|(_, id)| *id != 4000));
+        assert!(settings.keep_channels(|id| id == 4000).is_empty());
         assert_eq!(settings.welcome.channel, Some(4000));
         assert_eq!(settings.suggestion_channel, None);
         assert_eq!(settings.goodbye.channel, None);

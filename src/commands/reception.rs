@@ -272,11 +272,17 @@ async fn enable(call: &Call) -> Answer {
             settings.onboarding.enabled = on
         })
         .await?;
-    Ok(saved(call))
-}
-
-fn saved(call: &Call) -> Reply {
-    Reply::text(call.say("Đã lưu.", "Saved."))
+    Ok(Reply::text(if on {
+        call.say(
+            "Hướng dẫn người mới: **bật**. Họ xem bằng `/start`.",
+            "Guide for newcomers: **on**. They read it with `/start`.",
+        )
+    } else {
+        call.say(
+            "Hướng dẫn người mới: **tắt**.",
+            "Guide for newcomers: **off**.",
+        )
+    }))
 }
 
 async fn rules(call: &Call) -> Answer {
@@ -286,7 +292,15 @@ async fn rules(call: &Call) -> Answer {
             settings.onboarding.rules_channel = channel
         })
         .await?;
-    Ok(saved(call))
+    Ok(Reply::text(match channel {
+        Some(channel) => format!(
+            "{} <#{channel}>.",
+            call.say("Kênh nội quy:", "Rules channel:")
+        ),
+        None => call
+            .say("Đã bỏ kênh nội quy.", "The rules channel was removed.")
+            .to_owned(),
+    }))
 }
 
 async fn guide(call: &Call) -> Answer {

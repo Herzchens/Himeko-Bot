@@ -333,10 +333,14 @@ async fn save(call: &Call, server: u64, user: u64, channel: u64) -> Answer {
     };
     let text = describe(call, &new);
     call.app.store.subscribe(new).await?;
-    Ok(Reply::text(format!(
-        "{} {text}",
-        call.say("Đã theo dõi:", "Following:")
-    )))
+    let mut text = format!("{} {text}", call.say("Đã theo dõi:", "Following:"));
+    if !call.app.config.get().bulletin.enabled {
+        text.push_str(call.say(
+            "\n⚠️ Bản tin game đang tắt trên bot này nên chưa có tin nào được gửi. Chủ bot cần bật nó.",
+            "\n⚠️ Game news is switched off for this bot, so nothing is sent yet. The bot owner has to switch it on.",
+        ));
+    }
+    Ok(Reply::text(text))
 }
 
 async fn subscribe(call: &Call) -> Answer {
@@ -461,7 +465,16 @@ async fn sources(call: &Call) -> Answer {
         )
     }));
     let times = call.app.store.delivery_times(now() - 7 * 86_400).await?;
-    lines.push(format!("\n-# {}", latency(&times)));
+    lines.push(format!(
+        "\n-# {}",
+        call.say(
+            "✅ lấy tin được · ⚠️ đang lỗi · ⏸️ đang tắt · … chưa kiểm tra",
+            "✅ works · ⚠️ failing · ⏸️ switched off · … not checked yet"
+        )
+    ));
+    if !times.is_empty() {
+        lines.push(format!("-# {}", latency(&times)));
+    }
     Ok(Reply::embed(
         serenity::all::CreateEmbed::new().description(shorten(&lines.join("\n"), 4000)),
     ))
