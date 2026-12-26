@@ -334,6 +334,7 @@ impl Intelligence {
             keep(call, kept, config.intelligence.keep_conversations_days).await;
         }
         let quiet = hands.quiet.load(Relaxed);
+        let saved = hands.saved.load(Relaxed);
         let shown = hands
             .shown
             .into_inner()
@@ -345,6 +346,8 @@ impl Intelligence {
                 text
             }
             Ended::Stopped(_) if ask.unasked => return Ok(None),
+            // What is saved stays saved, so it must not look like a failure.
+            Ended::Stopped(_) if saved => String::new(),
             Ended::Stopped(why) => return Err(Failure::Refused(why)),
             Ended::Failed(_) | Ended::TooLong => {
                 let error = match ended {
@@ -352,9 +355,17 @@ impl Intelligence {
                     _ => ModelError::Network("the turn took too long".into()),
                 };
                 let failure = self.failed(call, &error);
-                return if ask.unasked { Ok(None) } else { Err(failure) };
+                if !saved {
+                    return if ask.unasked { Ok(None) } else { Err(failure) };
+                }
+                String::new()
             }
         };
+        if saved && text.is_empty() {
+            text = call
+                .say("Mình nhớ rồi nhé!", "Got it, I will remember!")
+                .into();
+        }
         if ask.unasked && (text.is_empty() || text.to_lowercase().contains(SILENT)) {
             return Ok(None);
         }
@@ -1187,6 +1198,8 @@ struct Hands<'a> {
     quiet: AtomicBool,
     /// Something in this turn was written by others.
     foreign: AtomicBool,
+    /// Something was remembered in this turn.
+    saved: AtomicBool,
 }
 
 const RECENT: &str = "read_recent_messages";
@@ -1355,6 +1368,7 @@ impl<'a> Hands<'a> {
             shown: Mutex::default(),
             quiet: AtomicBool::new(false),
             foreign: AtomicBool::new(!ask.about.is_empty()),
+            saved: AtomicBool::new(false),
         }
     }
 
@@ -1562,7 +1576,13 @@ impl<'a> Hands<'a> {
     /// can undo it. What it is does not appear here, where others may read.
     async fn remember(&self, spec: &'static Spec, call: &Call) -> Result<Outcome, Failure> {
         registry::run(spec, call).await?;
-        let told = notice::tell(&call.app, &call.context, call.actor.user, call.locale).await?;
+        self.saved.store(true, Relaxed);
+        let told = notice::tell(&call.app, &call.context, call.actor.user, call.locale)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "cannot list what was remembered");
+                false
+            });
         self.show(Reply::text(if told {
             call.say(
                 "-# Mình đã ghi nhớ. Xem hoặc xóa trong tin nhắn riêng mình gửi bạn.",
