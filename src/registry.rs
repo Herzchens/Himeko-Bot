@@ -313,6 +313,27 @@ pub fn ask(spec: &'static Spec, call: &Call) -> Reply {
     reply
 }
 
+/// Says in public only that there is something to confirm. What it is shows up
+/// for whoever asked once they click.
+pub fn ask_quietly(spec: &'static Spec, call: &Call) -> Reply {
+    let key = call.app.confirmations.ask(
+        call.actor.user,
+        call.actor.server,
+        call.channel.get(),
+        spec.path,
+        call.args.clone(),
+    );
+    Reply::text(call.say(
+        "Bạn xem lại và xác nhận giúp mình nhé, chỉ mình bạn thấy thôi.",
+        "Please look at this and confirm it. Only you will see it.",
+    ))
+    .row(CreateActionRow::Buttons(vec![
+        CreateButton::new(format!("confirm:show:{key:x}"))
+            .label(call.say("Xem và xác nhận", "Look and confirm"))
+            .style(ButtonStyle::Primary),
+    ]))
+}
+
 fn described(call: &Call) -> String {
     let mut text = String::new();
     for (name, arg) in &call.args {
@@ -515,6 +536,13 @@ mod tests {
             assert!(find(root).is_none() || below == 1, "{root}");
         }
         assert!(for_discord().len() > 5);
+    }
+
+    #[test]
+    fn what_people_ask_to_remember_is_not_shown_to_others() {
+        for path in ["memory add", "memory remove", "memory list", "memory clear"] {
+            assert!(find(path).unwrap().private, "{path}");
+        }
     }
 
     #[test]

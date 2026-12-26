@@ -21,7 +21,7 @@ use crate::app::App;
 use crate::boards::{self, Pressed};
 use crate::call::{Answer, Arg, Args, Call, Failure, Reply};
 use crate::commands::reception::greet;
-use crate::confirm::Refused;
+use crate::confirm::{Pending, Refused};
 use crate::registry::{self, Spec};
 
 /// Discord waits three seconds for a first sign.
@@ -412,6 +412,17 @@ impl Handler {
         if id.starts_with("terms:") {
             return self.press_terms(context, click, actor, locale).await;
         }
+        match crate::intelligence::notice::press(&self.app, actor.user, locale, id).await {
+            Ok(None) => {}
+            Ok(Some(reply)) => {
+                let response = CreateInteractionResponse::UpdateMessage(update(reply));
+                return click.create_response(http, response).await;
+            }
+            Err(error) => {
+                let reply = first(failed(id, error, locale));
+                return click.create_response(http, reply).await;
+            }
+        }
         match crate::bulletin::delivery::press(&self.app, &actor, locale, id).await {
             Ok(None) => {}
             Ok(Some(reply)) => return click.create_response(http, first(reply)).await,
@@ -524,6 +535,9 @@ impl Handler {
                     .await;
             }
         };
+        if action == "show" {
+            return self.reveal(context, click, pending, fallback).await;
+        }
         if action != "yes" {
             let text = fallback.pick("Đã hủy.", "Cancelled.");
             return click
@@ -574,6 +588,45 @@ impl Handler {
             return click.create_followup(&http, follow(reply)).await.map(drop);
         }
         click.edit_response(&http, edit(reply)).await.map(drop)
+    }
+}
+
+impl Handler {
+    /// Shows whoever asked, and nobody else, what they are about to confirm.
+    async fn reveal(
+        &self,
+        context: Context,
+        click: &ComponentInteraction,
+        pending: Pending,
+        fallback: Locale,
+    ) -> serenity::Result<()> {
+        let http = Arc::clone(&context.http);
+        let text = fallback.pick("Mình gửi riêng cho bạn rồi nhé.", "I sent it to you alone.");
+        click
+            .create_response(
+                &http,
+                CreateInteractionResponse::UpdateMessage(update(Reply::text(text))),
+            )
+            .await?;
+        let from = From {
+            user: &click.user,
+            server: click.guild_id,
+            member: click.member.as_ref(),
+            channel: click.channel_id,
+            client: &click.locale,
+        };
+        let reply = match (
+            registry::find(pending.path),
+            self.call(context, from, pending.args, false).await,
+        ) {
+            (Some(spec), Ok(call)) => registry::ask(spec, &call),
+            (_, Err(error)) => failed(pending.path, error, fallback),
+            (None, _) => return Ok(()),
+        };
+        click
+            .create_followup(&http, follow(reply.private()))
+            .await
+            .map(drop)
     }
 }
 
