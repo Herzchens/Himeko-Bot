@@ -17,90 +17,165 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Link the bundled libopus statically, so the binary runs without it installed.
-  LIBOPUS_BUNDLED: "1"
-  LIBOPUS_STATIC: "1"
+  # Warnings fail the build, in the vendored crates too.
   RUSTFLAGS: "-D warnings"
-  RUST_VERSION: "1.100.1"
 
 jobs:
+  changes:
+    name: Changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      # The bot is built unless every file of the commit is known not to be part of it.
+      - id: files
+        run: |
+          code=true
+          if files="$(git diff --name-only --no-renames HEAD^1 HEAD)" && [[ -n "$files" ]]; then
+            echo "$files"
+            grep -qvE '^([^/]+\.md$|docs/|LICENSE$|\.gitignore$|\.github/ISSUE_TEMPLATE/)' <<< "$files" || code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+      - name: Whitespace and private files
+        run: |
+          git diff --check HEAD^1 HEAD -- ':!vendor' ':!LICENSE'
+          ! git ls-files | grep -E '^local_|(^|/)config\.ya?ml$|\.db$|(^|/)\.env$'
+
+  formatting:
+    name: Formatting
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
   lint:
-    name: Format and Clippy
+    name: Lint / Clippy
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: ./.github/actions/setup
         with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --all --check
+          components: clippy
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  dependencies:
-    name: Licenses and sources
+  security:
+    name: Security / Dependencies / Licenses
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      DENY: cargo-deny-0.22.3-x86_64-unknown-linux-musl
-      DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - name: Install cargo-deny
+      - uses: ./.github/actions/setup
+      - name: Install pinned cargo-deny and cargo-audit
         run: |
-          curl -fsSL --retry 3 -o deny.tar.gz "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$DENY.tar.gz"
-          echo "$DENY_SHA256  deny.tar.gz" | sha256sum --check
-          tar -xzf deny.tar.gz -C "$RUNNER_TEMP"
-          rm deny.tar.gz
-      - run: '"$RUNNER_TEMP/$DENY/cargo-deny" --locked check licenses bans sources'
+          [[ "$(cargo deny --version 2>/dev/null)" == *"0.22.3"* ]] || cargo install cargo-deny --version 0.22.3 --locked --force
+          [[ "$(cargo audit --version 2>/dev/null)" == *"0.23.0"* ]] || cargo install cargo-audit --version 0.23.0 --locked --force
+        env:
+          RUSTFLAGS: ""
+      - run: cargo deny --locked check licenses bans sources
+      - name: Audit dependencies (current RustSec DB)
+        run: cargo audit
+      - run: cargo tree -d --locked
 
-  test:
-    name: Tests (debug)
+  linux:
+    name: Linux
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/setup
       - run: cargo test --workspace --locked
+      - run: cargo build --workspace --release --locked
+      - run: cargo test --workspace --release --locked
+      - name: Smoke test executable
+        run: target/release/himeko-bot --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: himeko-bot-linux-x86_64-${{ github.sha }}
+          path: target/release/himeko-bot
+          if-no-files-found: error
+          retention-days: 14
 
-  release:
-    name: Tests and binary (release)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+  windows:
+    name: Windows
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && !startsWith(github.ref, 'refs/heads/validate/')
+    runs-on: windows-2025
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/setup
+      - run: cargo test --workspace --locked
+      - run: cargo build --workspace --release --locked
       - run: cargo test --workspace --release --locked
-      - run: cargo build --release --locked
-      - run: test -x target/release/himeko-bot
+      - name: Smoke test executable
+        run: target/release/himeko-bot.exe --version
+
+  macos:
+    name: macOS
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && !startsWith(github.ref, 'refs/heads/validate/')
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: cargo test --workspace --locked
+      - run: cargo build --workspace --release --locked
+      - run: cargo test --workspace --release --locked
+      - name: Smoke test executable
+        run: target/release/himeko-bot --version
 
   all-checks:
-    name: All checks
-    needs: [lint, dependencies, test, release]
+    name: All Checks
+    needs: [changes, formatting, lint, security, linux, windows, macos]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+      - name: Verify all upstream jobs succeeded
+        env:
+          # Without a change to the bot, its jobs have to be skipped, not failed or cancelled.
+          WANT: ${{ needs.changes.outputs.code == 'false' && 'skipped' || 'success' }}
+          # Branches under validate/ hold single commits of a series, whose tip is tested everywhere.
+          WANT_OTHERS: ${{ (needs.changes.outputs.code == 'false' || startsWith(github.ref, 'refs/heads/validate/')) && 'skipped' || 'success' }}
         run: |
-          echo "$RESULTS"
-          for result in $RESULTS; do [[ "$result" == success ]] || exit 1; done
+          [[ "${{ needs.changes.result }}" == success ]] || { echo "Changes: ${{ needs.changes.result }}" >&2; exit 1; }
+          expect() {
+            local want=$1 res
+            shift
+            for res; do
+              [[ "$res" == "$want" ]] || { echo "Expected $want, got $res" >&2; exit 1; }
+            done
+          }
+          expect "$WANT" "${{ needs.formatting.result }}" "${{ needs.lint.result }}" "${{ needs.security.result }}" "${{ needs.linux.result }}"
+          expect "$WANT_OTHERS" "${{ needs.windows.result }}" "${{ needs.macos.result }}"
