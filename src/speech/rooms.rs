@@ -192,15 +192,21 @@ impl EventHandler for ConnectionWatch {
         let EventContext::DriverDisconnect(data) = context else {
             return None;
         };
-        // Being asked to leave is not a failure; the voice state covers it.
+        // Discord uses the same code for being taken out and for a session it
+        // gave up, so the voice state decides which it was.
+        let removed = matches!(
+            data.reason,
+            Some(DisconnectReason::WsClosed(Some(CloseCode::Disconnected)))
+        );
         let expected = matches!(
             data.reason,
-            None | Some(
-                DisconnectReason::Requested
-                    | DisconnectReason::AttemptDiscarded
-                    | DisconnectReason::WsClosed(Some(CloseCode::Disconnected))
-            )
+            None | Some(DisconnectReason::Requested | DisconnectReason::AttemptDiscarded)
         );
+        tracing::info!(server = %self.server, reason = ?data.reason, "voice connection closed");
+        if removed {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            own_channel(&self.context, self.server)?;
+        }
         if let (false, Some(app), Some(session)) =
             (expected, self.app.upgrade(), self.session.upgrade())
         {
@@ -209,6 +215,13 @@ impl EventHandler for ConnectionWatch {
         }
         None
     }
+}
+
+/// Where Discord says that Himeko is.
+fn own_channel(context: &Context, server: GuildId) -> Option<ChannelId> {
+    let me = context.cache.current_user().id;
+    let guild = context.cache.guild(server)?;
+    guild.voice_states.get(&me)?.channel_id
 }
 
 /// Seconds before each attempt.
@@ -424,6 +437,23 @@ impl Speech {
         room.is_some()
     }
 
+    /// After a restart Discord may still show Himeko in a channel in which
+    /// nothing is read any more.
+    pub async fn leave_behind(&self, context: &Context, server: GuildId) {
+        let _moving = self.moving(server.get()).lock_owned().await;
+        if self.room(server.get()).is_some() || own_channel(context, server).is_none() {
+            return;
+        }
+        let Some(songbird) = songbird::get(context).await else {
+            return;
+        };
+        songbird.get_or_insert(server);
+        match songbird.remove(server).await {
+            Ok(()) => tracing::info!(%server, "left a voice channel of an earlier run"),
+            Err(error) => tracing::warn!(%server, %error, "cannot leave an earlier voice channel"),
+        }
+    }
+
     /// Somebody moved Himeko, or took it out of the channel.
     pub async fn moved(&self, context: &Context, server: GuildId, channel: Option<ChannelId>) {
         match channel {
@@ -598,16 +628,27 @@ impl Speech {
         let Some(room) = self.room(server.get()) else {
             return Ok(());
         };
+        let skipped = |why: &str| {
+            tracing::debug!(%server, message = message.id.get(), why, "a message is not read");
+        };
         if message.author.bot || message.webhook_id.is_some() || message.content.starts_with('/') {
             return Ok(());
         }
         let settings = app.server(server.get()).await?;
         let actor = crate::gateway::author(context, message);
-        if !settings.is_enabled(Feature::Speech)
-            || !app.policy.get().check(&actor, &REQUEST).is_allowed()
-            || self.is_silenced(actor.user).is_some()
-            || !is_read(context, &settings, &room, server, message.channel_id)
-        {
+        let why = if !settings.is_enabled(Feature::Speech) {
+            Some("speech is turned off")
+        } else if !app.policy.get().check(&actor, &REQUEST).is_allowed() {
+            Some("the author may not use speech")
+        } else if self.is_silenced(actor.user).is_some() {
+            Some("the author is silenced")
+        } else if !is_read(context, &settings, &room, server, message.channel_id) {
+            Some("this channel is not read")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            skipped(why);
             return Ok(());
         }
         let user = actor.user;
@@ -616,6 +657,7 @@ impl Speech {
         let command = prefix::is_command(&message.content, known.iter().map(String::as_str))
             || prefix::is_common(&message.content);
         if command && !settings.speech.announce_commands {
+            skipped("a command");
             return Ok(());
         }
         let text = if command {
@@ -624,6 +666,7 @@ impl Speech {
             speakable(context, message)
         };
         if text.is_empty() {
+            skipped("nothing to say");
             return Ok(());
         }
         let verdict = {
@@ -639,6 +682,9 @@ impl Speech {
                 &Limits::default(),
             )
         };
+        if verdict != Verdict::Fine {
+            skipped("too much at once");
+        }
         match verdict {
             Verdict::Fine => {}
             Verdict::Warned => {

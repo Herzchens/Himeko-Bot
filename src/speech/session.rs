@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use himeko_core::settings::Attribution;
@@ -42,6 +42,8 @@ pub trait Playing: Send {
 pub const LONGEST_QUEUE: usize = 50;
 /// Messages that are synthesized ahead.
 const AHEAD: usize = 3;
+/// How much longer than its length a sound may take before it counts as stuck.
+const PATIENCE: Duration = Duration::from_secs(15);
 /// Requests at the same time for one message.
 const PARALLEL: usize = 3;
 
@@ -354,6 +356,7 @@ impl Session {
                 continue;
             };
             let heard = self.perform(&mut item, output.as_ref()).await;
+            tracing::debug!(message = item.said.order, heard, "said a message");
             let mut state = self.state();
             state.current = None;
             if heard {
@@ -443,7 +446,10 @@ impl Session {
         if self.is_over(item.id) {
             return Ok(false);
         }
+        #[allow(clippy::cast_precision_loss)]
+        let length = Duration::from_secs_f64(pcm.samples.len() as f64 / f64::from(pcm.rate.max(1)));
         let mut playing = output.play(pcm).await?;
+        let mut latest = tokio::time::Instant::now() + length + PATIENCE;
         let wait = item.said.written.elapsed().as_millis();
         let mut paused = false;
         while !self.is_over(item.id) {
@@ -451,11 +457,16 @@ impl Session {
             if wanted != paused {
                 playing.pause(wanted);
                 paused = wanted;
+                latest = tokio::time::Instant::now() + length + PATIENCE;
             }
             tokio::select! {
                 result = playing.ended() => {
                     result?;
                     break;
+                }
+                // Without a voice connection nothing ends, and all would wait.
+                () = tokio::time::sleep_until(latest), if !paused => {
+                    return Err("the sound did not end in time".into());
                 }
                 () = self.changed.notified() => {}
             }
@@ -470,7 +481,6 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    use std::time::Duration;
 
     use himeko_core::settings::{Gender, Speed};
     use himeko_core::text::language::Language;
@@ -516,6 +526,7 @@ mod tests {
         heard: Mutex<Vec<f32>>,
         playing: Arc<AtomicUsize>,
         refuses: std::sync::atomic::AtomicBool,
+        stuck: std::sync::atomic::AtomicBool,
     }
 
     struct Sounding {
@@ -550,7 +561,12 @@ mod tests {
                 assert_eq!(self.playing.fetch_add(1, SeqCst), 0, "two sounds at once");
                 self.heard.lock().unwrap().push(pcm.samples[0]);
                 Ok(Box::new(Sounding {
-                    ends: tokio::time::Instant::now() + Duration::from_millis(100),
+                    ends: tokio::time::Instant::now()
+                        + if self.stuck.swap(false, SeqCst) {
+                            Duration::from_secs(86_400)
+                        } else {
+                            Duration::from_millis(100)
+                        },
                     paused: Mutex::default(),
                     refused: self.refuses.load(SeqCst),
                     _count: Running(Arc::clone(&self.playing)),
@@ -612,6 +628,17 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(after)).await;
             self.speaker.heard.lock().unwrap().clone()
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sound_that_never_ends_does_not_hold_up_the_rest() {
+        let room = room(Attribution::Disabled);
+        room.speaker.stuck.store(true, SeqCst);
+        room.session.say(said(1, &["first"])).unwrap();
+        room.session.say(said(1, &["second"])).unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let heard = room.speaker.heard.lock().unwrap().clone();
+        assert_eq!(heard, [sum("first"), sum("second")]);
     }
 
     #[tokio::test(start_paused = true)]

@@ -10,9 +10,9 @@ use serenity::all::{
     ChannelId, Client, Command, CommandInteraction, ComponentInteraction,
     ComponentInteractionDataKind, Context, CreateAutocompleteResponse, CreateInteractionResponse,
     CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage,
-    EditInteractionResponse, EventHandler, GatewayIntents, GuildId, Interaction, Member, Message,
-    MessageFlags, Permissions, Ready, ResolvedOption, ResolvedTarget, ResolvedValue, ResumedEvent,
-    User, UserId, VoiceState,
+    EditInteractionResponse, EventHandler, GatewayIntents, Guild, GuildId, Interaction, Member,
+    Message, MessageFlags, Permissions, Ready, ResolvedOption, ResolvedTarget, ResolvedValue,
+    ResumedEvent, User, UserId, VoiceState,
 };
 use serenity::async_trait;
 use songbird::SerenityInit as _;
@@ -102,6 +102,10 @@ impl EventHandler for Handler {
         if let Err(error) = greet(&self.app, &context, server, &user, name, false).await {
             tracing::warn!(%error, "cannot say goodbye");
         }
+    }
+
+    async fn guild_create(&self, context: Context, guild: Guild, _: Option<bool>) {
+        self.app.speech.leave_behind(&context, guild.id).await;
     }
 
     async fn voice_state_update(&self, context: Context, _: Option<VoiceState>, new: VoiceState) {
