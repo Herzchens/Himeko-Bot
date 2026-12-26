@@ -1,0 +1,16 @@
+[package]
+name = "himeko-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "AGPL-3.0-only"
+description = "Domain rules of Himeko, free of Discord, network and storage"
+
+[dependencies]
+lingua = { version = "1.8.0", default-features = false, features = ["chinese", "english", "japanese", "korean", "vietnamese"] }
+unicode-properties = { version = "0.1", default-features = false, features = ["emoji"] }
+unicode-script = "0.5.8"
+unicode-segmentation = "1.13"
+
+[lints.rust]
+unsafe_code = "forbid"

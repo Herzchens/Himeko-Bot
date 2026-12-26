@@ -252,6 +252,15 @@ version = "0.8.7"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
 
 [[package]]
+name = "counter"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66e8e052be91f1c8aae2c1d81307d9f6e67f5f37001e3ddee419e971e73f03bc"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "cpubits"
 version = "0.1.1"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
@@ -474,6 +483,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastrand"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+dependencies = [
+ "getrandom 0.4.4",
+]
+
+[[package]]
 name = "ff"
 version = "0.14.0"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
@@ -519,6 +537,12 @@ source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f289
 dependencies = [
  "percent-encoding",
 ]
+
+[[package]]
+name = "fst"
+version = "0.4.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ab85b9b05e3978cc9a9cf8fea7f01b494e1a09ed3037e16ba39edc7a29eb61a"
 
 [[package]]
 name = "futures"
@@ -667,6 +691,12 @@ version = "0.17.2"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
 
 [[package]]
+name = "heck"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+
+[[package]]
 name = "himeko-bot"
 version = "2.0.0"
 dependencies = [
@@ -680,6 +710,16 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "himeko-core"
+version = "0.1.0"
+dependencies = [
+ "lingua",
+ "unicode-properties",
+ "unicode-script",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -897,6 +937,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "include_dir"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "923d117408f1e49d914f1a379a309cffe4f18c05cf4e3d12e613a15fc81bd0dd"
+dependencies = [
+ "include_dir_macros",
+]
+
+[[package]]
+name = "include_dir_macros"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7cab85a7ed0bd5f0e76d93846e0147172bed2e2d3f859bcc33a8d9699cad1a75"
+dependencies = [
+ "proc-macro2",
+ "quote",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
@@ -917,6 +976,15 @@ dependencies = [
 name = "ipnet"
 version = "2.12.3"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+
+[[package]]
+name = "itertools"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
+dependencies = [
+ "either",
+]
 
 [[package]]
 name = "itoa"
@@ -1013,6 +1081,78 @@ dependencies = [
 ]
 
 [[package]]
+name = "lingua"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f40d9129bb9fe42c95d1bd420d6891607eaff17df16ee15674aed2d05b0ec8f4"
+dependencies = [
+ "counter",
+ "dashmap",
+ "fastrand",
+ "fst",
+ "include_dir",
+ "itertools",
+ "lingua-chinese-language-model",
+ "lingua-english-language-model",
+ "lingua-japanese-language-model",
+ "lingua-korean-language-model",
+ "lingua-vietnamese-language-model",
+ "maplit",
+ "rayon",
+ "regex",
+ "serde",
+ "serde-wasm-bindgen",
+ "strum",
+ "strum_macros",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "lingua-chinese-language-model"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21ca7fa9f7671d684c82c168725f380fc873f14d6f4e8c82f0da681bcc0048d1"
+dependencies = [
+ "include_dir",
+]
+
+[[package]]
+name = "lingua-english-language-model"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97102de08b134a49f1cce05a1b6f5bf08ef21fe858074ae2b794e7892c43dd4b"
+dependencies = [
+ "include_dir",
+]
+
+[[package]]
+name = "lingua-japanese-language-model"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df0938f75de3ae5dcdc925d823ed409854ca14f6a653782b9a1ad5d899462fbe"
+dependencies = [
+ "include_dir",
+]
+
+[[package]]
+name = "lingua-korean-language-model"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa87f6c43ff894fc75159c021480d2fdf96882bf5bd235f8916ceb6b7caae561"
+dependencies = [
+ "include_dir",
+]
+
+[[package]]
+name = "lingua-vietnamese-language-model"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45ef9a92dce65c6e9fea7f2343e51de8b5b9cd764fa8ae3592c4ba3edd992d4a"
+dependencies = [
+ "include_dir",
+]
+
+[[package]]
 name = "litemap"
 version = "0.8.3"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
@@ -1029,6 +1169,12 @@ dependencies = [
 name = "log"
 version = "0.4.35"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+
+[[package]]
+name = "maplit"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e2e65a1a2e43cfcb47a895c4c8b10d1f4a61097f9f254f183aee60cad9c651d"
 
 [[package]]
 name = "matchers"
@@ -1384,6 +1530,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex"
+version = "1.13.2"
+source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
@@ -1641,6 +1798,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde-wasm-bindgen"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8302e169f0eddcc139c70f139d19d6467353af16f9fce27e8c30158036a1e16b"
+dependencies = [
+ "js-sys",
+ "serde",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "serde_bytes"
 version = "0.11.19"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
@@ -1892,6 +2060,24 @@ dependencies = [
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+
+[[package]]
+name = "strum"
+version = "0.27.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af23d6f6c1a224baef9d3f61e287d2761385a5b88fdab4eb4c6f11aeb54c4bcf"
+
+[[package]]
+name = "strum_macros"
+version = "0.27.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7695ce3845ea4b33927c055a39dc438a45b059f7c1b3d91d38d10355fb8cbca7"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "subtle"
@@ -2224,6 +2410,24 @@ source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f289
 name = "unicode-ident"
 version = "1.0.27"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+
+[[package]]
+name = "unicode-properties"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
+
+[[package]]
+name = "unicode-script"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unicode-width"

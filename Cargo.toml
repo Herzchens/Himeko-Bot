@@ -8,7 +8,7 @@ description = "A Discord community assistance and accessibility bot"
 repository = "https://github.com/Herzchens/Himeko-Bot"
 
 [workspace]
-members = []
+members = ["crates/himeko-core"]
 exclude = ["vendor"]
 resolver = "3"
 
@@ -176,6 +176,7 @@ proc-macro2 = { version = "1.0.107", git = "https://github.com/Herzchens/Arsenal
 quote = { version = "1.0.47", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
 rand = { version = "0.10.5", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
 rand_core = { version = "0.10.1", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
+regex = { version = "1.13.2", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
 regex-automata = { version = "0.4.19", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
 regex-lite = { version = "0.1.9", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
 regex-syntax = { version = "0.8.12", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
