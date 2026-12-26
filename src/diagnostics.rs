@@ -59,9 +59,8 @@ pub async fn report(app: &App, shard: ShardId) -> Result<String, himeko_store::E
     let ai = &config.intelligence;
     let _ = writeln!(
         text,
-        "Intelligence: {} · {} · {}/{} requests, {} units today · {} answered, {} failed · answer {}",
+        "Intelligence: {} · {}/{} requests, {} units today · {} answered, {} failed · answer {}",
         if ai.enabled { "on" } else { "off" },
-        ai.model,
         usage.requests,
         ai.daily_total,
         usage.units,
@@ -69,6 +68,9 @@ pub async fn report(app: &App, shard: ShardId) -> Result<String, himeko_store::E
         app.intelligence.health.failed.load(load),
         waits(&app.intelligence.health),
     );
+    for line in app.intelligence.providers() {
+        let _ = writeln!(text, "{}", crate::call::shorten(&line, 160));
+    }
     if let Some((at, error)) = app.intelligence.last_error() {
         let _ = writeln!(text, "Last AI error <t:{at}:R>: {error}");
     }

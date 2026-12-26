@@ -15,6 +15,7 @@ resolver = "3"
 [dependencies]
 base64 = "0.23"
 futures = { version = "0.3", default-features = false, features = ["std"] }
+hmac = "0.13"
 himeko-core = { path = "crates/himeko-core" }
 himeko-store = { path = "crates/himeko-store" }
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
@@ -28,6 +29,7 @@ serde-saphyr = { version = "3.1", default-features = false, features = ["deseria
 serenity = { version = "0.13.0", default-features = false, features = [
     "builder", "cache", "client", "gateway", "http", "model", "rustls_backend", "voice",
 ] }
+sha2 = "0.11"
 songbird = { version = "0.7.0", default-features = false, features = [
     "driver", "gateway", "resample", "rustls", "serenity", "tungstenite",
 ] }

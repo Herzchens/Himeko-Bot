@@ -157,13 +157,8 @@ impl Speech {
 #[serde(default, deny_unknown_fields)]
 pub struct Intelligence {
     pub enabled: bool,
-    /// Cloudflare Workers AI, on a Workers Free account.
-    pub account_id: String,
-    pub api_token: Secret,
-    /// Name of an AI Gateway to send the requests through.
-    pub gateway: Option<String>,
-    pub model: String,
-    pub fallback_model: Option<String>,
+    /// Services that may answer, by a name of the operator's choice.
+    pub providers: BTreeMap<String, AiProvider>,
     /// Requests a day, for one person and for everybody.
     pub daily_per_user: u32,
     pub daily_total: u32,
@@ -181,17 +176,158 @@ impl Default for Intelligence {
     fn default() -> Self {
         Self {
             enabled: false,
-            account_id: String::new(),
-            api_token: Secret::default(),
-            gateway: None,
-            model: "@cf/google/gemma-4-26b-a4b-it".into(),
-            fallback_model: Some("@cf/zai-org/glm-4.7-flash".into()),
+            providers: BTreeMap::new(),
             daily_per_user: 40,
             daily_total: 300,
             reserve_percent: 50,
             deny: BTreeSet::new(),
             allow: BTreeSet::new(),
             answers: BTreeMap::new(),
+        }
+    }
+}
+
+/// Kinds of information in a request to a model.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Data {
+    /// What the person asks, with the names of the person, server and channel.
+    Question,
+    /// What the bot's own functions returned.
+    Functions,
+    /// What other people wrote.
+    Others,
+    /// Documents and instructions of the server.
+    Knowledge,
+    /// Conversations that only one person sees.
+    Direct,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    /// Cloudflare Workers AI, on a Workers Free account.
+    Cloudflare,
+    Kado,
+    /// Anything else with the chat completions interface of OpenAI.
+    Compatible,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AiProvider {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    pub kind: ProviderKind,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Secret,
+    #[serde(default)]
+    pub account_id: String,
+    /// Name of a Cloudflare AI Gateway to send the requests through.
+    #[serde(default)]
+    pub gateway: Option<String>,
+    #[serde(default)]
+    pub models: Vec<ServedModel>,
+    /// What may be sent there. Nothing else ever is.
+    #[serde(default)]
+    pub data: BTreeSet<Data>,
+    /// Requests a day, counted since the bot started.
+    #[serde(default)]
+    pub daily_requests: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServedModel {
+    pub id: String,
+    /// The operator's judgement, from 0 to 100.
+    #[serde(default = "average")]
+    pub quality: u8,
+    #[serde(default)]
+    pub pictures: bool,
+    #[serde(default = "yes")]
+    pub functions: bool,
+}
+
+const fn yes() -> bool {
+    true
+}
+
+const fn average() -> u8 {
+    50
+}
+
+impl AiProvider {
+    /// Requests that do not say what they contain go nowhere.
+    pub fn may_get(&self, data: &BTreeSet<Data>) -> bool {
+        !data.is_empty() && data.is_subset(&self.data)
+    }
+
+    /// The configured models, or those known to work.
+    pub fn models(&self) -> Vec<ServedModel> {
+        let model = |id: &str, quality, pictures| ServedModel {
+            id: id.into(),
+            quality,
+            pictures,
+            functions: true,
+        };
+        match self.kind {
+            _ if !self.models.is_empty() => self.models.clone(),
+            ProviderKind::Cloudflare => vec![
+                model("@cf/google/gemma-4-26b-a4b-it", 60, true),
+                model("@cf/zai-org/glm-4.7-flash", 50, false),
+            ],
+            ProviderKind::Kado => vec![model("kado", 50, true)],
+            ProviderKind::Compatible => Vec::new(),
+        }
+    }
+
+    fn problem(&self) -> Option<&'static str> {
+        let id = &self.account_id;
+        let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"]
+            .iter()
+            .filter_map(|start| self.base_url.strip_prefix(start))
+            .any(|rest| rest.is_empty() || rest.starts_with([':', '/']));
+        let url = local || self.base_url.starts_with("https://");
+        match self.kind {
+            _ if self.data.is_empty() => {
+                Some("an AI provider needs data: the kinds of information it may get")
+            }
+            _ if self
+                .models
+                .iter()
+                .any(|model| model.id.is_empty() || model.quality > 100) =>
+            {
+                Some("a model of an AI provider has no id or a quality above 100")
+            }
+            ProviderKind::Cloudflare
+                if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                Some("account_id of an AI provider is not a Cloudflare account ID")
+            }
+            ProviderKind::Cloudflare
+                if self
+                    .models
+                    .iter()
+                    .any(|model| !model.id.starts_with("@cf/")) =>
+            {
+                Some("Cloudflare only gets Workers AI models, which start with @cf/")
+            }
+            ProviderKind::Cloudflare | ProviderKind::Kado if self.api_key.is_empty() => {
+                Some("api_key of an AI provider is missing")
+            }
+            ProviderKind::Cloudflare | ProviderKind::Kado if !self.base_url.is_empty() => {
+                Some("only compatible AI providers have a base_url")
+            }
+            ProviderKind::Compatible if !url => {
+                Some("base_url of an AI provider has to use https, or this computer")
+            }
+            ProviderKind::Compatible if self.models.is_empty() => {
+                Some("a compatible AI provider needs models")
+            }
+            _ => None,
         }
     }
 }
@@ -260,6 +396,16 @@ impl Config {
         Ok(config)
     }
 
+    /// Everything that must never be shown or sent.
+    pub fn secrets(&self) -> Vec<&str> {
+        let mut secrets = vec![self.bot.token.expose(), self.logging.webhook_url.expose()];
+        for provider in self.intelligence.providers.values() {
+            secrets.extend([provider.api_key.expose(), provider.account_id.as_str()]);
+        }
+        secrets.retain(|secret| !secret.is_empty());
+        secrets
+    }
+
     fn validate(&self) -> Result<(), Error> {
         let token = self.bot.token.expose();
         let rule = |fine: bool, why: &'static str| {
@@ -306,21 +452,14 @@ impl Config {
             ai.reserve_percent <= 100,
             "intelligence.reserve_percent is above 100",
         )?;
-        if ai.enabled {
-            let id = &ai.account_id;
-            rule(
-                id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-                "intelligence.account_id is not a Cloudflare account ID",
-            )?;
-            rule(
-                !ai.api_token.is_empty(),
-                "intelligence.api_token is missing",
-            )?;
-            rule(
-                ai.model.starts_with("@cf/"),
-                "intelligence.model has to be a Workers AI model",
-            )?;
+        let mut working = ai.providers.values().filter(|provider| provider.enabled);
+        if let Some(problem) = working.clone().find_map(AiProvider::problem) {
+            return Err(Error::Invalid(problem));
         }
+        rule(
+            !ai.enabled || working.next().is_some(),
+            "intelligence is enabled without a provider",
+        )?;
         let webhook = self.logging.webhook_url.expose();
         rule(
             webhook.is_empty()
@@ -367,6 +506,26 @@ mod tests {
     }
 
     #[test]
+    fn the_providers_of_the_example_work_once_uncommented() {
+        let example = include_str!("../config.example.yml");
+        let from = example.find("  # providers:").unwrap();
+        let block: String = example[from..]
+            .lines()
+            .take_while(|line| line.starts_with("  #"))
+            .map(|line| format!("  {}\n", line.trim_start_matches("  # ")))
+            .collect();
+        let block = block
+            .replace("YOUR_ACCOUNT_ID", &"a".repeat(32))
+            .replace("YOUR_KEY", "k");
+        let config =
+            Config::parse(&format!("{VALID}intelligence:\n  enabled: true\n{block}")).unwrap();
+        let providers = &config.intelligence.providers;
+        assert_eq!(providers.len(), 5);
+        assert!(providers.values().all(|provider| provider.enabled));
+        assert!(!format!("{providers:?}").contains("\"k\""));
+    }
+
+    #[test]
     fn errors_name_the_place_but_not_the_content() {
         for text in [
             "bot:\n  token: hunter2.secret.x\n  owner_id: 1\n  tokne: hunter2\n",
@@ -388,6 +547,24 @@ mod tests {
         assert!(Config::parse(&VALID.replace("42", "0")).is_err());
         assert!(with("logging:\n  webhook_url: https://example.com/api/webhooks/1/x\n").is_err());
         assert!(with("intelligence:\n  enabled: true\n").is_err());
+        let provider = |more: &str| {
+            with(&format!(
+                "intelligence:\n  enabled: true\n  providers:\n    a: {{{more}}}\n"
+            ))
+        };
+        let fine = "kind: compatible, base_url: \"https://a.example/v1\", models: [{id: m}], data: [question]";
+        assert!(provider(fine).is_ok());
+        for (from, to) in [
+            (", data: [question]", ""),
+            (", models: [{id: m}]", ""),
+            ("https://", "http://"),
+            ("https://a.example", "http://localhost.evil.example"),
+            ("kind: compatible", "kind: kado"),
+            ("kind: compatible", "kind: cloudflare"),
+        ] {
+            assert!(provider(&fine.replace(from, to)).is_err(), "{to}");
+        }
+        assert!(provider(&fine.replace("https://a.example", "http://localhost:3001")).is_ok());
         assert!(with("speech:\n  voices:\n    fr: {female: a, male: b}\n").is_err());
         assert!(with("speech:\n  provider: vieneu\n").is_err());
         assert!(with("speech:\n  provider: edge\n  rate: 20\n").is_ok());

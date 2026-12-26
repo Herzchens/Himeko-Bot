@@ -106,14 +106,14 @@ impl App {
             store.modes().await?,
         );
         let (dictionary, _) = Dictionary::new(store.words().await?);
-        let web = web_client();
+        let web = web_client(reqwest::redirect::Policy::limited(3));
         let synthesizer = Synthesizer::new(web.clone(), Arc::clone(&config));
         let speech = Speech::new(
             synthesizer,
             store.sanctions().await?,
             store.prefixes().await?,
         );
-        let intelligence = Intelligence::new(web.clone(), Arc::clone(&config));
+        let intelligence = Intelligence::new(Arc::clone(&config));
         Ok(Self {
             speech,
             intelligence,
@@ -208,7 +208,7 @@ impl App {
 }
 
 /// Honest about who is asking, and never waits for long.
-fn web_client() -> reqwest::Client {
+pub fn web_client(redirects: reqwest::redirect::Policy) -> reqwest::Client {
     crate::ensure_crypto_provider();
     reqwest::Client::builder()
         .user_agent(concat!(
@@ -221,7 +221,7 @@ fn web_client() -> reqwest::Client {
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(4)
-        .redirect(reqwest::redirect::Policy::limited(3))
+        .redirect(redirects)
         .build()
         .unwrap_or_default()
 }

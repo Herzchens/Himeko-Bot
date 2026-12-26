@@ -98,14 +98,8 @@ impl Visit for Text {
 /// may be signed.
 fn redact(text: &str, config: &Config) -> String {
     let mut text = text.to_owned();
-    for secret in [
-        &config.bot.token,
-        &config.intelligence.api_token,
-        &config.logging.webhook_url,
-    ] {
-        if !secret.is_empty() {
-            text = text.replace(secret.expose(), "(secret)");
-        }
+    for secret in config.secrets() {
+        text = text.replace(secret, "(secret)");
     }
     let mut out = String::with_capacity(text.len());
     let mut in_address = false;

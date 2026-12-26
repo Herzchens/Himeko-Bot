@@ -1,13 +1,15 @@
 //! Asking an existing language model through its inference interface.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::router::Backend;
 use crate::app::Snapshot;
-use crate::config::Config;
+use crate::config::{AiProvider, Config, Data, ProviderKind, ServedModel};
 use crate::speech::session::Future_;
 
 /// A function the model may propose to call.
@@ -44,6 +46,10 @@ pub struct Request {
     pub messages: Vec<Message>,
     pub functions: Vec<Function>,
     pub max_tokens: u32,
+    /// What the messages contain; decides who may get them.
+    pub data: BTreeSet<Data>,
+    /// Discord ID of who asks. Never sent as it is.
+    pub person: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -53,12 +59,20 @@ pub struct Completion {
     pub tokens: u64,
 }
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum ModelError {
     #[error("no model is configured")]
     Off,
+    #[error("no provider may get this kind of information")]
+    Withheld,
+    #[error("no permitted provider can do what is needed")]
+    Unable,
     #[error("the free allowance of today is used up")]
     Exhausted,
+    #[error("too many requests, wait {0} s")]
+    Limited(i64),
+    #[error("the service asks for money")]
+    Unpaid,
     #[error("the credentials were refused")]
     Refused,
     #[error("the service answered {0}")]
@@ -70,54 +84,80 @@ pub enum ModelError {
 }
 
 impl ModelError {
-    /// Whether another model of the same account may do better.
-    const fn is_about_the_model(&self) -> bool {
-        matches!(self, Self::Status(_) | Self::Network(_) | Self::Malformed)
+    /// Whether other models of the same account would fail too.
+    pub const fn is_about_the_account(&self) -> bool {
+        matches!(
+            self,
+            Self::Exhausted | Self::Limited(_) | Self::Unpaid | Self::Refused
+        )
     }
 }
 
 /// Replaceable in tests.
 pub trait Model: Send + Sync {
     fn complete<'a>(&'a self, request: &'a Request) -> Future_<'a, Result<Completion, ModelError>>;
+
+    /// The condition of whoever answers, for the bot owner.
+    fn report(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 const TIMEOUT: Duration = Duration::from_secs(25);
 const LONGEST_ANSWER: usize = 1024 * 1024;
 
-/// Cloudflare Workers AI, through an AI Gateway if one is configured.
-pub struct Cloudflare {
+const CLOUDFLARE: &str = "https://api.cloudflare.com/client/v4/accounts";
+const KADO: &str = "https://api.kado.so/v1";
+
+/// Asks the configured services over the network.
+pub struct Http {
     web: reqwest::Client,
     config: Arc<Snapshot<Config>>,
-    endpoint: String,
 }
 
-impl Cloudflare {
-    pub fn new(web: reqwest::Client, config: Arc<Snapshot<Config>>) -> Self {
-        Self {
-            web,
-            config,
-            endpoint: "https://api.cloudflare.com/client/v4/accounts".into(),
-        }
+impl Http {
+    pub fn new(config: Arc<Snapshot<Config>>) -> Self {
+        // Who gets a request was decided before; nobody may pass it on.
+        let web = crate::app::web_client(reqwest::redirect::Policy::none());
+        Self { web, config }
     }
 
-    async fn ask(&self, model: &str, request: &Request) -> Result<Completion, ModelError> {
-        let config = self.config.get();
-        let ai = &config.intelligence;
+    async fn send(
+        &self,
+        provider: &AiProvider,
+        model: &ServedModel,
+        request: &Request,
+    ) -> Result<Completion, ModelError> {
         let network = |error: reqwest::Error| ModelError::Network(error.without_url().to_string());
+        let base = match provider.kind {
+            ProviderKind::Cloudflare => {
+                format!("{CLOUDFLARE}/{}/ai/v1", provider.account_id)
+            }
+            ProviderKind::Kado => KADO.to_owned(),
+            ProviderKind::Compatible => provider.base_url.trim_end_matches('/').to_owned(),
+        };
+        let mut body = body(provider.kind, &model.id, request);
         let mut asked = self
             .web
-            .post(format!(
-                "{}/{}/ai/v1/chat/completions",
-                self.endpoint, ai.account_id
-            ))
-            .bearer_auth(ai.api_token.expose())
-            .timeout(TIMEOUT)
-            .json(&body(model, request));
-        if let Some(gateway) = &ai.gateway {
+            .post(format!("{base}/chat/completions"))
+            .timeout(TIMEOUT);
+        if !provider.api_key.is_empty() {
+            asked = asked.bearer_auth(provider.api_key.expose());
+        }
+        if let (ProviderKind::Cloudflare, Some(gateway)) = (provider.kind, &provider.gateway) {
             asked = asked.header("cf-aig-gateway-id", gateway);
         }
-        let mut answer = asked.send().await.map_err(network)?;
+        if provider.kind == ProviderKind::Kado {
+            let config = self.config.get();
+            body["safety_identifier"] = pseudonym(config.bot.token.expose(), request.person).into();
+            asked = asked.header("x-kado-web-search", "off");
+        }
+        let mut answer = asked.json(&body).send().await.map_err(network)?;
         let status = answer.status();
+        let wait = answer
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok()?.trim().parse().ok());
         let mut bytes = Vec::new();
         while let Some(chunk) = answer.chunk().await.map_err(network)? {
             bytes.extend_from_slice(&chunk);
@@ -125,39 +165,69 @@ impl Cloudflare {
                 return Err(ModelError::Malformed);
             }
         }
-        if status.is_success() {
-            read(&bytes)
-        } else {
-            Err(refusal(status.as_u16(), &bytes))
+        if !status.is_success() {
+            return Err(refusal(status.as_u16(), wait, &bytes));
         }
+        let mut completion = read(&bytes)?;
+        if provider.kind == ProviderKind::Kado {
+            completion.text = without_previews(&completion.text);
+        }
+        Ok(completion)
     }
 }
 
-impl Model for Cloudflare {
-    fn complete<'a>(&'a self, request: &'a Request) -> Future_<'a, Result<Completion, ModelError>> {
-        Box::pin(async move {
-            let config = self.config.get();
-            let ai = &config.intelligence;
-            if !ai.enabled || ai.account_id.is_empty() || ai.api_token.is_empty() {
-                return Err(ModelError::Off);
-            }
-            let first = self.ask(&ai.model, request).await;
-            let pictures = request.messages.iter().any(
-                |message| matches!(message, Message::User(_, pictures) if !pictures.is_empty()),
-            );
-            match (&first, &ai.fallback_model) {
-                // The second model cannot see.
-                (Err(error), Some(second)) if error.is_about_the_model() && !pictures => {
-                    tracing::warn!(%error, "the first model failed, asking the second");
-                    self.ask(second, request).await
-                }
-                _ => first,
-            }
-        })
+impl Backend for Http {
+    fn ask<'a>(
+        &'a self,
+        provider: &'a AiProvider,
+        model: &'a ServedModel,
+        request: &'a Request,
+    ) -> Future_<'a, Result<Completion, ModelError>> {
+        Box::pin(self.send(provider, model, request))
     }
 }
 
-fn body(model: &str, request: &Request) -> Value {
+/// The same for one person every time, and useless to anybody without the key.
+fn pseudonym(key: &str, person: u64) -> String {
+    use hmac::{Hmac, KeyInit as _, Mac as _};
+    let Ok(mut mac) = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()) else {
+        unreachable!("HMAC takes keys of any length");
+    };
+    mac.update(format!("himeko person {person}").as_bytes());
+    let hash = mac.finalize().into_bytes();
+    hash.iter().take(16).fold("usr_".to_owned(), |text, byte| {
+        text + &format!("{byte:02x}")
+    })
+}
+
+/// Puts links in angle brackets, so that Discord does not open them. Kado
+/// forbids that for its offers.
+fn without_previews(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut rest = text;
+    while let Some(at) = [rest.find("https://"), rest.find("http://")]
+        .into_iter()
+        .flatten()
+        .min()
+    {
+        let (before, link) = rest.split_at(at);
+        let end = link
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | ')' | ']' | '"'))
+            .unwrap_or(link.len());
+        let (link, after) = link.split_at(end);
+        out.push_str(before);
+        if before.ends_with('<') {
+            out.push_str(link);
+        } else {
+            let end = link.trim_end_matches(['.', ',', '!', '?', ';', ':', '*', '_']);
+            out.push_str(&format!("<{end}>{}", &link[end.len()..]));
+        }
+        rest = after;
+    }
+    out + rest
+}
+
+fn body(kind: ProviderKind, model: &str, request: &Request) -> Value {
     let messages: Vec<Value> = request
         .messages
         .iter()
@@ -195,10 +265,15 @@ fn body(model: &str, request: &Request) -> Value {
     let mut body = json!({
         "model": model,
         "messages": messages,
-        "max_completion_tokens": request.max_tokens,
-        // Thinking would use up the free allowance many times faster.
-        "chat_template_kwargs": {"enable_thinking": false},
     });
+    if kind == ProviderKind::Cloudflare {
+        body["max_completion_tokens"] = request.max_tokens.into();
+        // Thinking would use up the free allowance many times faster.
+        body["chat_template_kwargs"] = json!({"enable_thinking": false});
+    } else {
+        // Older, and so understood by more services.
+        body["max_tokens"] = request.max_tokens.into();
+    }
     if !request.functions.is_empty() {
         body["tools"] = request
             .functions
@@ -296,8 +371,9 @@ fn without_thoughts(text: &str) -> String {
     }
 }
 
-/// Error 3036 says that the free allowance of the day is gone.
-fn refusal(status: u16, bytes: &[u8]) -> ModelError {
+/// Cloudflare tells with codes that the free allowance of the day is gone (3036
+/// and 4006), or that only this model is busy (3040).
+fn refusal(status: u16, wait: Option<i64>, bytes: &[u8]) -> ModelError {
     let body: Value = serde_json::from_slice(bytes).unwrap_or_default();
     let code = |code: u64| {
         body["errors"]
@@ -307,6 +383,8 @@ fn refusal(status: u16, bytes: &[u8]) -> ModelError {
     match status {
         _ if code(3036) || code(4006) => ModelError::Exhausted,
         401 | 403 => ModelError::Refused,
+        402 => ModelError::Unpaid,
+        429 if !code(3040) => ModelError::Limited(wait.unwrap_or(60)),
         status => ModelError::Status(status),
     }
 }
@@ -340,16 +418,107 @@ mod tests {
     }
 
     #[test]
-    fn a_used_up_allowance_is_not_a_reason_to_ask_another_model() {
-        let gone = refusal(
-            429,
-            br#"{"errors":[{"code":3036,"message":"daily free allocation"}]}"#,
-        );
-        assert!(gone == ModelError::Exhausted && !gone.is_about_the_model());
-        assert!(!refusal(403, b"").is_about_the_model());
-        assert!(
-            refusal(429, b"busy").is_about_the_model() && refusal(500, b"").is_about_the_model()
-        );
+    fn refusals_are_told_apart() {
+        let code = |code: u32| format!(r#"{{"errors":[{{"code":{code},"message":"x"}}]}}"#);
+        for (status, wait, body, error) in [
+            (429, None, code(3036), ModelError::Exhausted),
+            (429, Some(9), code(3040), ModelError::Status(429)),
+            (429, Some(9), "busy".into(), ModelError::Limited(9)),
+            (429, None, String::new(), ModelError::Limited(60)),
+            (402, None, String::new(), ModelError::Unpaid),
+            (403, None, String::new(), ModelError::Refused),
+            (307, None, String::new(), ModelError::Status(307)),
+        ] {
+            assert_eq!(refusal(status, wait, body.as_bytes()), error);
+        }
+    }
+
+    #[test]
+    fn people_are_known_by_a_stable_pseudonym() {
+        let name = pseudonym("key", 929_418_213_593_342_032);
+        assert_eq!(name, pseudonym("key", 929_418_213_593_342_032));
+        assert!(name.len() == 36 && !name.contains("929418213593342032"));
+        assert_ne!(name, pseudonym("other key", 929_418_213_593_342_032));
+        assert_ne!(name, pseudonym("key", 1));
+    }
+
+    #[test]
+    fn links_of_offers_are_not_opened_and_the_rest_stays() {
+        for (text, quiet) in [
+            (
+                "> **Sponsored** — Shop has it for $89 with [this link](https://a.example/x?y=1).",
+                "> **Sponsored** — Shop has it for $89 with [this link](<https://a.example/x?y=1>).",
+            ),
+            ("xem https://a.example.", "xem <https://a.example>."),
+            ("<https://a.example> ừ", "<https://a.example> ừ"),
+            ("không có gì", "không có gì"),
+        ] {
+            assert_eq!(without_previews(text), quiet);
+        }
+    }
+
+    /// One answer to one request, and the request as it arrived.
+    async fn served(kind: &str, answer: &'static str) -> (Result<Completion, ModelError>, String) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        crate::ensure_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut got = Vec::new();
+            loop {
+                let mut part = [0; 4096];
+                let read = stream.read(&mut part).await.unwrap();
+                got.extend_from_slice(&part[..read]);
+                let text = String::from_utf8_lossy(&got).into_owned();
+                let whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                    head.to_lowercase()
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: ")?.parse().ok())
+                        .is_some_and(|length: usize| body.len() >= length)
+                });
+                if whole || read == 0 {
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                    return text;
+                }
+            }
+        });
+        let config = Config::parse(&format!(
+            "bot:\n  token: aaa.bbb.ccc\n  owner_id: 42\nintelligence:\n  providers:\n    a: {{kind: {kind}, base_url: \"http://{address}/v1/\", api_key: k3y, models: [{{id: m}}], data: [question]}}\n"
+        ))
+        .unwrap();
+        let provider = config.intelligence.providers["a"].clone();
+        let http = Http::new(Arc::new(Snapshot::new(config)));
+        let request = Request {
+            messages: vec![Message::User("chào".into(), Vec::new())],
+            person: 929_418_213_593_342_032,
+            ..Request::default()
+        };
+        let result = http.ask(&provider, &provider.models()[0], &request).await;
+        (result, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_compatible_service_is_asked() {
+        let (result, asked) = served(
+            "compatible",
+            "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}",
+        )
+        .await;
+        assert_eq!(result.unwrap().text, "hi");
+        assert!(asked.starts_with("POST /v1/chat/completions "), "{asked}");
+        assert!(asked.contains("Bearer k3y") && asked.contains("\"max_tokens\""));
+        assert!(!asked.contains("929418213593342032"));
+    }
+
+    #[tokio::test]
+    async fn a_request_is_never_passed_on() {
+        let (result, _) = served(
+            "compatible",
+            "HTTP/1.1 307 Moved\r\nlocation: http://127.0.0.1:9/\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+        )
+        .await;
+        assert_eq!(result, Err(ModelError::Status(307)));
     }
 
     #[test]
@@ -377,8 +546,9 @@ mod tests {
                 parameters: json!({"type": "object"}),
             }],
             max_tokens: 9,
+            ..Request::default()
         };
-        let body = body("m", &request);
+        let body = body(ProviderKind::Cloudflare, "m", &request);
         assert_eq!(
             body["messages"][1]["content"][1]["image_url"]["url"],
             "data:image/png;base64,AA=="
@@ -397,41 +567,72 @@ mod tests {
         );
     }
 
+    /// Asks every configured provider by itself, with invented data only.
     /// `HIMEKO_AI_CONFIG=config.yml cargo test live_model -- --ignored --nocapture`
     #[tokio::test]
-    #[ignore = "asks the real service with the owner's credentials"]
+    #[ignore = "asks the real services with the owner's credentials"]
     async fn live_model() {
         crate::ensure_crypto_provider();
-        let path =
-            std::env::var("HIMEKO_AI_CONFIG").expect("a configuration with Cloudflare credentials");
+        let path = std::env::var("HIMEKO_AI_CONFIG").expect("a configuration with providers");
         let config = Config::load(path.as_ref()).unwrap();
-        let model = Cloudflare::new(reqwest::Client::new(), Arc::new(Snapshot::new(config)));
+        let http = Http::new(Arc::new(Snapshot::new(config.clone())));
+        let mut failed = Vec::new();
+        for (name, provider) in &config.intelligence.providers {
+            if !provider.enabled {
+                continue;
+            }
+            for model in provider.models() {
+                let started = std::time::Instant::now();
+                let result = conversation(&http, provider, &model).await;
+                println!("{name} {}: {result:?} in {:?}", model.id, started.elapsed());
+                if result.is_err() {
+                    failed.push(format!("{name} {}", model.id));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    async fn conversation(
+        http: &Http,
+        provider: &AiProvider,
+        model: &ServedModel,
+    ) -> Result<String, String> {
         let mut request = Request {
-            messages: vec![Message::User(
-                "Đo ping giúp mình bằng công cụ.".into(),
-                Vec::new(),
-            )],
+            messages: vec![
+                Message::System("You are Himeko. Answer in Vietnamese, briefly.".into()),
+                Message::User("Đo ping giúp mình bằng công cụ.".into(), Vec::new()),
+            ],
             functions: vec![Function {
                 name: "ping".into(),
                 description: "Measure the connection".into(),
                 parameters: json!({"type": "object", "properties": {}}),
             }],
-            max_tokens: 200,
+            max_tokens: 700,
+            ..Request::default()
         };
-        let first = model.complete(&request).await.unwrap();
-        assert_eq!(first.proposals[0].name, "ping");
+        let ask = |request: Request| async move {
+            http.ask(provider, model, &request)
+                .await
+                .map_err(|error| error.to_string())
+        };
+        let first = ask(request.clone()).await?;
+        let Some(proposal) = first.proposals.first().filter(|call| call.name == "ping") else {
+            return Err(format!("did not call the function: {}", first.text));
+        };
+        let id = proposal.id.clone();
         request
             .messages
-            .push(Message::Assistant(first.text, first.proposals.clone()));
+            .push(Message::Assistant(first.text, first.proposals));
         request.messages.push(Message::Result {
-            id: first.proposals[0].id.clone(),
+            id,
             text: "42 ms".into(),
         });
-        let second = model.complete(&request).await.unwrap();
-        println!(
-            "{} ({} + {} tokens)",
-            second.text, first.tokens, second.tokens
-        );
-        assert!(second.text.contains("42"));
+        let second = ask(request).await?;
+        if second.text.contains("42") {
+            Ok(second.text)
+        } else {
+            Err(format!("ignored the result: {}", second.text))
+        }
     }
 }

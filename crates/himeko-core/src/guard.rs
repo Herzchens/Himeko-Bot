@@ -336,6 +336,11 @@ const MODELS: &[&str] = &[
     "mô hình ngôn ngữ",
     "kimi",
     "moonshot",
+    "minimax",
+    "vireonix",
+    "kado",
+    "groq",
+    "grok",
 ];
 
 /// Himeko speaks about herself as Himeko. A sentence in which she claims to be

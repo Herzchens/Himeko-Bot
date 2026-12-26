@@ -201,7 +201,7 @@ pub fn plan(text: &str) -> Result<Plan, Error> {
     }
     let _ = writeln!(
         report,
-        "Retired and not taken over: the Gemini and Groq keys (V2 uses Cloudflare Workers AI)"
+        "Retired and not taken over: the Gemini and Groq keys (see intelligence.providers in config.example.yml)"
     );
 
     // JSON strings are YAML strings, so quoting is left to serde_json.

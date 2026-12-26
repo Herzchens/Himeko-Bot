@@ -37,13 +37,50 @@ speech:
 
 intelligence:
   enabled: false
-  # Cloudflare Workers AI. Use an account on the Workers Free plan: when its
-  # daily quota is used up, Himeko says so and nothing is charged.
-  account_id: ""
-  api_token: ""
-  # gateway: "name-of-an-ai-gateway"
-  model: "@cf/google/gemma-4-26b-a4b-it"
-  fallback_model: "@cf/zai-org/glm-4.7-flash"
+  # Services that may answer. Himeko picks one for each request by what it may
+  # be sent, what it can do, its health, speed, quality and remaining allowance.
+  # The order here means nothing. A service that asks for money is stopped.
+  #
+  # data lists all that may ever be sent there; if no service may get a request,
+  # it is not answered:
+  #   question   what somebody asks, with the names of person, server and channel
+  #   functions  results of the bot's own functions
+  #   others     messages of other people
+  #   knowledge  documents and instructions of the server
+  #   direct     private chats and private answers
+  # A server with its own instructions or documents needs a service with
+  # knowledge. Read the terms of a service before you allow more.
+  providers: {}
+
+  # providers:
+  #   cloudflare: # an account on the Workers Free plan
+  #     kind: cloudflare
+  #     account_id: "YOUR_ACCOUNT_ID"
+  #     api_key: "YOUR_KEY"
+  #     data: [question, functions, others, knowledge, direct]
+  #   vireonix: # needs no key; keeps what it gets and trains on it
+  #     kind: compatible
+  #     base_url: "https://vireonix.ai/v1"
+  #     models: [{id: auto, quality: 60}]
+  #     data: [question, functions]
+  #   kado: # paid for by offers, which are marked in the answer
+  #     kind: kado
+  #     api_key: "YOUR_KEY"
+  #     data: [question, functions]
+  #   freeai:
+  #     kind: compatible
+  #     base_url: "https://www.freeai.com/api/v1"
+  #     api_key: "YOUR_KEY"
+  #     models: [{id: "auto/coding:free", quality: 40}]
+  #     data: [question, functions]
+  #   freellmapi: # your own instance; it does not say who gets the request
+  #     kind: compatible
+  #     base_url: "http://localhost:3001/v1"
+  #     api_key: "YOUR_KEY"
+  #     models: [{id: auto, quality: 50}]
+  #     daily_requests: 500 # optional, for every kind
+  #     data: [question, functions]
+
   # Requests a day
   daily_per_user: 40
   daily_total: 300

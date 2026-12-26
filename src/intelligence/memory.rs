@@ -1,7 +1,9 @@
 //! What was just talked about, in memory only and for a short time.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use crate::config::Data;
 
 /// Who can see a conversation. Conversations with different audiences never
 /// mix, so nothing private shows up in public.
@@ -18,6 +20,8 @@ pub struct Exchange {
     pub name: String,
     pub question: String,
     pub answer: String,
+    /// What the answer may be based on.
+    pub data: BTreeSet<Data>,
     pub at: i64,
 }
 
@@ -157,6 +161,7 @@ mod tests {
             name: "A".into(),
             question: question.into(),
             answer: "ừ".into(),
+            data: BTreeSet::new(),
             at,
         }
     }

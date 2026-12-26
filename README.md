@@ -44,7 +44,9 @@ At first only the owner may use speech and AI. `/add` opens both for a person, `
 
 ### Conversation
 
-Conversations use [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/) with your own account and are off until you set `intelligence`. The Workers Free plan is enough: when its daily allowance is used up, Himeko says so and nothing is charged. No model is trained. Commands that control access, secrets or the bot itself are never offered to the model.
+Conversations are off until you set `intelligence` and at least one provider: [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/) on the Workers Free plan, [Kado](https://kado.so/docs), or any service with the chat completions interface of OpenAI, such as [Vireonix](https://vireonix.ai/docs), [FreeAI](https://www.freeai.com) or your own [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi). `config.example.yml` shows each of them.
+
+For every request Himeko first drops the providers that may not get the kind of information in it, and then picks by abilities, remaining allowance, health, speed and quality. If one fails, the next is asked. If none may get it, nothing is sent. A provider that asks for payment is stopped until the configuration changes. Himeko trains no model herself; whether a provider does is a matter of its terms. Commands that control access, secrets or the bot itself are never offered to the model.
 
 ### Voices
 
@@ -57,7 +59,7 @@ Both use unofficial interfaces of Google and Microsoft that may stop working at 
 
 ## Privacy
 
-Messages are not stored. Questions to Himeko, with the few messages they need, go to Cloudflare, once whoever asks has accepted the terms (`/privacy terms`); texts read aloud go to the speech provider. `/privacy` shows and deletes what is kept about you, and keeps your messages out of other people's questions.
+Messages are not stored. Questions to Himeko, with the few messages they need, go to the AI providers you configured, and only the kinds of information you allowed each of them, once whoever asks has accepted the terms (`/privacy terms`); texts read aloud go to the speech provider. `/privacy` shows and deletes what is kept about you, and keeps your messages out of other people's questions.
 
 ## Running it on a server
 

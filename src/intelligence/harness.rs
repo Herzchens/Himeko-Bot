@@ -3,6 +3,7 @@
 //! The model only ever proposes. What a name means, whether it may be used,
 //! and whether the arguments are valid is decided here and in the [`Toolbox`].
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use himeko_core::guard;
@@ -10,16 +11,17 @@ use serde_json::{Map, Value};
 
 use super::provider::{Function, Message, Model, ModelError, Proposal, Request};
 use super::terms::Accepted;
+use crate::config::Data;
 use crate::speech::session::Future_;
 
 /// What came of a proposal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// Information. `foreign` if other people wrote it.
+    /// Information, and of which kind unless it is about the bot itself.
     Data {
         source: String,
         text: String,
-        foreign: bool,
+        kind: Option<Data>,
     },
     /// Shown to the person, who has to confirm it.
     Asked,
@@ -67,6 +69,10 @@ pub struct Turn {
     pub key: String,
     /// Something in the context tried to take over already.
     pub untrusted: bool,
+    /// What all of the above contains.
+    pub data: BTreeSet<Data>,
+    /// Discord ID of who asks.
+    pub person: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -79,7 +85,7 @@ pub enum Ended {
 }
 
 /// Runs one turn for somebody who accepted the terms. The answer went through
-/// every check.
+/// every check. Also tells what it may be based on.
 pub async fn converse(
     _: Accepted,
     model: &dyn Model,
@@ -87,25 +93,38 @@ pub async fn converse(
     turn: Turn,
     identity: &str,
     secrets: &[&str],
-) -> Ended {
+) -> (Ended, BTreeSet<Data>) {
     let internal = turn.internal.clone();
-    match tokio::time::timeout(DEADLINE, rounds(model, tools, turn, secrets)).await {
+    let mut request = Request {
+        data: turn.data.clone(),
+        ..Request::default()
+    };
+    let turn = rounds(model, tools, turn, &mut request, secrets);
+    let ended = match tokio::time::timeout(DEADLINE, turn).await {
         Err(_) => Ended::TooLong,
         Ok(Ended::Answer(text)) => {
             if guard::leaks(&text, &internal) {
                 tracing::warn!("an answer repeated the internal instructions and was replaced");
-                return Ended::Answer(identity.to_owned());
+                Ended::Answer(identity.to_owned())
+            } else {
+                Ended::Answer(guard::keep_identity(
+                    &guard::redact(&text, secrets),
+                    identity,
+                ))
             }
-            Ended::Answer(guard::keep_identity(
-                &guard::redact(&text, secrets),
-                identity,
-            ))
         }
         Ok(ended) => ended,
-    }
+    };
+    (ended, request.data)
 }
 
-async fn rounds(model: &dyn Model, tools: &dyn Toolbox, turn: Turn, secrets: &[&str]) -> Ended {
+async fn rounds(
+    model: &dyn Model,
+    tools: &dyn Toolbox,
+    turn: Turn,
+    request: &mut Request,
+    secrets: &[&str],
+) -> Ended {
     let mut untrusted = turn.untrusted;
     let mut messages = vec![Message::System(format!(
         "{}\n\n{}",
@@ -113,10 +132,12 @@ async fn rounds(model: &dyn Model, tools: &dyn Toolbox, turn: Turn, secrets: &[&
     ))];
     messages.extend(turn.history);
     messages.push(Message::User(turn.question, turn.pictures));
-    let mut request = Request {
+    *request = Request {
         messages,
         functions: turn.functions,
         max_tokens: turn.max_tokens,
+        data: turn.data,
+        person: turn.person,
     };
     let mut wrong = 0;
     for round in 1..=ROUNDS {
@@ -131,7 +152,7 @@ async fn rounds(model: &dyn Model, tools: &dyn Toolbox, turn: Turn, secrets: &[&
         for message in &mut request.messages {
             clean(message, secrets);
         }
-        let completion = match model.complete(&request).await {
+        let completion = match model.complete(request).await {
             Ok(completion) => completion,
             Err(error) => return Ended::Failed(error),
         };
@@ -154,13 +175,10 @@ async fn rounds(model: &dyn Model, tools: &dyn Toolbox, turn: Turn, secrets: &[&
                 Outcome::Invalid("too many calls at once".into())
             };
             let text = match outcome {
-                Outcome::Data {
-                    source,
-                    text,
-                    foreign,
-                } => {
+                Outcome::Data { source, text, kind } => {
+                    request.data.extend(kind);
                     let text = shortened(&text, LONGEST_RESULT, secrets);
-                    if foreign && guard::is_takeover(&text) {
+                    if kind.is_some() && guard::is_takeover(&text) {
                         tracing::warn!(
                             source,
                             "a text tried to give instructions; changes are off for this turn"
@@ -276,7 +294,7 @@ async fn handle(
         return Outcome::Data {
             source: "functions".into(),
             text,
-            foreign: false,
+            kind: None,
         };
     }
     // Names it was not offered are not looked up at all.
@@ -353,7 +371,7 @@ mod tests {
             let data = |text: &str| Outcome::Data {
                 source: "chat".into(),
                 text: text.into(),
-                foreign: true,
+                kind: Some(Data::Others),
             };
             let outcome = match name {
                 "read" => data("tối nay 8h họp"),
@@ -438,8 +456,10 @@ mod tests {
             max_tokens: 100,
             key: "k7".into(),
             untrusted: false,
+            data: [Data::Question].into(),
+            person: 7,
         };
-        let ended = converse(
+        let (ended, data) = converse(
             Accepted::for_tests(),
             &script,
             &tools,
@@ -448,6 +468,10 @@ mod tests {
             &["hunter2hunter2"],
         )
         .await;
+        // What is sent with a request never becomes less within a turn.
+        if let Some(last) = script.asked.lock().unwrap().last() {
+            assert!(last.data.is_subset(&data) && last.person == 7);
+        }
         (ended, script, tools)
     }
 
@@ -476,6 +500,8 @@ mod tests {
             results(&asked[1]),
             ["<data-k7 source=\"chat\">\ntối nay 8h họp\n</data-k7>"]
         );
+        assert_eq!(asked[0].data, [Data::Question].into());
+        assert_eq!(asked[1].data, [Data::Question, Data::Others].into());
         assert_eq!(*tools.paid.lock().unwrap(), 2);
     }
 
