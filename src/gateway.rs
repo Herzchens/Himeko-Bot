@@ -7,7 +7,7 @@ use std::time::Duration;
 use himeko_core::policy::Actor;
 use himeko_core::settings::Locale;
 use serenity::all::{
-    ChannelId, Client, Command, CommandInteraction, ComponentInteraction,
+    ChannelId, ClientBuilder, Command, CommandInteraction, ComponentInteraction,
     ComponentInteractionDataKind, Context, CreateAutocompleteResponse, CreateInteractionResponse,
     CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage,
     EditInteractionResponse, EventHandler, GatewayIntents, Guild, GuildId, Interaction, Member,
@@ -15,6 +15,7 @@ use serenity::all::{
     ResumedEvent, User, UserId, VoiceState,
 };
 use serenity::async_trait;
+use serenity::http::Http;
 use songbird::SerenityInit as _;
 
 use crate::app::App;
@@ -736,7 +737,12 @@ pub fn edit(reply: Reply) -> EditInteractionResponse {
 
 /// Runs until the process is asked to stop or the connection fails for good.
 pub async fn run(app: Arc<App>) -> serenity::Result<()> {
-    let token = app.config.get().bot.token.clone();
+    let http = Http::new(app.config.get().bot.token.expose());
+    run_with(app, http).await
+}
+
+/// The same with another way to reach Discord, for tests.
+pub async fn run_with(app: Arc<App>, http: Http) -> serenity::Result<()> {
     let mut cache = serenity::cache::Settings::default();
     cache.max_messages = 0;
     let intents = GatewayIntents::GUILDS
@@ -746,7 +752,7 @@ pub async fn run(app: Arc<App>) -> serenity::Result<()> {
         | GatewayIntents::DIRECT_MESSAGES
         | GatewayIntents::MESSAGE_CONTENT;
     let songbird = songbird::Songbird::serenity();
-    let mut client = Client::builder(token.expose(), intents)
+    let mut client = ClientBuilder::new_with_http(http, intents)
         .cache_settings(cache)
         .event_handler(Handler {
             app: Arc::clone(&app),
