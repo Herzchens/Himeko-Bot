@@ -384,7 +384,12 @@ pub async fn press(
     let decision = app.policy.get().check(actor, &REQUEST);
     if parts[0] == "news" && !decision.is_allowed() {
         return Ok(Some(
-            Reply::text(crate::registry::explain(&decision, locale)).private(),
+            Reply::text(crate::registry::refusal(
+                &decision,
+                locale,
+                app.config.get().bot.owner_id,
+            ))
+            .private(),
         ));
     }
     if parts[0] == "news"

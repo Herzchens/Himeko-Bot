@@ -242,7 +242,8 @@ pub async fn allowed(spec: &Spec, call: &Call) -> Result<(), Failure> {
     }
     let decision = call.app.policy.get().check(&call.actor, &spec.request());
     if !decision.is_allowed() {
-        return Err(Failure::refuse(explain(&decision, call.locale)));
+        let owner = call.app.config.get().bot.owner_id;
+        return Err(Failure::refuse(refusal(&decision, call.locale, owner)));
     }
     if !call.settings().await?.is_enabled(spec.feature) {
         return Err(Failure::refuse(switched_off(call.locale)));
@@ -255,6 +256,38 @@ pub fn switched_off(locale: Locale) -> &'static str {
         "Máy chủ này đã tắt tính năng đó.",
         "This server has switched that feature off.",
     )
+}
+
+/// Why somebody may not, and whom they can ask.
+pub fn refusal(decision: &Decision, locale: Locale, owner: u64) -> String {
+    match decision {
+        Decision::NotWhitelisted(Scope::Bot) => locale
+            .pick(
+                "Tính năng này chưa mở cho bạn. Chỉ chủ bot <@{}> mở được, bạn nhắn họ nhé.",
+                "This is not open to you yet. Only the bot owner <@{}> can change that, so please ask them.",
+            )
+            .replace("{}", &owner.to_string()),
+        Decision::NotWhitelisted(Scope::Server(_)) => locale
+            .pick(
+                "Máy chủ này chỉ mở tính năng đó cho một số người. Bạn nhờ quản lý máy chủ cho phép nhé.",
+                "This server opens that to some people only. Please ask a server manager to allow you.",
+            )
+            .to_owned(),
+        Decision::Denied(rule) => {
+            let who = match rule.scope {
+                Scope::Bot => locale.pick("chủ bot", "the bot owner"),
+                Scope::Server(_) => locale.pick("quản lý máy chủ", "a server manager"),
+            };
+            format!(
+                "{} {}",
+                explain(decision, locale),
+                locale
+                    .pick("Người gỡ được: {}.", "Who can lift it: {}.")
+                    .replace("{}", who)
+            )
+        }
+        _ => explain(decision, locale).to_owned(),
+    }
 }
 
 pub fn explain(decision: &Decision, locale: Locale) -> &'static str {
@@ -307,7 +340,7 @@ pub fn ask(spec: &'static Spec, call: &Call) -> Reply {
         call.say("Bạn xác nhận chứ?", "Do you confirm this?"),
         spec.path,
         call.locale.pick(spec.vi, spec.en),
-        described(call),
+        described(spec, call),
     );
     // Whoever confirms has to see all of it.
     let long: Vec<String> = call
@@ -353,10 +386,49 @@ pub fn ask_quietly(spec: &'static Spec, call: &Call) -> Reply {
     ]))
 }
 
-fn described(call: &Call) -> String {
+fn described(spec: &Spec, call: &Call) -> String {
     let mut text = String::new();
+    let names_one = spec.options.iter().any(|option| option.name == "server_id");
+    if names_one
+        && !call.args.contains_key("server_id")
+        && let Some(server) = call.actor.server
+    {
+        let name = call
+            .context
+            .cache
+            .guild(server)
+            .map(|guild| guild.name.clone());
+        let name = name.unwrap_or_default().replace('`', "'");
+        let label = call.say("máy chủ này", "this server");
+        text.push_str(&format!("\n• {label}: `{name}`"));
+    }
     for (name, arg) in &call.args {
+        let option = spec.options.iter().find(|option| option.name == name);
+        let chosen = |value: &str| {
+            let (_, vi, en) = option?.choices.iter().find(|(name, ..)| *name == value)?;
+            Some(call.say(vi, en))
+        };
         let value = match arg {
+            Arg::Text(value) if chosen(value).is_some() => {
+                format!("**{}**", chosen(value).unwrap_or_default())
+            }
+            Arg::Text(value) if name == "server_id" => {
+                let server = value.trim().parse().ok().filter(|id| *id != 0);
+                let known = server.and_then(|id| {
+                    let guild = call.context.cache.guild(serenity::all::GuildId::new(id))?;
+                    Some(guild.name.replace('`', "'"))
+                });
+                format!(
+                    "`{}` ({})",
+                    crate::call::shorten(&value.replace('`', "'"), 30),
+                    known.map_or_else(
+                        || call
+                            .say("mình không ở trong máy chủ này", "I am not in this server")
+                            .to_owned(),
+                        |name| format!("`{name}`")
+                    )
+                )
+            }
             Arg::Text(value) => {
                 format!(
                     "`{}`",
@@ -364,14 +436,18 @@ fn described(call: &Call) -> String {
                 )
             }
             Arg::Integer(value) => value.to_string(),
-            Arg::Boolean(value) => value.to_string(),
+            Arg::Boolean(true) => call.say("có", "yes").to_owned(),
+            Arg::Boolean(false) => call.say("không", "no").to_owned(),
             Arg::User(id) => format!("<@{id}>"),
             Arg::Role(id) => format!("<@&{id}>"),
             Arg::Channel(id) => format!("<#{id}>"),
             Arg::Message(message) => message.link(),
             Arg::File(file) => format!("`{}`", file.filename.replace('`', "'")),
         };
-        text.push_str(&format!("\n• {name}: {value}"));
+        // The example after a colon helps only while typing.
+        let label = option.map_or(name.as_str(), |option| call.say(option.vi, option.en));
+        let label = label.split([':', '?', ';']).next().unwrap_or(label);
+        text.push_str(&format!("\n• {label}: {value}"));
     }
     text
 }

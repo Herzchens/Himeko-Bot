@@ -738,6 +738,21 @@ pub(super) async fn set_ban(call: &Call, features: &'static [Feature], banned: b
             "The bot owner cannot be banned.",
         )));
     }
+    if banned && user == call.context.cache.current_user().id.get() {
+        return Err(Failure::refuse(
+            call.say("Mình không tự cấm mình được.", "I cannot ban myself."),
+        ));
+    }
+    let owns = call.actor.server.is_some_and(|server| {
+        let guild = call.context.cache.guild(server);
+        guild.is_some_and(|guild| guild.owner_id.get() == user)
+    });
+    if banned && owns && !call.is_owner() {
+        return Err(Failure::refuse(call.say(
+            "Không cấm được chủ máy chủ.",
+            "The server owner cannot be banned.",
+        )));
+    }
     let scope = if everywhere {
         Scope::Bot
     } else {
@@ -766,25 +781,62 @@ pub(super) async fn set_ban(call: &Call, features: &'static [Feature], banned: b
             .speech
             .silence(if everywhere { None } else { call.actor.server }, user);
     }
-    let banned_everywhere = !everywhere
-        && call.app.policy.get().rules().iter().any(|rule| {
-            rule.scope == Scope::Bot
-                && rule.subject == Subject::User(user)
-                && rule.effect == Effect::Deny
-                && matches!(rule.target, Target::Feature(feature) if features.contains(&feature))
-        });
+    let speech = features.contains(&Feature::Speech);
+    let place = if everywhere {
+        call.say("ở mọi máy chủ", "in every server")
+    } else {
+        call.say("ở máy chủ này", "in this server")
+    };
+    let what = if speech {
+        call.say(
+            "Mình không đọc tin của họ và họ không dùng được giọng nói",
+            "I do not read their messages, and they cannot use speech",
+        )
+    } else {
+        call.say("Họ không dùng được AI", "They cannot use the AI")
+    };
+    let policy = call.app.policy.get();
+    let server = call.actor.server;
+    let left: Vec<Scope> = policy
+        .bans(server, user, features)
+        .map(|rule| rule.scope)
+        .collect();
     let text = match (banned, changed) {
-        (true, true) => call.say("đã bị cấm.", "is banned now."),
-        (true, false) => call.say("đã bị cấm từ trước rồi.", "was banned already."),
-        (false, true) => call.say(
-            "đã được gỡ cấm. Ở chế độ whitelist vẫn cần được cấp phép.",
-            "is no longer banned. In whitelist mode they still need to be allowed.",
-        ),
-        (false, false) if banned_everywhere => call.say(
-            "bị chủ bot cấm ở mọi nơi, chỉ chủ bot gỡ được.",
-            "is banned everywhere, which only the bot owner can undo.",
-        ),
-        (false, false) => call.say("không bị cấm.", "was not banned."),
+        (true, true) => format!("{} {what} {place}.", call.say("đã bị cấm.", "is banned now.")),
+        (true, false) => call
+            .say("đã bị cấm từ trước rồi.", "was banned already.")
+            .to_owned(),
+        (false, _) if left.contains(&Scope::Bot) => call
+            .say(
+                "vẫn bị chủ bot cấm ở mọi nơi. Chỉ chủ bot gỡ được, với `everywhere`.",
+                "is still banned everywhere by the bot owner, who alone can lift it, with `everywhere`.",
+            )
+            .to_owned(),
+        (false, _) if !left.is_empty() => call
+            .say(
+                "vẫn còn bị cấm riêng ở máy chủ này. Chạy lại lệnh này mà không có `everywhere`.",
+                "is still banned in this server. Run this again without `everywhere`.",
+            )
+            .to_owned(),
+        (false, true) => {
+            let closed = features.iter().any(|feature| {
+                server.is_some_and(|server| {
+                    policy.is_closed_by_owner(server, *feature)
+                        || policy.mode(Scope::Server(server), *feature) == himeko_core::policy::Mode::Whitelist
+                })
+            });
+            let mut text = call
+                .say("đã được gỡ cấm.", "is no longer banned.")
+                .to_owned();
+            if closed {
+                text.push_str(call.say(
+                    " Tính năng này đang chỉ mở cho người được cấp quyền, nên họ vẫn cần được cho phép.",
+                    " This is open only to people with access, so they still need to be allowed.",
+                ));
+            }
+            text
+        }
+        (false, false) => call.say("không bị cấm.", "was not banned.").to_owned(),
     };
     Ok(Reply::text(format!("<@{user}> {text}")))
 }

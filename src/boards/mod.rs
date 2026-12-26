@@ -497,9 +497,11 @@ async fn pressed<B: Board>(
     };
     let decision = app.policy.get().check(actor, &request);
     if !decision.is_allowed() {
-        return Ok(Pressed::Refused(
-            crate::registry::explain(&decision, locale).to_owned(),
-        ));
+        return Ok(Pressed::Refused(crate::registry::refusal(
+            &decision,
+            locale,
+            app.config.get().bot.owner_id,
+        )));
     }
     if let Some(server) = actor.server
         && !app.server(server).await?.is_enabled(B::FEATURE)

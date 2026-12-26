@@ -1,6 +1,6 @@
 //! Rules about who may use what.
 
-use himeko_core::policy::{Effect, Feature, Mode, Rule, Scope, Subject, Target};
+use himeko_core::policy::{Effect, Feature, Mode, Policy, Rule, Scope, Subject, Target};
 
 use super::{FEATURES, run};
 use crate::call::{Answer, Call, Failure, Reply};
@@ -125,8 +125,8 @@ pub const COMMANDS: &[Spec] = &[
     Spec::new(
         "access reset",
         Feature::Administration,
-        "Xóa mọi luật của máy chủ này",
-        "Remove every rule of this server",
+        "Xóa mọi luật ở đây, kể cả lệnh cấm, và mở lại mọi tính năng đang giới hạn",
+        "Remove every rule here, bans included, and reopen every restricted feature",
         run!(reset),
     )
     .managers()
@@ -208,7 +208,9 @@ fn rule(call: &Call, effect: Effect) -> Result<Rule, Failure> {
         (Some(user), None, None) => Subject::User(user),
         (None, Some(role), None) => Subject::Role(role),
         (None, None, Some(id)) => match id.trim().parse() {
-            Ok(id) if scope == Scope::Bot && id != 0 => Subject::Server(id),
+            Ok(id) if scope == Scope::Bot && (1..=i64::MAX as u64).contains(&id) => {
+                Subject::Server(id)
+            }
             _ => {
                 return refuse(
                     "Cả máy chủ chỉ dùng với phạm vi toàn bot và một ID đúng.",
@@ -285,6 +287,77 @@ fn shown(call: &Call, rule: &Rule) -> String {
     format!("{sign} {who} → {what}{place}")
 }
 
+/// Refuses a change after which whoever makes it, or the owner of the server,
+/// could no longer undo it.
+async fn keeps_managers(call: &Call, now: &Policy, then: &Policy) -> Result<(), Failure> {
+    let Some(server) = call.actor.server.filter(|_| !call.is_owner()) else {
+        return Ok(());
+    };
+    let mut managers = vec![call.actor.clone()];
+    let owner = call
+        .context
+        .cache
+        .guild(server)
+        .map(|guild| guild.owner_id.get());
+    if let Some(owner) = owner
+        && let Ok(member) = serenity::all::GuildId::new(server)
+            .member(&call.context, owner)
+            .await
+    {
+        managers.push(crate::gateway::actor_of(&call.context, &member));
+    }
+    let undo = himeko_core::policy::Request {
+        feature: Feature::Administration,
+        command: "access reset",
+        level: himeko_core::policy::Level::ServerManager,
+    };
+    let locked_out = managers
+        .iter()
+        .any(|one| now.check(one, &undo).is_allowed() && !then.check(one, &undo).is_allowed());
+    if locked_out {
+        return Err(Failure::refuse(call.say(
+            "Mình không làm vậy được: bạn hoặc chủ máy chủ sẽ mất luôn lệnh quản trị và không tự sửa lại được.",
+            "I will not do that: you or the server's owner would lose the commands for managers, with no way to undo it.",
+        )));
+    }
+    Ok(())
+}
+
+/// Says that a server's own rules have no effect while the bot owner keeps a
+/// feature closed.
+fn closed_by_owner(
+    call: &Call,
+    policy: &Policy,
+    server: u64,
+    features: &[Feature],
+) -> Option<String> {
+    let mut closed: Vec<String> = features
+        .iter()
+        .filter(|feature| policy.is_closed_by_owner(server, **feature))
+        .map(|feature| format!("`{}`", feature.name()))
+        .collect();
+    closed.sort();
+    closed.dedup();
+    (!closed.is_empty()).then(|| {
+        format!(
+            "⚠️ {} {}",
+            call.say(
+                "Chưa có tác dụng, vì chủ bot <@{}> đang đóng:",
+                "No effect yet, because the bot owner <@{}> keeps this closed:",
+            )
+            .replace("{}", &call.app.config.get().bot.owner_id.to_string()),
+            closed.join(", ")
+        )
+    })
+}
+
+fn mode_name(call: &Call, mode: Mode) -> &'static str {
+    MODES
+        .iter()
+        .find(|(name, ..)| *name == mode.name())
+        .map_or(mode.name(), |(_, vi, en)| call.locale.pick(vi, en))
+}
+
 async fn allow(call: &Call) -> Answer {
     add_rule(call, Effect::Allow).await
 }
@@ -295,8 +368,23 @@ async fn deny(call: &Call) -> Answer {
 
 async fn add_rule(call: &Call, effect: Effect) -> Answer {
     let rule = rule(call, effect)?;
-    let line = shown(call, &rule);
+    let mut line = shown(call, &rule);
     let _one_at_a_time = call.app.changing.lock().await;
+    let policy = call.app.policy.get();
+    keeps_managers(call, &policy, &policy.with_rule(rule.clone())).await?;
+    if let (Effect::Allow, Scope::Server(server)) = (effect, rule.scope) {
+        let features: Vec<Feature> = match &rule.target {
+            Target::Everything => Feature::ALL.to_vec(),
+            Target::Feature(feature) => vec![*feature],
+            Target::Command(path) => registry::all()
+                .filter(|spec| spec.path.starts_with(path.as_str()))
+                .map(|spec| spec.feature)
+                .collect(),
+        };
+        if let Some(closed) = closed_by_owner(call, &policy, server, &features) {
+            line.push_str(&format!("\n{closed}"));
+        }
+    }
     if !call.app.store.add_rule(rule).await? {
         return Ok(Reply::text(
             call.say("Luật này đã có rồi.", "That rule exists already."),
@@ -338,10 +426,15 @@ async fn list(call: &Call) -> Answer {
             format!(
                 "`{}`: {}",
                 feature.name(),
-                policy.mode(scope, *feature).name()
+                mode_name(call, policy.mode(scope, *feature))
             )
         })
         .collect();
+    let closed = match scope {
+        Scope::Server(server) => closed_by_owner(call, &policy, server, Feature::ALL),
+        Scope::Bot => None,
+    };
+    let closed = closed.map(|text| format!("\n{text}")).unwrap_or_default();
     let rules: Vec<String> = policy
         .rules()
         .iter()
@@ -353,7 +446,7 @@ async fn list(call: &Call) -> Answer {
     } else {
         rules.join("\n")
     };
-    let text = format!("{}\n\n{rules}", modes.join("\n"));
+    let text = format!("{}{closed}\n\n{rules}", modes.join("\n"));
     if text.chars().count() > 1900 {
         return Ok(Reply::text(call.say(
             "Danh sách dài nên mình gửi thành tệp.",
@@ -385,16 +478,29 @@ async fn check(call: &Call) -> Answer {
         };
         let decision = policy.check(&actor, &request);
         let on = settings.is_enabled(*feature);
+        let mut managers = false;
         let why = match &decision {
             himeko_core::policy::Decision::Denied(rule) => shown(call, rule),
             _ if !on => call
                 .say("máy chủ đã tắt", "switched off by this server")
                 .to_owned(),
+            // Its commands also need a permission.
+            _ if *feature == Feature::Administration
+                && !actor.manages_server
+                && !policy.is_owner(user) =>
+            {
+                managers = true;
+                call.say(
+                    "cần quyền Quản lý máy chủ",
+                    "needs the Manage Server permission",
+                )
+                .to_owned()
+            }
             other => registry::explain(other, call.locale).to_owned(),
         };
         lines.push(format!(
             "{} `{}` — {why}",
-            if decision.is_allowed() && on {
+            if decision.is_allowed() && on && !managers {
                 "✅"
             } else {
                 "⛔"
@@ -438,14 +544,38 @@ async fn mode(call: &Call) -> Answer {
         ));
     };
     let _one_at_a_time = call.app.changing.lock().await;
+    let policy = call.app.policy.get();
+    keeps_managers(call, &policy, &policy.with_mode(scope, feature, mode)).await?;
     call.app.store.set_mode(scope, feature, mode).await?;
     call.app.refresh_policy().await?;
-    Ok(Reply::text(format!(
-        "`{}`: **{}**. {}",
+    let mut text = format!(
+        "`{}`: **{}** ({}). {}",
         feature.name(),
-        mode.name(),
+        mode_name(call, mode),
+        match scope {
+            Scope::Bot => call.say("mọi máy chủ", "every server"),
+            Scope::Server(_) => call.say("máy chủ này", "this server"),
+        },
         call.say("Các luật cũ vẫn được giữ.", "Existing rules were kept.")
-    )))
+    );
+    if mode == Mode::Whitelist {
+        text.push_str(call.say(
+            " Cho phép từng người hoặc vai trò bằng `/access allow`.",
+            " Let people or roles in with `/access allow`.",
+        ));
+        if feature == Feature::Intelligence {
+            text.push_str(call.say(
+                "\n`/explain`, `/summarize` thuộc `assistance` nên vẫn theo luật riêng của phần đó.",
+                "\n`/explain` and `/summarize` belong to `assistance` and keep their own rules.",
+            ));
+        }
+    }
+    if let Scope::Server(server) = scope
+        && let Some(closed) = closed_by_owner(call, &policy, server, &[feature])
+    {
+        text.push_str(&format!("\n{closed}"));
+    }
+    Ok(Reply::text(text))
 }
 
 /// For the whole bot. In a server, `access` is only shown to its managers.
@@ -470,7 +600,7 @@ async fn mode_everywhere(call: &Call) -> Answer {
     Ok(Reply::text(format!(
         "{}: **{}**. {}",
         names.join(", "),
-        mode.name(),
+        mode_name(call, mode),
         call.say(
             "Áp dụng cho toàn bot. Các luật cũ vẫn được giữ.",
             "This holds for the whole bot. Existing rules were kept."
@@ -519,7 +649,22 @@ async fn add(call: &Call) -> Answer {
     } else {
         call.say("đã có quyền từ trước.", "had access already.")
     };
-    Ok(Reply::text(format!("<@{user}> {text}")))
+    let banned = call
+        .app
+        .policy
+        .get()
+        .bans(call.actor.server, user, &LEGACY)
+        .next()
+        .is_some();
+    let banned = if banned {
+        call.say(
+            "\n⚠️ Nhưng họ đang bị cấm nên vẫn chưa dùng được. Gỡ bằng `/unbantts` và `/unbanai`.",
+            "\n⚠️ But they are banned, so it has no effect yet. Lift it with `/unbantts` and `/unbanai`.",
+        )
+    } else {
+        ""
+    };
+    Ok(Reply::text(format!("<@{user}> {text}{banned}")))
 }
 
 async fn revoke(call: &Call) -> Answer {
@@ -538,5 +683,17 @@ async fn revoke(call: &Call) -> Answer {
     } else {
         call.say("vốn không có quyền.", "had no access.")
     };
-    Ok(Reply::text(format!("<@{user}> {text}")))
+    let policy = call.app.policy.get();
+    let open = LEGACY
+        .iter()
+        .any(|feature| policy.mode(Scope::Bot, *feature) == Mode::Blacklist);
+    let open = if open {
+        call.say(
+            "\n⚠️ Bot đang mở cho mọi người nên họ vẫn dùng được. Muốn chặn thì dùng `/bantts`, `/banai`.",
+            "\n⚠️ The bot is open to everybody, so they can still use it. To stop them, use `/bantts` and `/banai`.",
+        )
+    } else {
+        ""
+    };
+    Ok(Reply::text(format!("<@{user}> {text}{open}")))
 }

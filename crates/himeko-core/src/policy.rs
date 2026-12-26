@@ -167,6 +167,57 @@ impl Policy {
         self.owner != 0 && self.owner == user
     }
 
+    /// The same policy with one more rule, to see what it would do.
+    pub fn with_rule(&self, rule: Rule) -> Self {
+        let mut other = self.clone();
+        other.rules.push(rule);
+        other
+    }
+
+    pub fn with_mode(&self, scope: Scope, feature: Feature, mode: Mode) -> Self {
+        let mut other = self.clone();
+        other.modes.insert((scope, feature), mode);
+        other
+    }
+
+    /// Whether ordinary members of a server are kept out by the bot's owner,
+    /// whatever the server itself allows.
+    pub fn is_closed_by_owner(&self, server: u64, feature: Feature) -> bool {
+        let anybody = Actor {
+            server: Some(server),
+            roles: vec![server],
+            ..Actor::default()
+        };
+        let request = Request {
+            feature,
+            command: "",
+            level: Level::Everyone,
+        };
+        matches!(
+            self.check(&anybody, &request),
+            Decision::NotWhitelisted(Scope::Bot)
+        )
+    }
+
+    /// The denials that hold for one person by name.
+    pub fn bans<'a>(
+        &'a self,
+        server: Option<u64>,
+        user: u64,
+        features: &'a [Feature],
+    ) -> impl Iterator<Item = &'a Rule> {
+        self.rules.iter().filter(move |rule| {
+            rule.effect == Effect::Deny
+                && rule.subject == Subject::User(user)
+                && (rule.scope == Scope::Bot || server.map(Scope::Server) == Some(rule.scope))
+                && match &rule.target {
+                    Target::Everything => true,
+                    Target::Feature(feature) => features.contains(feature),
+                    Target::Command(_) => false,
+                }
+        })
+    }
+
     /// A server is open to its members unless it says otherwise.
     pub fn mode(&self, scope: Scope, feature: Feature) -> Mode {
         self.modes
@@ -474,5 +525,30 @@ mod tests {
             assert_eq!(Feature::from_name(feature.name()), Some(*feature));
         }
         assert_eq!(Mode::from_name("other"), None);
+    }
+
+    #[test]
+    fn what_the_owner_closed_and_who_is_still_banned() {
+        let ban = |scope, target| Rule {
+            scope,
+            subject: Subject::User(GUEST),
+            target,
+            effect: Effect::Deny,
+        };
+        let speech = Target::Feature(Feature::Speech);
+        let policy = Policy::new(OWNER, Vec::new(), BTreeMap::new());
+        assert!(policy.is_closed_by_owner(SERVER, Feature::Speech));
+        assert!(!policy.is_closed_by_owner(SERVER, Feature::Utilities));
+        let open = policy.with_mode(Scope::Bot, Feature::Speech, Mode::Blacklist);
+        assert!(!open.is_closed_by_owner(SERVER, Feature::Speech));
+        let banned = open
+            .with_rule(ban(Scope::Bot, speech.clone()))
+            .with_rule(ban(Scope::Server(SERVER + 1), speech))
+            .with_rule(ban(Scope::Server(SERVER), Target::Everything));
+        let count = |server, features| banned.bans(server, GUEST, features).count();
+        assert_eq!(count(Some(SERVER), &[Feature::Speech]), 2);
+        assert_eq!(count(Some(SERVER), &[Feature::Gaming]), 1);
+        assert_eq!(count(None, &[Feature::Speech]), 1);
+        assert_eq!(banned.bans(None, FRIEND, &[Feature::Speech]).count(), 0);
     }
 }
