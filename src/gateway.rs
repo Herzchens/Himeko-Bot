@@ -38,6 +38,7 @@ impl EventHandler for Handler {
     async fn ready(&self, context: Context, ready: Ready) {
         if !self.working.swap(true, Ordering::Relaxed) {
             tokio::spawn(boards::watch(Arc::clone(&self.app), context.clone()));
+            crate::bulletin::start(&self.app, context.clone());
         }
         match Command::set_global_commands(&context.http, registry::for_discord()).await {
             Ok(commands) => {
@@ -56,6 +57,12 @@ impl EventHandler for Handler {
     }
 
     async fn message(&self, context: Context, message: Message) {
+        if let Some(server) = message.guild_id.filter(|_| !message.author.bot) {
+            let (user, channel) = (message.author.id.get(), message.channel_id.get());
+            self.app
+                .bulletin
+                .saw(user, server.get(), channel, crate::app::now());
+        }
         self.learn_prefix(&message).await;
         let speak = self.app.speech.hear(&self.app, &context, &message);
         let answer = self.app.intelligence.hear(&self.app, &context, &message);
@@ -350,6 +357,14 @@ impl Handler {
             _ => Vec::new(),
         };
         let id = &click.data.custom_id;
+        match crate::bulletin::delivery::press(&self.app, &actor, locale, id).await {
+            Ok(None) => {}
+            Ok(Some(reply)) => return click.create_response(http, first(reply)).await,
+            Err(error) => {
+                let reply = first(failed(id, error, locale));
+                return click.create_response(http, reply).await;
+            }
+        }
         let response = match boards::press(&self.app, &actor, locale, id, values).await {
             Ok(None) => return Ok(()),
             Ok(Some(Pressed::Shows(reply))) => {

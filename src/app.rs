@@ -11,6 +11,7 @@ use himeko_core::text::dictionary::Dictionary;
 use himeko_store::Store;
 use serenity::all::{Cache, GuildId, ShardId, ShardManager};
 
+use crate::bulletin::Desk;
 use crate::config::Config;
 use crate::confirm::Confirmations;
 use crate::intelligence::Intelligence;
@@ -78,6 +79,7 @@ pub struct App {
     pub dictionary: Snapshot<Dictionary>,
     pub speech: Speech,
     pub intelligence: Intelligence,
+    pub bulletin: Desk,
     pub confirmations: Confirmations,
     /// Wakes whoever closes boards when their times change.
     pub boards: tokio::sync::Notify,
@@ -115,6 +117,7 @@ impl App {
         Ok(Self {
             speech,
             intelligence,
+            bulletin: Desk::default(),
             config,
             config_path,
             policy: Snapshot::new(policy),

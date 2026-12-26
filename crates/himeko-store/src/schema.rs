@@ -103,7 +103,7 @@ CREATE TABLE bulletin (
     published INTEGER,
     detected INTEGER NOT NULL,
     expires INTEGER,
-    UNIQUE (game, category, identity)
+    UNIQUE (game, identity)
 ) STRICT;
 CREATE INDEX bulletin_recent ON bulletin (game, detected);
 
@@ -128,7 +128,9 @@ CREATE TABLE outbox (
     due INTEGER NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     fingerprint TEXT NOT NULL,
+    queued INTEGER NOT NULL,
     sent INTEGER,
+    delivered INTEGER,
     done INTEGER NOT NULL DEFAULT 0,
     UNIQUE (bulletin, server, user)
 ) STRICT;

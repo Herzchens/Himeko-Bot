@@ -6,6 +6,7 @@
 mod access;
 mod activity;
 mod backup;
+mod bulletin;
 mod people;
 mod schema;
 mod words;
@@ -18,6 +19,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use tokio::sync::{mpsc, oneshot};
 
 pub use activity::{Activity, Kind, NewActivity};
+pub use bulletin::{ANY, Delivery, Due, Found, Known, News, Subscription, Times};
 pub use people::Usage;
 
 const QUEUE: usize = 64;

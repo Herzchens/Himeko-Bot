@@ -886,6 +886,7 @@ dependencies = [
  "himeko-store",
  "jiff",
  "msedge-tts",
+ "quick-xml",
  "rand 0.10.5",
  "reqwest",
  "rustls",
@@ -1825,6 +1826,15 @@ version = "1.0.107"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

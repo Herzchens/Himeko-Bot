@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod boards;
+pub mod bulletin;
 pub mod call;
 pub mod cli;
 pub mod commands;

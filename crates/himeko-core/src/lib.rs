@@ -1,6 +1,7 @@
 //! What Himeko decides, without Discord, network or storage.
 
 pub mod ballot;
+pub mod bulletin;
 pub mod flood;
 pub mod greeting;
 pub mod guard;

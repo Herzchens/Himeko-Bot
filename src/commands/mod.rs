@@ -5,6 +5,7 @@ mod ai;
 mod basic;
 mod community;
 mod gaming;
+mod news;
 mod operate;
 pub mod reception;
 mod server;
@@ -26,12 +27,15 @@ pub const ALL: &[&[Spec]] = &[
     tools::COMMANDS,
     community::COMMANDS,
     gaming::COMMANDS,
+    news::COMMANDS,
 ];
 
 /// Vietnamese and English description of a group of subcommands.
 pub fn group(root: &str) -> (&'static str, &'static str) {
     match root {
         "access" => ("Ai được dùng tính năng nào", "Who may use which feature"),
+        "bulletin" => ("Tin game cho máy chủ", "Game news for the server"),
+        "news" => ("Tin game và gift code", "Game news and gift codes"),
         "giveaway" => ("Giveaway", "Giveaways"),
         "maps" => ("Map của các game", "Maps of games"),
         "match" => ("Tổ chức trận đấu", "Organize matches"),

@@ -232,7 +232,7 @@ fn find_end(tag: &str, name: &str) -> Option<usize> {
     tag[at..].find('>').map(|end| at + end + 1)
 }
 
-fn entities(text: &str) -> String {
+pub fn entities(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('&') {
