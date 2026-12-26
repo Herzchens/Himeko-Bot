@@ -9,7 +9,7 @@ use himeko_core::policy::{Decision, Feature, Level, Request, Scope};
 use himeko_core::settings::Locale;
 use serenity::all::{
     ButtonStyle, CommandOptionType, CommandType, CreateActionRow, CreateButton, CreateCommand,
-    CreateCommandOption, InstallationContext, InteractionContext, Permissions,
+    CreateCommandOption, InstallationContext, InteractionContext,
 };
 
 use crate::app::App;
@@ -343,10 +343,10 @@ pub fn for_discord() -> Vec<CreateCommand> {
         }
         roots.push(spec.root());
         let below: Vec<&Spec> = all().filter(|other| other.root() == spec.root()).collect();
-        // Discord hides what a member cannot use only for whole commands.
-        let managers = below.iter().all(|spec| spec.level == Level::ServerManager);
         let everywhere = below.iter().any(|spec| spec.place == Place::Anywhere);
-        let mut command = if spec.path == spec.root() {
+        // Discord could hide what only managers may use, but would hide it from
+        // the bot owner too. Who may use it is checked with every call.
+        let command = if spec.path == spec.root() {
             CreateCommand::new(spec.path)
                 .description(spec.en)
                 .description_localized("vi", spec.vi)
@@ -367,9 +367,6 @@ pub fn for_discord() -> Vec<CreateCommand> {
                 },
             )
         };
-        if managers {
-            command = command.default_member_permissions(Permissions::MANAGE_GUILD);
-        }
         let mut contexts = vec![InteractionContext::Guild];
         if everywhere {
             contexts.push(InteractionContext::BotDm);
