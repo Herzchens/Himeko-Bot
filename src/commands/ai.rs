@@ -25,7 +25,11 @@ const MODES: &[Choice] = &[
         "Following the conversation",
     ),
     ("proactive", "Thỉnh thoảng gợi ý", "Occasional suggestions"),
-    ("natural", "Tham gia tự nhiên", "Natural participation"),
+    (
+        "natural",
+        "Trò chuyện như một thành viên",
+        "Chatting like a member",
+    ),
 ];
 const QUESTION: Opt = Opt::new("question", Kind::Text(2000), "Câu hỏi", "Question").required();
 const PICTURE: Opt = Opt::new(

@@ -49,6 +49,8 @@ intelligence:
   #   others     messages of other people
   #   knowledge  documents and instructions of the server
   #   direct     private chats and private answers
+  #   chatter    speaking up unasked in open channels, together with others. This
+  #              takes many requests: keep small allowances for questions
   # A server with its own instructions or documents needs a service with
   # knowledge. Read the terms of a service before you allow more.
   providers: {}
@@ -90,6 +92,9 @@ intelligence:
   # Days for which questions and answers of people who accepted the terms stay in
   # the database, to improve how Himeko answers. 0 keeps nothing.
   keep_conversations_days: 0
+  # How Himeko talks in servers with `/conversation mode natural`: tone, how far
+  # teasing may go, examples. Empty means the built-in way. /reload applies it.
+  chat_style: ""
   # Functions, groups or features the model never gets, whoever asks:
   # deny: [gaming, "poll create"]. With an allow list it gets nothing else.
   deny: []

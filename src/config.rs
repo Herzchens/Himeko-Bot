@@ -167,6 +167,8 @@ pub struct Intelligence {
     /// Days for which questions and answers stay in the database, to improve
     /// how they are answered. Nothing is kept if this is 0.
     pub keep_conversations_days: u16,
+    /// How she talks where she chats like a member. Empty means the built-in way.
+    pub chat_style: String,
     /// Functions, groups or features the model never gets, whoever asks.
     pub deny: BTreeSet<String>,
     /// If this is not empty, the model gets nothing else.
@@ -184,6 +186,7 @@ impl Default for Intelligence {
             daily_total: 300,
             reserve_percent: 50,
             keep_conversations_days: 0,
+            chat_style: String::new(),
             deny: BTreeSet::new(),
             allow: BTreeSet::new(),
             answers: BTreeMap::new(),
@@ -206,6 +209,9 @@ pub enum Data {
     Knowledge,
     /// Conversations that only one person sees.
     Direct,
+    /// Not information but an occasion: she speaks up unasked. It needs many
+    /// requests, so a small allowance can be kept for questions.
+    Chatter,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]

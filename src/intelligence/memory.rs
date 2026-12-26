@@ -34,9 +34,13 @@ pub struct Overheard {
 }
 
 const EXCHANGES: usize = 8;
-const OVERHEARD: usize = 12;
+const OVERHEARD: usize = 20;
 const LIFETIME: i64 = 1800;
 const PLACES: usize = 500;
+/// Seconds after which she speaks even if people keep writing.
+const IMPATIENCE: i64 = 20;
+/// Seconds after which an unfinished attempt to speak up no longer counts.
+const ATTEMPT: i64 = 90;
 
 #[derive(Default)]
 struct Place {
@@ -44,6 +48,13 @@ struct Place {
     overheard: VecDeque<Overheard>,
     interjected: Option<i64>,
     messages_since: u32,
+    silences: u32,
+    /// Counts what was overheard.
+    latest: u64,
+    /// The first message she has not reacted to.
+    waiting: Option<i64>,
+    /// She is about to speak up since then.
+    speaking: Option<i64>,
     touched: i64,
 }
 
@@ -92,14 +103,53 @@ impl Memory {
         })
     }
 
-    /// Only for channels where Himeko may speak up.
-    pub fn overhear(&self, channel: u64, heard: Overheard) {
+    /// Only for channels where Himeko may speak up. Returns the number of the
+    /// message, for `take_the_floor`.
+    pub fn overhear(&self, channel: u64, heard: Overheard) -> u64 {
         self.with(Audience::Channel(channel), heard.at, |place| {
             if place.overheard.len() >= OVERHEARD {
                 place.overheard.pop_front();
             }
+            place.waiting.get_or_insert(heard.at);
             place.overheard.push_back(heard);
             place.messages_since = place.messages_since.saturating_add(1);
+            place.latest += 1;
+            place.latest
+        })
+    }
+
+    /// Whether she may speak up now because of a message: people finished
+    /// writing, or do not stop, and she is not about to speak already.
+    pub fn take_the_floor(&self, channel: u64, message: u64, now: i64) -> bool {
+        self.with(Audience::Channel(channel), now, |place| {
+            let settled = place.latest == message;
+            let impatient = place.waiting.is_some_and(|since| now - since >= IMPATIENCE);
+            let free = place.speaking.is_none_or(|since| now - since >= ATTEMPT);
+            let may = place.waiting.is_some() && (settled || impatient) && free;
+            if may {
+                place.speaking = Some(now);
+                place.waiting = None;
+            }
+            may
+        })
+    }
+
+    /// What came of it, or of an answer in a channel where she may speak up.
+    pub fn spoke(&self, channel: u64, said: Option<Overheard>, now: i64) {
+        self.with(Audience::Channel(channel), now, |place| {
+            place.speaking = None;
+            place.interjected = Some(now);
+            place.messages_since = 0;
+            match said {
+                Some(said) => {
+                    place.silences = 0;
+                    if place.overheard.len() >= OVERHEARD {
+                        place.overheard.pop_front();
+                    }
+                    place.overheard.push_back(said);
+                }
+                None => place.silences = place.silences.saturating_add(1),
+            }
         });
     }
 
@@ -109,16 +159,10 @@ impl Memory {
         })
     }
 
-    pub fn interjected(&self, channel: u64, now: i64) {
-        self.with(Audience::Channel(channel), now, |place| {
-            place.interjected = Some(now);
-            place.messages_since = 0;
-        });
-    }
-
     /// Seconds since the last exchange with this person and since the last
-    /// time Himeko spoke up, and the messages since then.
-    pub fn since(&self, channel: u64, user: u64, now: i64) -> (Option<i64>, Option<i64>, u32) {
+    /// time Himeko spoke up, the messages since then, and how often in a row she
+    /// had nothing to say.
+    pub fn since(&self, channel: u64, user: u64, now: i64) -> (Option<i64>, Option<i64>, u32, u32) {
         self.with(Audience::Channel(channel), now, |place| {
             let exchange = place
                 .exchanges
@@ -130,6 +174,7 @@ impl Memory {
                 exchange,
                 place.interjected.map(|at| now - at),
                 place.messages_since,
+                place.silences,
             )
         })
     }
@@ -229,7 +274,7 @@ mod tests {
     fn the_time_since_the_last_words_is_known() {
         let memory = Memory::default();
         memory.remember(Audience::Channel(1), exchange(1, "a", 10));
-        memory.interjected(1, 20);
+        memory.spoke(1, None, 20);
         memory.overhear(
             1,
             Overheard {
@@ -239,7 +284,39 @@ mod tests {
                 at: 25,
             },
         );
-        assert_eq!(memory.since(1, 1, 30), (Some(20), Some(10), 1));
-        assert_eq!(memory.since(1, 2, 30), (None, Some(10), 1));
+        assert_eq!(memory.since(1, 1, 30), (Some(20), Some(10), 1, 1));
+        assert_eq!(memory.since(1, 2, 30), (None, Some(10), 1, 1));
+    }
+
+    #[test]
+    fn she_speaks_once_and_after_people_have_finished() {
+        let memory = Memory::default();
+        let hear = |at| {
+            memory.overhear(
+                1,
+                Overheard {
+                    user: 2,
+                    name: "B".into(),
+                    text: "x".into(),
+                    at,
+                },
+            )
+        };
+        let (first, second) = (hear(0), hear(2));
+        assert!(!memory.take_the_floor(1, first, 4), "somebody wrote on");
+        assert!(memory.take_the_floor(1, second, 6));
+        let third = hear(7);
+        assert!(!memory.take_the_floor(1, third, 11), "she is speaking");
+        memory.spoke(1, None, 12);
+        assert!(memory.take_the_floor(1, third, 13));
+        memory.spoke(1, None, 14);
+        assert!(!memory.take_the_floor(1, third, 15), "nothing new");
+        // People who never stop do not keep her out.
+        let fourth = hear(20);
+        hear(39);
+        assert!(memory.take_the_floor(1, fourth, 40));
+        // An attempt that got lost does not either.
+        let last = hear(41);
+        assert!(memory.take_the_floor(1, last, 40 + ATTEMPT));
     }
 }
