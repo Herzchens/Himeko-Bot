@@ -42,6 +42,23 @@ pub async fn report(app: &App, shard: ShardId) -> Result<String, himeko_store::E
         app.policy.get().rules().len(),
         app.dictionary.get().len()
     );
+    let speech = &app.speech;
+    let wait = speech.health.percentiles().map_or_else(
+        || "n/a".to_owned(),
+        |(middle, high)| format!("P50 {middle} ms, P95 {high} ms"),
+    );
+    let load = std::sync::atomic::Ordering::Relaxed;
+    let _ = writeln!(
+        text,
+        "Speech: {:?} · {} channel(s) · {} read, {} failed · first sound {wait}",
+        speech.synthesizer.provider(),
+        speech.rooms().len(),
+        speech.health.played.load(load),
+        speech.health.failed.load(load),
+    );
+    if let Some((at, error)) = speech.synthesizer.last_error() {
+        let _ = writeln!(text, "Last speech error <t:{at}:R>: {error}");
+    }
     let ai = &config.intelligence;
     let _ = writeln!(
         text,

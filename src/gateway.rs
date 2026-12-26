@@ -6,10 +6,11 @@ use std::time::Duration;
 use himeko_core::policy::Actor;
 use himeko_core::settings::Locale;
 use serenity::all::{
-    ChannelId, Client, Command, CommandInteraction, CommandType, ComponentInteraction, Context,
+    ChannelId, Client, Command, CommandInteraction, ComponentInteraction, Context,
     CreateAutocompleteResponse, CreateInteractionResponse, CreateInteractionResponseMessage,
-    EditInteractionResponse, EventHandler, GatewayIntents, GuildId, Interaction, Member,
-    Permissions, Ready, ResolvedOption, ResolvedValue, ResumedEvent, User,
+    EditInteractionResponse, EventHandler, GatewayIntents, GuildId, Interaction, Member, Message,
+    Permissions, Ready, ResolvedOption, ResolvedTarget, ResolvedValue, ResumedEvent, User,
+    VoiceState,
 };
 use serenity::async_trait;
 use songbird::SerenityInit as _;
@@ -45,11 +46,26 @@ impl EventHandler for Handler {
         tracing::info!("gateway session resumed");
     }
 
+    async fn message(&self, context: Context, message: Message) {
+        self.learn_prefix(&message).await;
+        if let Err(error) = self.app.speech.hear(&self.app, &context, &message).await {
+            tracing::warn!(%error, "cannot read a message aloud");
+        }
+    }
+
+    async fn voice_state_update(&self, context: Context, _: Option<VoiceState>, new: VoiceState) {
+        let me = context.cache.current_user().id;
+        if let Some(server) = new.guild_id.filter(|_| new.user_id == me) {
+            self.app
+                .speech
+                .moved(&context, server, new.channel_id)
+                .await;
+        }
+    }
+
     async fn interaction_create(&self, context: Context, interaction: Interaction) {
         let result = match interaction {
-            Interaction::Command(command) if command.data.kind == CommandType::ChatInput => {
-                self.command(context, &command).await
-            }
+            Interaction::Command(command) => self.command(context, &command).await,
             Interaction::Autocomplete(command) => self.complete(&context, &command).await,
             Interaction::Component(click) => self.click(context, &click).await,
             _ => Ok(()),
@@ -77,6 +93,22 @@ fn actor(user: &User, server: Option<GuildId>, member: Option<&Member>) -> Actor
 
 fn manages(permissions: Permissions) -> bool {
     permissions.intersects(Permissions::MANAGE_GUILD | Permissions::ADMINISTRATOR)
+}
+
+/// Whoever wrote a message.
+pub fn author(context: &Context, message: &Message) -> Actor {
+    let mut actor = actor(&message.author, message.guild_id, None);
+    if let Some((server, member)) = message.guild_id.zip(message.member.as_ref()) {
+        actor.roles = member.roles.iter().map(|role| role.get()).collect();
+        actor.manages_server = context.cache.guild(server).is_some_and(|guild| {
+            let everyone = std::iter::once(server.get()).chain(actor.roles.iter().copied());
+            guild.owner_id == message.author.id
+                || everyone
+                    .filter_map(|role| guild.roles.get(&role.into()))
+                    .any(|role| manages(role.permissions))
+        });
+    }
+    actor
 }
 
 /// For a member who did not send the event, from what the cache knows.
@@ -124,6 +156,28 @@ struct From<'a> {
 }
 
 impl Handler {
+    /// A bot's reply shows which prefix it listens to.
+    async fn learn_prefix(&self, message: &Message) {
+        let (Some(server), Some(asked)) = (message.guild_id, &message.referenced_message) else {
+            return;
+        };
+        if !message.author.bot || message.webhook_id.is_some() || asked.author.bot {
+            return;
+        }
+        let (server, bot) = (server.get(), message.author.id.get());
+        if let Some(prefix) = self.app.speech.answered(server, bot, asked) {
+            match self
+                .app
+                .store
+                .add_prefix(server, bot, prefix.clone(), true)
+                .await
+            {
+                Ok(_) => self.app.speech.know_prefix(server, prefix),
+                Err(error) => tracing::warn!(%error, "cannot remember a prefix"),
+            }
+        }
+    }
+
     async fn call(
         &self,
         context: Context,
@@ -150,7 +204,21 @@ impl Handler {
         context: Context,
         command: &CommandInteraction,
     ) -> serenity::Result<()> {
-        let (path, args) = parse(&command.data.name, command.data.options());
+        let (path, args) = match command.data.target() {
+            Some(ResolvedTarget::Message(message)) => {
+                let path = registry::find_menu(&command.data.name)
+                    .map(|spec| spec.path)
+                    .unwrap_or_default();
+                (
+                    path.to_owned(),
+                    Args::from([(
+                        "message".to_owned(),
+                        Arg::Message(Box::new(message.clone())),
+                    )]),
+                )
+            }
+            _ => parse(&command.data.name, command.data.options()),
+        };
         let http = Arc::clone(&context.http);
         let fallback = Locale::choose(None, None, &command.locale);
         let from = From {
@@ -384,19 +452,19 @@ pub async fn run(app: Arc<App>) -> serenity::Result<()> {
     let token = app.config.get().bot.token.clone();
     let mut cache = serenity::cache::Settings::default();
     cache.max_messages = 0;
-    cache.cache_users = false;
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_MEMBERS
         | GatewayIntents::GUILD_VOICE_STATES
         | GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::DIRECT_MESSAGES
         | GatewayIntents::MESSAGE_CONTENT;
+    let songbird = songbird::Songbird::serenity();
     let mut client = Client::builder(token.expose(), intents)
         .cache_settings(cache)
         .event_handler(Handler {
             app: Arc::clone(&app),
         })
-        .register_songbird()
+        .register_songbird_with(Arc::clone(&songbird))
         .await?;
     let shards = Arc::clone(&client.shard_manager);
     let _ = app.shards.set(Arc::clone(&shards));
@@ -406,7 +474,12 @@ pub async fn run(app: Arc<App>) -> serenity::Result<()> {
         tracing::info!("stopping");
         shards.shutdown_all().await;
     });
-    client.start_autosharded().await
+    let result = client.start_autosharded().await;
+    for (server, room) in app.speech.rooms() {
+        room.session.close();
+        let _ = songbird.remove(GuildId::new(server)).await;
+    }
+    result
 }
 
 /// Copies the database from time to time, for as long as the bot runs.

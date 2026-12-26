@@ -13,6 +13,8 @@ use serenity::all::{Cache, GuildId, ShardId, ShardManager};
 
 use crate::config::Config;
 use crate::confirm::Confirmations;
+use crate::speech::provider::Synthesizer;
+use crate::speech::rooms::Speech;
 
 /// A value that is replaced as a whole. Whoever holds the old one keeps it.
 #[derive(Debug, Default)]
@@ -73,6 +75,7 @@ pub struct App {
     pub store: Store,
     pub policy: Snapshot<Policy>,
     pub dictionary: Snapshot<Dictionary>,
+    pub speech: Speech,
     pub confirmations: Confirmations,
     pub web: reqwest::Client,
     pub started: Instant,
@@ -96,14 +99,22 @@ impl App {
             store.modes().await?,
         );
         let (dictionary, _) = Dictionary::new(store.words().await?);
+        let web = web_client();
+        let synthesizer = Synthesizer::new(web.clone(), Arc::clone(&config));
+        let speech = Speech::new(
+            synthesizer,
+            store.sanctions().await?,
+            store.prefixes().await?,
+        );
         Ok(Self {
+            speech,
             config,
             config_path,
             policy: Snapshot::new(policy),
             dictionary: Snapshot::new(dictionary),
             store,
             confirmations: Confirmations::default(),
-            web: web_client(),
+            web,
             started: Instant::now(),
             changing: tokio::sync::Mutex::new(()),
             shards: OnceLock::new(),

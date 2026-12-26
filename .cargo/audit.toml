@@ -1,5 +1,9 @@
 [advisories]
-ignore = []
+ignore = [
+    # chrono is unmaintained, with no known flaw. Only the pinned msedge-tts
+    # 0.4.0 uses it, to format the time of a request.
+    "RUSTSEC-2026-0543",
+]
 
 # Unsound, unmaintained and yanked crates fail the build too.
 [output]

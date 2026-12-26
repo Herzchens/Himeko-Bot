@@ -1,0 +1,803 @@
+//! The voice channels Himeko is in, and which messages are read there.
+
+use std::collections::{BTreeSet, HashMap};
+use std::io::Cursor;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+use himeko_core::flood::{Limits, Verdict, Watch};
+use himeko_core::policy::{Feature, Level, Request};
+use himeko_core::sanction::Record;
+use himeko_core::settings::{Attribution, Input, Locale, ServerSettings};
+use himeko_core::text::filter::{self, Attachment, Source};
+use himeko_core::text::language::Router;
+use himeko_core::{prefix, text};
+use serenity::all::{
+    ChannelId, Context, CreateAllowedMentions, CreateMessage, Guild, GuildId, Message, UserId,
+};
+use serenity::async_trait;
+use songbird::events::context_data::DisconnectReason;
+use songbird::input::RawAdapter;
+use songbird::model::CloseCode;
+use songbird::tracks::{Track, TrackHandle};
+use songbird::{CoreEvent, Event, EventContext, EventHandler, TrackEvent};
+use tokio::sync::oneshot;
+
+use super::audio::Pcm;
+use super::provider::{Error, Piece, Synthesizer};
+use super::session::{Future_, Health, Output, Playing, Said, Session, Voice};
+use crate::app::App;
+
+/// The longest message in any case, in characters.
+const SAFETY_LIMIT: usize = 4000;
+/// Requests for one message.
+const MOST_PIECES: usize = 48;
+
+pub const REQUEST: Request<'static> = Request {
+    feature: Feature::Speech,
+    command: "speak",
+    level: Level::Everyone,
+};
+
+#[derive(Clone)]
+pub struct Room {
+    pub session: Arc<Session>,
+    /// Who called Himeko in.
+    pub owner: u64,
+    pub channel: u64,
+    /// Where it was called from; news about the session go there.
+    pub text: u64,
+}
+
+pub struct Speech {
+    pub synthesizer: Arc<Synthesizer>,
+    pub health: Arc<Health>,
+    router: Arc<Router>,
+    rooms: Mutex<HashMap<u64, Room>>,
+    /// Joining and leaving one server happen one after another.
+    moving: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+    watches: Mutex<HashMap<(u64, u64), Watch>>,
+    sanctions: Mutex<HashMap<u64, Record>>,
+    prefixes: Mutex<HashMap<u64, BTreeSet<String>>>,
+    learner: Mutex<prefix::Learner>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Voice for Synthesizer {
+    fn speak<'a>(&'a self, piece: &'a Piece) -> Future_<'a, Result<Pcm, Error>> {
+        Box::pin(self.speak(piece))
+    }
+}
+
+struct Channel(Arc<tokio::sync::Mutex<songbird::Call>>);
+
+struct Sounding {
+    handle: TrackHandle,
+    ended: Option<oneshot::Receiver<()>>,
+}
+
+impl Drop for Sounding {
+    fn drop(&mut self) {
+        // It fails only if the sound has ended already.
+        let _ = self.handle.stop();
+    }
+}
+
+impl Playing for Sounding {
+    fn ended(&mut self) -> Future_<'_, ()> {
+        Box::pin(async {
+            if let Some(ended) = &mut self.ended {
+                let _ = ended.await;
+                self.ended = None;
+            }
+        })
+    }
+
+    fn pause(&self, paused: bool) {
+        let _ = if paused {
+            self.handle.pause()
+        } else {
+            self.handle.play()
+        };
+    }
+}
+
+struct Tell(Mutex<Option<oneshot::Sender<()>>>);
+
+#[async_trait]
+impl EventHandler for Tell {
+    async fn act(&self, _: &EventContext<'_>) -> Option<Event> {
+        if let Some(tell) = lock(&self.0).take() {
+            let _ = tell.send(());
+        }
+        Some(Event::Cancel)
+    }
+}
+
+impl Output for Channel {
+    fn play(&self, pcm: Pcm) -> Future_<'_, Result<Box<dyn Playing>, String>> {
+        Box::pin(async move {
+            let (tell, ended) = oneshot::channel();
+            let track = Track::new(RawAdapter::new(Cursor::new(pcm.bytes()), pcm.rate, 1).into());
+            let handle = self.0.lock().await.play(track);
+            // Sent when the track ends, and also when it cannot be played.
+            let tell = Arc::new(Tell(Mutex::new(Some(tell))));
+            handle
+                .add_event(Event::Track(TrackEvent::End), Shared(Arc::clone(&tell)))
+                .map_err(|e| e.to_string())?;
+            handle
+                .add_event(Event::Track(TrackEvent::Error), Shared(tell))
+                .map_err(|e| e.to_string())?;
+            Ok(Box::new(Sounding {
+                handle,
+                ended: Some(ended),
+            }) as Box<dyn Playing>)
+        })
+    }
+}
+
+struct Shared(Arc<Tell>);
+
+#[async_trait]
+impl EventHandler for Shared {
+    async fn act(&self, context: &EventContext<'_>) -> Option<Event> {
+        self.0.act(context).await
+    }
+}
+
+/// Follows one voice connection.
+struct ConnectionWatch {
+    app: Weak<App>,
+    context: Context,
+    server: GuildId,
+    session: Weak<Session>,
+}
+
+#[async_trait]
+impl EventHandler for ConnectionWatch {
+    async fn act(&self, context: &EventContext<'_>) -> Option<Event> {
+        let EventContext::DriverDisconnect(data) = context else {
+            return None;
+        };
+        // Being asked to leave is not a failure; the voice state covers it.
+        let expected = matches!(
+            data.reason,
+            None | Some(
+                DisconnectReason::Requested
+                    | DisconnectReason::AttemptDiscarded
+                    | DisconnectReason::WsClosed(Some(CloseCode::Disconnected))
+            )
+        );
+        if let (false, Some(app), Some(session)) =
+            (expected, self.app.upgrade(), self.session.upgrade())
+        {
+            tracing::warn!(server = %self.server, reason = ?data.reason, "voice connection lost");
+            tokio::spawn(rejoin(app, self.context.clone(), self.server, session));
+        }
+        None
+    }
+}
+
+/// Seconds before each attempt.
+const BACKOFF: [u64; 5] = [1, 3, 10, 30, 60];
+
+async fn rejoin(app: Arc<App>, context: Context, server: GuildId, session: Arc<Session>) {
+    let wanted = app
+        .server(server.get())
+        .await
+        .is_ok_and(|settings| settings.speech.rejoin);
+    let still = |app: &App| {
+        app.speech
+            .room(server.get())
+            .filter(|room| Arc::ptr_eq(&room.session, &session))
+    };
+    for wait in BACKOFF {
+        if !wanted {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        let _moving = app.speech.moving(server.get()).lock_owned().await;
+        let (Some(room), Some(songbird)) = (still(&app), songbird::get(&context).await) else {
+            return;
+        };
+        match songbird.join(server, ChannelId::new(room.channel)).await {
+            Ok(_) => {
+                tracing::info!(%server, "voice connection restored");
+                return;
+            }
+            Err(error) => tracing::warn!(%server, %error, "cannot return to the voice channel yet"),
+        }
+    }
+    if let Some(room) = still(&app) {
+        app.speech.leave(&context, server).await;
+        let locale = app
+            .server(server.get())
+            .await
+            .ok()
+            .and_then(|settings| settings.locale)
+            .unwrap_or_default();
+        let text = locale.pick(
+            "Mình bị mất kết nối thoại và không vào lại được. Gọi mình lại bằng `/join` nhé.",
+            "I lost the voice connection and could not return. Call me again with `/join`.",
+        );
+        tell(&context, room.text, text).await;
+    }
+}
+
+async fn tell(context: &Context, channel: u64, text: &str) {
+    let message = CreateMessage::new()
+        .content(text)
+        .allowed_mentions(CreateAllowedMentions::new());
+    if let Err(error) = ChannelId::new(channel)
+        .send_message(&context.http, message)
+        .await
+    {
+        tracing::debug!(%error, "cannot write to the text channel of a session");
+    }
+}
+
+/// Why a text is not read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unheard {
+    Nothing,
+    TooLong { characters: usize, limit: usize },
+    Full,
+    NoRoom,
+}
+
+impl Unheard {
+    pub fn text(&self, locale: Locale) -> String {
+        match self {
+            Self::Nothing => locale
+                .pick("Không có gì để đọc cả.", "There is nothing to read.")
+                .to_owned(),
+            Self::TooLong { characters, limit } => match locale {
+                Locale::Vi => {
+                    format!("Tin dài {characters} ký tự, quá giới hạn {limit} nên mình không đọc.")
+                }
+                Locale::En => format!(
+                    "The message has {characters} characters; the limit is {limit}, so I did not read it."
+                ),
+            },
+            Self::Full => locale
+                .pick("Hàng đợi đang đầy.", "The queue is full.")
+                .to_owned(),
+            Self::NoRoom => locale
+                .pick(
+                    "Mình chưa ở kênh thoại nào. Dùng `/join` nhé.",
+                    "I am not in a voice channel. Use `/join`.",
+                )
+                .to_owned(),
+        }
+    }
+}
+
+/// Something to be said by somebody.
+pub struct Request_<'a> {
+    pub server: Option<u64>,
+    pub user: u64,
+    pub name: &'a str,
+    pub order: u64,
+    pub text: String,
+    pub written: Instant,
+}
+
+impl Speech {
+    pub fn new(
+        synthesizer: Synthesizer,
+        sanctions: Vec<(u64, Record)>,
+        prefixes: Vec<(u64, u64, String)>,
+    ) -> Self {
+        let mut by_server: HashMap<u64, BTreeSet<String>> = HashMap::new();
+        for (server, _, prefix) in prefixes {
+            by_server.entry(server).or_default().insert(prefix);
+        }
+        Self {
+            synthesizer: Arc::new(synthesizer),
+            health: Arc::default(),
+            router: Arc::default(),
+            rooms: Mutex::default(),
+            moving: Mutex::default(),
+            watches: Mutex::default(),
+            sanctions: Mutex::new(sanctions.into_iter().collect()),
+            prefixes: Mutex::new(by_server),
+            learner: Mutex::default(),
+        }
+    }
+
+    pub fn room(&self, server: u64) -> Option<Room> {
+        lock(&self.rooms).get(&server).cloned()
+    }
+
+    pub fn rooms(&self) -> Vec<(u64, Room)> {
+        lock(&self.rooms)
+            .iter()
+            .map(|(server, room)| (*server, room.clone()))
+            .collect()
+    }
+
+    pub fn moving(&self, server: u64) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(lock(&self.moving).entry(server).or_default())
+    }
+
+    /// Joins or moves. A new session starts with an empty queue. Callers hold
+    /// the server's `moving` lock.
+    pub async fn join(
+        &self,
+        app: &Arc<App>,
+        context: &Context,
+        server: GuildId,
+        channel: ChannelId,
+        owner: u64,
+        text: u64,
+    ) -> Result<(), String> {
+        let songbird = songbird::get(context)
+            .await
+            .ok_or("songbird is not registered")?;
+        if let Some(old) = lock(&self.rooms).remove(&server.get()) {
+            old.session.close();
+        }
+        let call = match songbird.join(server, channel).await {
+            Ok(call) => call,
+            Err(error) => {
+                // A half-open call would block the next attempt.
+                let _ = songbird.remove(server).await;
+                return Err(error.to_string());
+            }
+        };
+        let session = Session::start(
+            Arc::clone(&self.synthesizer) as Arc<dyn Voice>,
+            Arc::new(Channel(Arc::clone(&call))),
+            Arc::clone(&self.health),
+        );
+        {
+            let mut call = call.lock().await;
+            // Himeko never listens.
+            if let Err(error) = call.deafen(true).await {
+                tracing::debug!(%error, "cannot deafen");
+            }
+            call.remove_all_global_events();
+            let watch = ConnectionWatch {
+                app: Arc::downgrade(app),
+                context: context.clone(),
+                server,
+                session: Arc::downgrade(&session),
+            };
+            call.add_global_event(CoreEvent::DriverDisconnect.into(), watch);
+        }
+        let room = Room {
+            session,
+            owner,
+            channel: channel.get(),
+            text,
+        };
+        lock(&self.rooms).insert(server.get(), room);
+        tracing::info!(%server, %channel, "joined a voice channel");
+        Ok(())
+    }
+
+    /// Whether there was a session.
+    pub async fn leave(&self, context: &Context, server: GuildId) -> bool {
+        let room = lock(&self.rooms).remove(&server.get());
+        if let Some(room) = &room {
+            room.session.close();
+        }
+        if let Some(songbird) = songbird::get(context).await
+            && songbird.get(server).is_some()
+            && let Err(error) = songbird.remove(server).await
+        {
+            tracing::warn!(%error, "cannot leave cleanly");
+        }
+        room.is_some()
+    }
+
+    /// Somebody moved Himeko, or took it out of the channel.
+    pub async fn moved(&self, context: &Context, server: GuildId, channel: Option<ChannelId>) {
+        match channel {
+            Some(channel) => {
+                if let Some(room) = lock(&self.rooms).get_mut(&server.get()) {
+                    room.channel = channel.get();
+                }
+            }
+            None => {
+                // Joining elsewhere also passes through here: only a session
+                // that is not being changed right now has really ended.
+                let Ok(_moving) = self.moving(server.get()).try_lock_owned() else {
+                    return;
+                };
+                if self.leave(context, server).await {
+                    tracing::info!(%server, "was taken out of the voice channel");
+                }
+            }
+        }
+    }
+
+    pub fn is_silenced(&self, user: u64) -> Option<i64> {
+        let record = *lock(&self.sanctions).get(&user)?;
+        record
+            .is_silenced(crate::app::now())
+            .then_some(record.until)
+    }
+
+    pub fn pardon(&self, user: u64) {
+        lock(&self.sanctions).remove(&user);
+    }
+
+    /// Takes back what somebody wrote, in every channel or in one server.
+    pub fn silence(&self, server: Option<u64>, user: u64) -> usize {
+        let rooms = self.rooms();
+        rooms
+            .iter()
+            .filter(|(id, _)| server.is_none_or(|server| server == *id))
+            .map(|(_, room)| room.session.silence(user))
+            .sum()
+    }
+
+    pub fn prefixes(&self, server: u64) -> Vec<String> {
+        lock(&self.prefixes)
+            .get(&server)
+            .map(|known| known.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn know_prefix(&self, server: u64, prefix: String) {
+        lock(&self.prefixes)
+            .entry(server)
+            .or_default()
+            .insert(prefix);
+    }
+
+    pub fn forget_prefix(&self, server: u64, prefix: &str) {
+        if let Some(known) = lock(&self.prefixes).get_mut(&server) {
+            known.remove(prefix);
+        }
+    }
+
+    /// A bot answered a message. Returns a prefix that became certain.
+    pub fn answered(&self, server: u64, bot: u64, message: &Message) -> Option<String> {
+        lock(&self.learner).answered(server, bot, message.id.get(), &message.content)
+    }
+
+    /// Languages, voices and requests for a text.
+    pub async fn pieces(
+        &self,
+        app: &App,
+        server: &ServerSettings,
+        user: u64,
+        text: String,
+    ) -> Result<Vec<Piece>, himeko_store::Error> {
+        let own = app.user(user).await?;
+        let gender = own
+            .gender
+            .or(server.speech.gender)
+            .unwrap_or(app.config.get().speech.default_gender);
+        let (router, dictionary) = (Arc::clone(&self.router), app.dictionary.get());
+        // Telling languages apart is pure work, a few milliseconds of it.
+        let segments = tokio::task::spawn_blocking(move || router.route(&text, &dictionary))
+            .await
+            .unwrap_or_default();
+        Ok(self.synthesizer.pieces(segments, gender, own.speed))
+    }
+
+    /// Checks the length of a text and prepares it.
+    pub async fn prepare(
+        &self,
+        app: &App,
+        server: &ServerSettings,
+        user: u64,
+        text: String,
+    ) -> Result<Result<Vec<Piece>, Unheard>, himeko_store::Error> {
+        let characters = text::graphemes(&text);
+        let limit = match server.speech.max_chars {
+            0 => SAFETY_LIMIT,
+            limit => SAFETY_LIMIT.min(limit as usize),
+        };
+        if characters > limit {
+            return Ok(Err(Unheard::TooLong { characters, limit }));
+        }
+        let pieces = self.pieces(app, server, user, text).await?;
+        Ok(match pieces.len() {
+            0 => Err(Unheard::Nothing),
+            count if count > MOST_PIECES => Err(Unheard::TooLong { characters, limit }),
+            _ => Ok(pieces),
+        })
+    }
+
+    pub async fn say(
+        &self,
+        app: &App,
+        request: Request_<'_>,
+    ) -> Result<Result<(), Unheard>, himeko_store::Error> {
+        let Some((server, room)) = request
+            .server
+            .and_then(|server| Some((server, self.room(server)?)))
+        else {
+            return Ok(Err(Unheard::NoRoom));
+        };
+        let settings = app.server(server).await?;
+        let preview = crate::call::shorten(&request.text, 60);
+        let pieces = match self
+            .prepare(app, &settings, request.user, request.text)
+            .await?
+        {
+            Ok(pieces) => pieces,
+            Err(unheard) => return Ok(Err(unheard)),
+        };
+        let speech = &settings.speech;
+        room.session.attribute(speech.attribution, speech.silence);
+        let name = if speech.attribution == Attribution::Disabled {
+            None
+        } else {
+            let locale = settings.locale.unwrap_or_default();
+            let name = filter::safe_name(request.name)
+                .unwrap_or_else(|| locale.pick("ai đó", "somebody").to_owned());
+            let sentence = format!("{name} {}", locale.pick("nói", "says"));
+            self.pieces(app, &settings, request.user, sentence)
+                .await?
+                .into_iter()
+                .reduce(|mut all, more| {
+                    all.text = format!("{} {}", all.text, more.text);
+                    all
+                })
+        };
+        let said = Said {
+            order: request.order,
+            user: request.user,
+            preview,
+            pieces,
+            name,
+            written: request.written,
+        };
+        Ok(room.session.say(said).map_err(|_| Unheard::Full))
+    }
+
+    /// Reads a message aloud if everything speaks for it.
+    pub async fn hear(
+        &self,
+        app: &App,
+        context: &Context,
+        message: &Message,
+    ) -> Result<(), crate::call::Failure> {
+        let written = Instant::now();
+        let Some(server) = message.guild_id else {
+            return Ok(());
+        };
+        let Some(room) = self.room(server.get()) else {
+            return Ok(());
+        };
+        if message.author.bot || message.webhook_id.is_some() || message.content.starts_with('/') {
+            return Ok(());
+        }
+        let settings = app.server(server.get()).await?;
+        let actor = crate::gateway::author(context, message);
+        if !settings.is_enabled(Feature::Speech)
+            || !app.policy.get().check(&actor, &REQUEST).is_allowed()
+            || self.is_silenced(actor.user).is_some()
+            || !is_read(context, &settings, &room, server, message.channel_id)
+        {
+            return Ok(());
+        }
+        let user = actor.user;
+        let locale = settings.locale.unwrap_or_default();
+        let known = self.prefixes(server.get());
+        let command = prefix::is_command(&message.content, known.iter().map(String::as_str));
+        if command && !settings.speech.announce_commands {
+            return Ok(());
+        }
+        let text = if command {
+            locale.pick("đã dùng một lệnh", "used a command").to_owned()
+        } else {
+            speakable(context, message)
+        };
+        if text.is_empty() {
+            return Ok(());
+        }
+        let verdict = {
+            let mut watches = lock(&self.watches);
+            let now = crate::app::now();
+            if watches.len() > 2000 {
+                watches.retain(|_, watch| !watch.is_stale(now));
+            }
+            watches.entry((server.get(), user)).or_default().hear(
+                now,
+                &message.content,
+                &text,
+                &Limits::default(),
+            )
+        };
+        match verdict {
+            Verdict::Fine => {}
+            Verdict::Warned => {
+                let warning = locale.pick(
+                    "Mình đang bỏ qua tin lặp lại quá nhiều. Tiếp tục thì mình sẽ tạm ngừng đọc cho bạn.",
+                    "I am skipping messages that repeat too much. If it goes on, I will stop reading yours for a while.",
+                );
+                tell(
+                    context,
+                    message.channel_id.get(),
+                    &format!("<@{user}> {warning}"),
+                )
+                .await;
+                return Ok(());
+            }
+            Verdict::Flooding => return self.punish(app, context, message, locale).await,
+        }
+        let name = message
+            .member
+            .as_ref()
+            .and_then(|member| member.nick.as_deref())
+            .unwrap_or_else(|| message.author.display_name());
+        let request = Request_ {
+            server: Some(server.get()),
+            user,
+            name,
+            order: message.id.get(),
+            text,
+            written,
+        };
+        match self.say(app, request).await? {
+            Ok(()) | Err(Unheard::Nothing | Unheard::NoRoom) => {}
+            Err(Unheard::Full) => {
+                tracing::info!(%server, "a message was dropped: the queue is full")
+            }
+            Err(too_long) => {
+                tell(
+                    context,
+                    message.channel_id.get(),
+                    &format!("<@{user}> {}", too_long.text(locale)),
+                )
+                .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn punish(
+        &self,
+        app: &App,
+        context: &Context,
+        message: &Message,
+        locale: Locale,
+    ) -> Result<(), crate::call::Failure> {
+        let user = message.author.id.get();
+        if app.policy.get().is_owner(user) {
+            return Ok(());
+        }
+        let clean = i64::from(app.config.get().speech.clean_days) * 86_400;
+        let record = app.store.offend(user, crate::app::now(), clean).await?;
+        lock(&self.sanctions).insert(user, record);
+        self.silence(None, user);
+        let text = locale.pick(
+            "spam nên mình ngừng đọc tin của bạn; mình sẽ đọc lại",
+            "was flooding, so I stopped reading their messages; I will start again",
+        );
+        tell(
+            context,
+            message.channel_id.get(),
+            &format!("<@{user}> {text} <t:{}:R>.", record.until),
+        )
+        .await;
+        Ok(())
+    }
+}
+
+/// The message as text, with names instead of mentions.
+pub fn speakable(context: &Context, message: &Message) -> String {
+    let users: Vec<(u64, String)> = message
+        .mentions
+        .iter()
+        .filter_map(|user| {
+            let nick = message.guild_id.and_then(|server| {
+                context
+                    .cache
+                    .guild(server)?
+                    .members
+                    .get(&user.id)
+                    .and_then(|member| member.nick.clone())
+            });
+            Some((
+                user.id.get(),
+                filter::safe_name(nick.as_deref().unwrap_or_else(|| user.display_name()))?,
+            ))
+        })
+        .collect();
+    let attachments: Vec<Attachment> = message
+        .attachments
+        .iter()
+        .map(|file| Attachment::classify(file.content_type.as_deref(), &file.filename))
+        .collect();
+    filter::speakable(&Source {
+        content: &message.content,
+        users: &users,
+        attachments: &attachments,
+        stickers: message.sticker_items.len(),
+    })
+}
+
+/// Whether the server wants messages of this channel to be read.
+fn is_read(
+    context: &Context,
+    settings: &ServerSettings,
+    room: &Room,
+    server: GuildId,
+    channel: ChannelId,
+) -> bool {
+    let Some(guild) = context.cache.guild(server) else {
+        return channel.get() == room.channel && settings.speech.input != Input::Manual;
+    };
+    // A thread belongs to its channel.
+    let parent = guild
+        .threads
+        .iter()
+        .find(|thread| thread.id == channel)
+        .and_then(|thread| thread.parent_id);
+    let own_chat = channel.get() == room.channel;
+    let linked = [Some(channel), parent]
+        .into_iter()
+        .flatten()
+        .any(|id| settings.speech.linked_channels.contains(&id.get()));
+    match settings.speech.input {
+        Input::Manual => false,
+        Input::VoiceChat => own_chat,
+        Input::Linked => linked,
+        Input::Combined => {
+            own_chat || linked || is_public_to_listeners(&guild, room, channel, parent)
+        }
+    }
+}
+
+/// Whether everybody who hears it could also read it. Private threads and
+/// listeners whose roles are unknown count against it.
+fn is_public_to_listeners(
+    guild: &Guild,
+    room: &Room,
+    channel: ChannelId,
+    parent: Option<ChannelId>,
+) -> bool {
+    let private = guild.threads.iter().any(|thread| {
+        thread.id == channel && thread.kind == serenity::all::ChannelType::PrivateThread
+    });
+    let Some(channel) = guild.channels.get(&parent.unwrap_or(channel)) else {
+        return false;
+    };
+    let everyone = |guild: &Guild| {
+        guild
+            .roles
+            .get(&serenity::all::RoleId::new(guild.id.get()))
+            .is_some_and(|role| {
+                let general = role.permissions;
+                let own = channel.permission_overwrites.iter().find(|overwrite| {
+                    overwrite.kind == serenity::all::PermissionOverwriteType::Role(role.id)
+                });
+                own.map_or(general, |own| (general & !own.deny) | own.allow)
+                    .view_channel()
+            })
+    };
+    !private
+        && listeners(guild, room.channel).into_iter().all(|user| {
+            guild.members.get(&user).map_or_else(
+                || everyone(guild),
+                |member| guild.user_permissions_in(channel, member).view_channel(),
+            )
+        })
+}
+
+/// People in a voice channel, without bots as far as they are known.
+pub fn listeners(guild: &Guild, channel: u64) -> Vec<UserId> {
+    guild
+        .voice_states
+        .values()
+        .filter(|state| state.channel_id.is_some_and(|id| id.get() == channel))
+        .filter(|state| {
+            let member = state
+                .member
+                .as_ref()
+                .or_else(|| guild.members.get(&state.user_id));
+            !member.is_some_and(|member| member.user.bot)
+        })
+        .map(|state| state.user_id)
+        .collect()
+}

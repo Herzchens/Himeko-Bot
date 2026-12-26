@@ -1,0 +1,1026 @@
+//! Speech: joining, controlling the queue, and how messages are read.
+
+use std::time::Instant;
+
+use himeko_core::policy::{Effect, Feature, Rule, Scope, Subject, Target};
+use himeko_core::settings::{Attribution, Gender, Input, Speed};
+use serenity::all::{ChannelId, GetMessages};
+
+use super::run;
+use crate::call::{Answer, Call, Failure, Reply};
+use crate::config::Provider;
+use crate::registry::{Choice, Kind, Opt, Spec};
+use crate::speech::audio;
+use crate::speech::rooms::{Request_, Room, Unheard, listeners, speakable};
+
+const GENDERS: &[Choice] = &[
+    ("female", "Nữ", "Female"),
+    ("male", "Nam", "Male"),
+    ("default", "Mặc định", "Default"),
+];
+const INPUTS: &[Choice] = &[
+    ("manual", "Chỉ khi được yêu cầu", "Only when asked"),
+    (
+        "voice_chat",
+        "Khung chat của kênh thoại",
+        "The voice channel's own chat",
+    ),
+    ("linked", "Các kênh đã liên kết", "Linked channels"),
+    (
+        "combined",
+        "Mọi kênh mà người nghe đều xem được",
+        "Any channel all listeners can read",
+    ),
+];
+const ATTRIBUTIONS: &[Choice] = &[
+    ("disabled", "Không đọc tên", "Never say names"),
+    ("always", "Luôn đọc tên", "Always say the name"),
+    ("on_change", "Khi đổi người nói", "When the speaker changes"),
+    (
+        "smart",
+        "Khi đổi người hoặc sau khi im lặng",
+        "On a change or after silence",
+    ),
+];
+pub(super) const USER: Opt = Opt::new("user", Kind::User, "Một người", "One person").required();
+const WORD: Opt = Opt::new("word", Kind::Text(100), "Từ viết tắt", "The abbreviation").required();
+const PREFIX: Opt = Opt::new(
+    "prefix",
+    Kind::Text(5),
+    "Ví dụ: ! hoặc h.",
+    "Such as: ! or h.",
+)
+.required();
+const CHANNEL: Opt = Opt::new("channel", Kind::Channel, "Kênh văn bản", "Text channel").required();
+
+const fn speech(
+    path: &'static str,
+    vi: &'static str,
+    en: &'static str,
+    run: for<'a> fn(&'a Call) -> crate::registry::Running<'a>,
+) -> Spec {
+    Spec::new(path, Feature::Speech, vi, en, run)
+        .in_server()
+        .changes()
+        .private()
+}
+
+const fn setting(
+    path: &'static str,
+    vi: &'static str,
+    en: &'static str,
+    run: for<'a> fn(&'a Call) -> crate::registry::Running<'a>,
+) -> Spec {
+    Spec::new(path, Feature::Administration, vi, en, run)
+        .managers()
+        .changes()
+        .private()
+}
+
+pub const COMMANDS: &[Spec] = &[
+    speech(
+        "join",
+        "Vào kênh thoại của bạn và đọc tin nhắn",
+        "Join your voice channel and read messages",
+        run!(join),
+    ),
+    speech(
+        "leave",
+        "Rời kênh thoại",
+        "Leave the voice channel",
+        run!(leave),
+    ),
+    speech(
+        "shutup",
+        "Im ngay: dừng và bỏ mọi tin đang chờ",
+        "Silence now: stop and drop everything waiting",
+        run!(hush),
+    )
+    .by_hand(),
+    speech("shut", "Như /shutup", "Same as /shutup", run!(hush)).by_hand(),
+    speech(
+        "skip",
+        "Bỏ qua tin đang đọc",
+        "Skip the message being read",
+        run!(skip),
+    ),
+    speech("pause", "Tạm dừng đọc", "Pause reading", run!(pause)),
+    speech("resume", "Đọc tiếp", "Continue reading", run!(resume)),
+    speech(
+        "clear",
+        "Bỏ các tin đang chờ, đọc nốt tin hiện tại",
+        "Drop what is waiting, finish the current message",
+        run!(clear),
+    ),
+    Spec::new(
+        "queue",
+        Feature::Speech,
+        "Xem các tin đang chờ đọc",
+        "See the messages waiting to be read",
+        run!(queue),
+    )
+    .in_server()
+    .private(),
+    speech(
+        "say",
+        "Đọc một đoạn văn bản trong kênh thoại",
+        "Read a text aloud in the voice channel",
+        run!(say),
+    )
+    .options(&[Opt::new("text", Kind::Text(2000), "Văn bản", "Text").required()]),
+    Spec::new(
+        "gender",
+        Feature::Speech,
+        "Chọn giọng nam hoặc nữ cho tin của bạn",
+        "Choose the voice for your messages",
+        run!(gender),
+    )
+    .options(&[Opt::new("voice", Kind::Text(8), "Giọng", "Voice")
+        .required()
+        .choices(GENDERS)])
+    .changes()
+    .private(),
+    Spec::new(
+        "speed",
+        Feature::Speech,
+        "Tốc độ đọc tin của bạn, 0.25 đến 2.00",
+        "How fast your messages are read, 0.25 to 2.00",
+        run!(speed),
+    )
+    .options(&[Opt::new(
+        "speed",
+        Kind::Text(6),
+        "Để trống để về 1.00",
+        "Leave empty for 1.00",
+    )])
+    .changes()
+    .private(),
+    Spec::new(
+        "readaloud",
+        Feature::Speech,
+        "Đọc thành tiếng",
+        "Read Aloud",
+        run!(read_aloud),
+    )
+    .options(&[Opt::new("message", Kind::Message, "Tin nhắn", "Message").required()])
+    .private()
+    .menu(),
+    setting(
+        "bantts",
+        "Cấm một người dùng giọng nói (TTS)",
+        "Ban somebody from speech (TTS)",
+        run!(ban),
+    )
+    .options(&[USER, EVERYWHERE]),
+    setting(
+        "unbantts",
+        "Gỡ cấm giọng nói cho một người",
+        "Lift a speech ban",
+        run!(unban),
+    )
+    .options(&[USER, EVERYWHERE]),
+    Spec::new(
+        "pardon",
+        Feature::Administration,
+        "Xóa lịch sử phạt spam giọng nói",
+        "Clear somebody's speech penalties",
+        run!(pardon),
+    )
+    .options(&[USER])
+    .owner()
+    .changes(),
+    Spec::new(
+        "vt add",
+        Feature::Administration,
+        "Thêm hoặc sửa cách đọc một từ",
+        "Add or change how a word is read",
+        run!(word_add),
+    )
+    .options(&[
+        WORD,
+        Opt::new("meaning", Kind::Text(300), "Đọc là", "Read as").required(),
+    ])
+    .owner()
+    .changes(),
+    Spec::new(
+        "vt remove",
+        Feature::Administration,
+        "Xóa một từ khỏi từ điển",
+        "Remove a word from the dictionary",
+        run!(word_remove),
+    )
+    .options(&[WORD])
+    .owner()
+    .changes(),
+    Spec::new(
+        "vt list",
+        Feature::Speech,
+        "Xem từ điển viết tắt",
+        "See the dictionary",
+        run!(word_list),
+    )
+    .private(),
+    setting(
+        "prefix add",
+        "Bỏ qua lệnh của bot khác có tiền tố này",
+        "Skip other bots' commands with this prefix",
+        run!(prefix_add),
+    )
+    .options(&[PREFIX]),
+    setting(
+        "prefix remove",
+        "Đọc lại tin có tiền tố này",
+        "Read messages with this prefix again",
+        run!(prefix_remove),
+    )
+    .options(&[PREFIX]),
+    Spec::new(
+        "prefix list",
+        Feature::Speech,
+        "Xem các tiền tố bị bỏ qua",
+        "See the skipped prefixes",
+        run!(prefix_list),
+    )
+    .in_server()
+    .private(),
+    setting(
+        "prefix scan",
+        "Tìm tiền tố từ tin gần đây trong kênh này",
+        "Find prefixes in recent messages here",
+        run!(prefix_scan),
+    ),
+    setting(
+        "speech input",
+        "Chọn kênh nào được đọc",
+        "Choose which channels are read",
+        run!(input),
+    )
+    .options(&[Opt::new("mode", Kind::Text(10), "Chế độ", "Mode")
+        .required()
+        .choices(INPUTS)]),
+    setting(
+        "speech link",
+        "Đọc cả tin trong một kênh văn bản",
+        "Also read a text channel",
+        run!(link),
+    )
+    .options(&[CHANNEL]),
+    setting(
+        "speech unlink",
+        "Thôi đọc một kênh văn bản",
+        "Stop reading a text channel",
+        run!(unlink),
+    )
+    .options(&[CHANNEL]),
+    setting(
+        "speech names",
+        "Khi nào đọc tên người viết",
+        "When to say who wrote a message",
+        run!(names),
+    )
+    .options(&[
+        Opt::new("mode", Kind::Text(10), "Chế độ", "Mode")
+            .required()
+            .choices(ATTRIBUTIONS),
+        Opt::new(
+            "silence",
+            Kind::Integer(0, 3600),
+            "Số giây im lặng cho chế độ thông minh",
+            "Seconds of silence for the smart mode",
+        ),
+    ]),
+    setting(
+        "speech limit",
+        "Độ dài tối đa của một tin, 0 là không giới hạn",
+        "Longest message in characters, 0 for no limit",
+        run!(limit),
+    )
+    .options(&[Opt::new(
+        "characters",
+        Kind::Integer(0, 4000),
+        "Số ký tự",
+        "Characters",
+    )
+    .required()]),
+    setting(
+        "speech voice",
+        "Giọng mặc định của máy chủ",
+        "This server's default voice",
+        run!(server_voice),
+    )
+    .options(&[Opt::new("voice", Kind::Text(8), "Giọng", "Voice")
+        .required()
+        .choices(GENDERS)]),
+    setting(
+        "speech commands",
+        "Đọc “đã dùng một lệnh” thay vì bỏ qua",
+        "Announce commands instead of skipping them",
+        run!(announce),
+    )
+    .options(&[Opt::new("announce", Kind::Boolean, "Đọc?", "Announce?").required()]),
+    setting(
+        "speech rejoin",
+        "Tự vào lại khi mất kết nối",
+        "Return after a lost connection",
+        run!(rejoin),
+    )
+    .options(&[Opt::new("enabled", Kind::Boolean, "Bật?", "On?").required()]),
+];
+
+pub(super) const EVERYWHERE: Opt = Opt::new(
+    "everywhere",
+    Kind::Boolean,
+    "Ở mọi máy chủ (chỉ chủ bot)",
+    "In every server (bot owner only)",
+);
+
+fn room(call: &Call) -> Result<Room, Failure> {
+    call.app
+        .speech
+        .room(call.server()?.get())
+        .ok_or_else(|| Failure::refuse(Unheard::NoRoom.text(call.locale)))
+}
+
+fn voice_channel(call: &Call) -> Result<Option<ChannelId>, Failure> {
+    let guild = call.context.cache.guild(call.server()?);
+    Ok(guild.and_then(|guild| guild.voice_states.get(&call.user_id())?.channel_id))
+}
+
+/// Who may control what others wrote: whoever called Himeko, server managers,
+/// the bot owner, and everybody who has to listen.
+fn may_control(call: &Call, room: &Room) -> Result<(), Failure> {
+    let listens = voice_channel(call)?.is_some_and(|channel| channel.get() == room.channel);
+    if listens || call.actor.user == room.owner || call.actor.manages_server || call.is_owner() {
+        return Ok(());
+    }
+    Err(Failure::refuse(call.say(
+        "Bạn cần ở trong kênh thoại với mình.",
+        "You need to be in the voice channel with me.",
+    )))
+}
+
+async fn join(call: &Call) -> Answer {
+    let server = call.server()?;
+    let channel = voice_channel(call)?.ok_or_else(|| {
+        Failure::refuse(call.say(
+            "Bạn vào kênh thoại trước nhé.",
+            "Please join a voice channel first.",
+        ))
+    })?;
+    let speech = &call.app.speech;
+    let _moving = speech.moving(server.get()).lock_owned().await;
+    if let Some(room) = speech.room(server.get()) {
+        if room.channel == channel.get() {
+            return Ok(Reply::text(
+                call.say("Mình đang ở đây rồi.", "I am here already."),
+            ));
+        }
+        let deserted = call
+            .context
+            .cache
+            .guild(server)
+            .is_some_and(|guild| listeners(&guild, room.channel).is_empty());
+        if room.owner != call.actor.user && !call.is_owner() && !deserted {
+            return Err(Failure::refuse(format!(
+                "{} <#{}>.",
+                call.say("Mình đang phục vụ người khác ở", "I am with others in"),
+                room.channel
+            )));
+        }
+    }
+    match speech
+        .join(
+            &call.app,
+            &call.context,
+            server,
+            channel,
+            call.actor.user,
+            call.channel.get(),
+        )
+        .await
+    {
+        Ok(()) => Ok(Reply::text(format!(
+            "{} <#{channel}>.",
+            call.say("Mình đã vào", "I joined")
+        ))),
+        Err(error) => {
+            tracing::warn!(%server, %channel, error, "cannot join");
+            Err(Failure::refuse(call.say(
+                "Mình không vào được kênh đó. Hãy kiểm tra quyền Kết nối và Nói của mình.",
+                "I cannot join that channel. Please check my Connect and Speak permissions.",
+            )))
+        }
+    }
+}
+
+async fn leave(call: &Call) -> Answer {
+    let server = call.server()?;
+    let speech = &call.app.speech;
+    let _moving = speech.moving(server.get()).lock_owned().await;
+    let room = room(call)?;
+    let owner_left = call.context.cache.guild(server).is_some_and(|guild| {
+        !listeners(&guild, room.channel)
+            .iter()
+            .any(|user| user.get() == room.owner)
+    });
+    let may = call.actor.user == room.owner || call.actor.manages_server || call.is_owner();
+    if !may && !(owner_left && may_control(call, &room).is_ok()) {
+        return Err(Failure::refuse(call.say(
+            "Chỉ người đã gọi mình vào, quản lý máy chủ hoặc chủ bot mới cho mình rời được.",
+            "Only whoever called me, a server manager or the bot owner can send me away.",
+        )));
+    }
+    speech.leave(&call.context, server).await;
+    Ok(Reply::text(call.say(
+        "Mình đi nhé, hẹn gặp lại.",
+        "Goodbye, see you soon.",
+    )))
+}
+
+async fn hush(call: &Call) -> Answer {
+    let room = room(call)?;
+    may_control(call, &room)?;
+    Ok(Reply::text(format!(
+        "{} ({})",
+        call.say("Mình im rồi.", "I am quiet now."),
+        room.session.hush()
+    )))
+}
+
+async fn skip(call: &Call) -> Answer {
+    let room = room(call)?;
+    let own = room
+        .session
+        .queue()
+        .0
+        .is_some_and(|(user, _)| user == call.actor.user);
+    if !own {
+        may_control(call, &room)?;
+    }
+    let text = match room.session.skip() {
+        Some(_) => call.say("Đã bỏ qua.", "Skipped."),
+        None => call.say("Mình đang không đọc gì.", "I am not reading anything."),
+    };
+    Ok(Reply::text(text))
+}
+
+async fn pause(call: &Call) -> Answer {
+    let room = room(call)?;
+    may_control(call, &room)?;
+    let changed = room.session.pause(true);
+    Ok(Reply::text(if changed {
+        call.say("Đã tạm dừng.", "Paused.")
+    } else {
+        call.say("Đang tạm dừng sẵn rồi.", "Already paused.")
+    }))
+}
+
+async fn resume(call: &Call) -> Answer {
+    let room = room(call)?;
+    may_control(call, &room)?;
+    let changed = room.session.pause(false);
+    Ok(Reply::text(if changed {
+        call.say("Mình đọc tiếp đây.", "Reading again.")
+    } else {
+        call.say("Mình có dừng đâu.", "I was not paused.")
+    }))
+}
+
+async fn clear(call: &Call) -> Answer {
+    let room = room(call)?;
+    may_control(call, &room)?;
+    Ok(Reply::text(format!(
+        "{} {}",
+        call.say("Số tin đã bỏ:", "Messages dropped:"),
+        room.session.clear()
+    )))
+}
+
+async fn queue(call: &Call) -> Answer {
+    let room = room(call)?;
+    let (current, waiting, paused) = room.session.queue();
+    if current.is_none() && waiting.is_empty() {
+        return Ok(Reply::text(
+            call.say("Hàng đợi trống.", "The queue is empty."),
+        ));
+    }
+    let clean = |text: &str| text.replace(['`', '\n'], " ");
+    let mut lines = Vec::new();
+    if let Some((user, text)) = current {
+        lines.push(format!(
+            "{} <@{user}> `{}`",
+            if paused { "⏸" } else { "▶" },
+            clean(&text)
+        ));
+    }
+    lines.extend(
+        waiting
+            .iter()
+            .take(15)
+            .enumerate()
+            .map(|(at, (user, text))| format!("{}. <@{user}> `{}`", at + 1, clean(text))),
+    );
+    if waiting.len() > 15 {
+        lines.push(format!("… +{}", waiting.len() - 15));
+    }
+    Ok(Reply::text(lines.join("\n")))
+}
+
+/// Penalties cover everything that is read for somebody.
+fn not_silenced(call: &Call) -> Result<(), Failure> {
+    match call.app.speech.is_silenced(call.actor.user) {
+        Some(until) => Err(Failure::refuse(format!(
+            "{} <t:{until}:R>.",
+            call.say(
+                "Mình đang tạm ngừng đọc cho bạn; hết hạn",
+                "I am not reading for you at the moment; this ends"
+            )
+        ))),
+        None => Ok(()),
+    }
+}
+
+async fn say(call: &Call) -> Answer {
+    not_silenced(call)?;
+    let text = call.text("text").unwrap_or_default();
+    speak(call, crate::speech::plain(text)).await
+}
+
+async fn speak(call: &Call, text: String) -> Answer {
+    let request = Request_ {
+        server: call.actor.server,
+        user: call.actor.user,
+        name: call.user.display_name(),
+        order: u64::MAX,
+        text,
+        written: Instant::now(),
+    };
+    match call.app.speech.say(&call.app, request).await? {
+        Ok(()) => Ok(Reply::text(call.say("Mình đọc đây.", "Reading it now."))),
+        Err(unheard) => Err(Failure::refuse(unheard.text(call.locale))),
+    }
+}
+
+/// In the voice channel for those who are in it, else as a file.
+async fn read_aloud(call: &Call) -> Answer {
+    not_silenced(call)?;
+    let message = call
+        .message("message")
+        .ok_or_else(|| Failure::Internal("read aloud without a message".into()))?;
+    let text = speakable(&call.context, &message);
+    let together = match (call.actor.server, voice_channel(call).ok().flatten()) {
+        (Some(server), Some(channel)) => call
+            .app
+            .speech
+            .room(server)
+            .is_some_and(|room| room.channel == channel.get()),
+        _ => false,
+    };
+    if together {
+        return speak(call, text).await;
+    }
+    let settings = call.settings().await?;
+    let pieces = match call
+        .app
+        .speech
+        .prepare(&call.app, &settings, call.actor.user, text)
+        .await?
+    {
+        Ok(pieces) => pieces,
+        Err(unheard) => return Err(Failure::refuse(unheard.text(call.locale))),
+    };
+    let mut parts = Vec::new();
+    for piece in &pieces {
+        match call.app.speech.synthesizer.speak(piece).await {
+            Ok(pcm) => parts.push(pcm),
+            Err(error) => {
+                tracing::warn!(%error, "cannot read a message aloud");
+                return Err(Failure::refuse(call.say(
+                    "Dịch vụ giọng nói đang không trả lời.",
+                    "The speech service does not answer right now.",
+                )));
+            }
+        }
+    }
+    let file = audio::wav(&parts).map_err(|error| Failure::Internal(error.to_string()))?;
+    if file.len() > 9 * 1024 * 1024 {
+        return Err(Failure::refuse(call.say(
+            "Bản đọc dài quá, Discord không nhận tệp lớn thế.",
+            "The recording is too long for a Discord file.",
+        )));
+    }
+    Ok(Reply::text("").file("read-aloud.wav", file))
+}
+
+fn chosen_gender(call: &Call) -> Option<Gender> {
+    match call.text("voice") {
+        Some("male") => Some(Gender::Male),
+        Some("female") => Some(Gender::Female),
+        _ => None,
+    }
+}
+
+fn gender_note(call: &Call) -> &'static str {
+    if call.app.speech.synthesizer.provider() == Provider::Gtts {
+        call.say(
+            "\nLưu ý: đang dùng gTTS, vốn chỉ có một giọng nên chưa đổi được ngay.",
+            "\nNote: gTTS is in use. It has one voice only, so this has no effect for now.",
+        )
+    } else {
+        ""
+    }
+}
+
+async fn gender(call: &Call) -> Answer {
+    let gender = chosen_gender(call);
+    call.app
+        .change_user(call.actor.user, move |user| user.gender = gender)
+        .await?;
+    Ok(Reply::text(format!(
+        "{}{}",
+        call.say("Đã lưu giọng của bạn.", "Your voice was saved."),
+        gender_note(call)
+    )))
+}
+
+async fn server_voice(call: &Call) -> Answer {
+    let gender = chosen_gender(call);
+    call.app
+        .change_server(call.server()?.get(), move |settings| {
+            settings.speech.gender = gender
+        })
+        .await?;
+    Ok(Reply::text(format!(
+        "{}{}",
+        call.say("Đã lưu giọng mặc định.", "The default voice was saved."),
+        gender_note(call)
+    )))
+}
+
+async fn speed(call: &Call) -> Answer {
+    let speed = match call.text("speed") {
+        None => Speed::default(),
+        Some(text) => Speed::parse(text).ok_or_else(|| {
+            Failure::refuse(call.say(
+                "Tốc độ phải từ 0.25 đến 2.00.",
+                "The speed has to be between 0.25 and 2.00.",
+            ))
+        })?,
+    };
+    call.app
+        .change_user(call.actor.user, move |user| user.speed = speed)
+        .await?;
+    Ok(Reply::text(format!(
+        "{} **{:.2}×**",
+        call.say("Tốc độ đọc của bạn:", "Your reading speed:"),
+        speed.factor()
+    )))
+}
+
+/// Bans or unbans somebody for some features, here or everywhere.
+pub(super) async fn set_ban(call: &Call, features: &'static [Feature], banned: bool) -> Answer {
+    let everywhere = call.boolean("everywhere").unwrap_or(false);
+    if everywhere && !call.is_owner() {
+        return Err(Failure::refuse(call.say(
+            "Chỉ chủ bot chặn được ở mọi máy chủ.",
+            "Only the bot owner can do that everywhere.",
+        )));
+    }
+    let user = call.user_arg("user").unwrap_or_default();
+    if banned && call.app.policy.get().is_owner(user) {
+        return Err(Failure::refuse(call.say(
+            "Không chặn được chủ bot.",
+            "The bot owner cannot be banned.",
+        )));
+    }
+    let scope = if everywhere {
+        Scope::Bot
+    } else {
+        Scope::Server(call.server()?.get())
+    };
+    let mut changed = false;
+    {
+        let _one_at_a_time = call.app.changing.lock().await;
+        for feature in features {
+            let rule = Rule {
+                scope,
+                subject: Subject::User(user),
+                target: Target::Feature(*feature),
+                effect: Effect::Deny,
+            };
+            changed |= if banned {
+                call.app.store.add_rule(rule).await?
+            } else {
+                call.app.store.remove_rule(rule).await?
+            };
+        }
+        call.app.refresh_policy().await?;
+    }
+    if banned && features.contains(&Feature::Speech) {
+        call.app
+            .speech
+            .silence(if everywhere { None } else { call.actor.server }, user);
+    }
+    let text = match (banned, changed) {
+        (true, true) => call.say("đã bị cấm.", "is banned now."),
+        (true, false) => call.say("đã bị cấm từ trước rồi.", "was banned already."),
+        (false, true) => call.say(
+            "đã được gỡ cấm. Ở chế độ whitelist vẫn cần được cấp phép.",
+            "is no longer banned. In whitelist mode they still need to be allowed.",
+        ),
+        (false, false) => call.say("không bị cấm.", "was not banned."),
+    };
+    Ok(Reply::text(format!("<@{user}> {text}")))
+}
+
+async fn ban(call: &Call) -> Answer {
+    set_ban(call, &[Feature::Speech], true).await
+}
+
+async fn unban(call: &Call) -> Answer {
+    set_ban(call, &[Feature::Speech], false).await
+}
+
+async fn pardon(call: &Call) -> Answer {
+    let user = call.user_arg("user").unwrap_or_default();
+    let removed = call.app.store.pardon(user).await?;
+    call.app.speech.pardon(user);
+    let text = if removed {
+        call.say("đã được xóa lịch sử phạt.", "has a clean record again.")
+    } else {
+        call.say("không có lịch sử phạt.", "has no penalties.")
+    };
+    Ok(Reply::text(format!("<@{user}> {text}")))
+}
+
+async fn word_add(call: &Call) -> Answer {
+    let (word, meaning) = (
+        call.text("word").unwrap_or_default().trim().to_owned(),
+        call.text("meaning").unwrap_or_default().trim().to_owned(),
+    );
+    if word.is_empty() || meaning.is_empty() {
+        return Err(Failure::refuse(call.say(
+            "Từ và cách đọc không được trống.",
+            "The word and its reading cannot be empty.",
+        )));
+    }
+    let _one_at_a_time = call.app.changing.lock().await;
+    let before = call
+        .app
+        .store
+        .set_word(word.clone(), meaning.clone())
+        .await?;
+    let count = call.app.refresh_dictionary().await?;
+    let before = before
+        .map(|old| {
+            format!(
+                " ({} `{}`)",
+                call.say("trước đây:", "before:"),
+                old.replace('`', "'")
+            )
+        })
+        .unwrap_or_default();
+    Ok(Reply::text(format!(
+        "`{}` → `{}`{before}. {} {count}",
+        word.replace('`', "'"),
+        meaning.replace('`', "'"),
+        call.say("Tổng số từ:", "Words in total:")
+    )))
+}
+
+async fn word_remove(call: &Call) -> Answer {
+    let word = call.text("word").unwrap_or_default().to_owned();
+    let _one_at_a_time = call.app.changing.lock().await;
+    let removed = call.app.store.remove_word(&word).await?;
+    call.app.refresh_dictionary().await?;
+    Ok(Reply::text(if removed {
+        call.say("Đã xóa.", "Removed.")
+    } else {
+        call.say(
+            "Từ điển không có từ đó.",
+            "The dictionary does not have that word.",
+        )
+    }))
+}
+
+async fn word_list(call: &Call) -> Answer {
+    let words = call.app.store.words().await?;
+    let text: String = words
+        .iter()
+        .map(|(word, meaning)| format!("{word} = {meaning}\n"))
+        .collect();
+    Ok(
+        Reply::text(format!("{} {}", call.say("Số từ:", "Words:"), words.len()))
+            .file("dictionary.txt", text),
+    )
+}
+
+async fn prefix_add(call: &Call) -> Answer {
+    let prefix = call
+        .text("prefix")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if prefix.is_empty()
+        || prefix.contains(char::is_whitespace)
+        || prefix.chars().all(char::is_alphabetic)
+    {
+        return Err(Failure::refuse(call.say(
+            "Tiền tố cần có ít nhất một ký hiệu, ví dụ `!`.",
+            "A prefix needs at least one sign, such as `!`.",
+        )));
+    }
+    let server = call.server()?.get();
+    let new = call
+        .app
+        .store
+        .add_prefix(server, 0, prefix.clone(), false)
+        .await?;
+    call.app.speech.know_prefix(server, prefix.clone());
+    Ok(Reply::text(format!(
+        "`{prefix}` {}",
+        if new {
+            call.say("sẽ được bỏ qua.", "will be skipped.")
+        } else {
+            call.say("đã có rồi.", "is known already.")
+        }
+    )))
+}
+
+async fn prefix_remove(call: &Call) -> Answer {
+    let prefix = call
+        .text("prefix")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let server = call.server()?.get();
+    let removed = call.app.store.remove_prefix(server, prefix.clone()).await?;
+    call.app.speech.forget_prefix(server, &prefix);
+    Ok(Reply::text(if removed {
+        call.say("Đã gỡ.", "Removed.")
+    } else {
+        call.say("Không có tiền tố đó.", "There is no such prefix.")
+    }))
+}
+
+async fn prefix_list(call: &Call) -> Answer {
+    let known = call.app.speech.prefixes(call.server()?.get());
+    if known.is_empty() {
+        return Ok(Reply::text(
+            call.say("Chưa có tiền tố nào.", "No prefixes yet."),
+        ));
+    }
+    Ok(Reply::text(
+        known
+            .iter()
+            .map(|prefix| format!("`{prefix}`"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    ))
+}
+
+async fn prefix_scan(call: &Call) -> Answer {
+    let server = call.server()?.get();
+    let messages = call
+        .channel
+        .messages(&call.context.http, GetMessages::new().limit(100))
+        .await?;
+    let mut learner = himeko_core::prefix::Learner::default();
+    let mut found = Vec::new();
+    for answer in messages.iter().filter(|message| message.author.bot) {
+        if let Some(asked) = answer
+            .referenced_message
+            .as_ref()
+            .filter(|asked| !asked.author.bot)
+            && let Some(prefix) = learner.answered(
+                server,
+                answer.author.id.get(),
+                asked.id.get(),
+                &asked.content,
+            )
+        {
+            call.app
+                .store
+                .add_prefix(server, answer.author.id.get(), prefix.clone(), true)
+                .await?;
+            call.app.speech.know_prefix(server, prefix.clone());
+            found.push(format!("`{prefix}`"));
+        }
+    }
+    let text = if found.is_empty() {
+        call.say(
+            "Không thấy tiền tố nào đủ chắc chắn.",
+            "No prefix is certain enough.",
+        )
+        .to_owned()
+    } else {
+        found.join(" ")
+    };
+    Ok(Reply::text(text))
+}
+
+async fn input(call: &Call) -> Answer {
+    let input = match call.text("mode") {
+        Some("manual") => Input::Manual,
+        Some("voice_chat") => Input::VoiceChat,
+        Some("linked") => Input::Linked,
+        _ => Input::Combined,
+    };
+    call.app
+        .change_server(call.server()?.get(), move |settings| {
+            settings.speech.input = input
+        })
+        .await?;
+    Ok(saved(call))
+}
+
+fn saved(call: &Call) -> Reply {
+    Reply::text(call.say("Đã lưu.", "Saved."))
+}
+
+async fn link(call: &Call) -> Answer {
+    let channel = call.channel_arg("channel").unwrap_or_default();
+    let settings = call
+        .app
+        .change_server(call.server()?.get(), move |settings| {
+            if settings.speech.linked_channels.len() < 50 {
+                settings.speech.linked_channels.insert(channel);
+            }
+        })
+        .await?;
+    if !settings.speech.linked_channels.contains(&channel) {
+        return Err(Failure::refuse(
+            call.say("Tối đa 50 kênh.", "At most 50 channels."),
+        ));
+    }
+    Ok(Reply::text(format!(
+        "{} <#{channel}>. {}",
+        call.say("Mình sẽ đọc", "I will read"),
+        call.say(
+            "Người nghe sẽ nghe được cả khi họ không xem được kênh đó.",
+            "Listeners will hear it even if they cannot see that channel."
+        )
+    )))
+}
+
+async fn unlink(call: &Call) -> Answer {
+    let channel = call.channel_arg("channel").unwrap_or_default();
+    call.app
+        .change_server(call.server()?.get(), move |settings| {
+            settings.speech.linked_channels.remove(&channel);
+        })
+        .await?;
+    Ok(saved(call))
+}
+
+async fn names(call: &Call) -> Answer {
+    let mode = match call.text("mode") {
+        Some("disabled") => Attribution::Disabled,
+        Some("always") => Attribution::Always,
+        Some("on_change") => Attribution::OnChange,
+        _ => Attribution::Smart,
+    };
+    let silence = call
+        .integer("silence")
+        .and_then(|seconds| u32::try_from(seconds).ok());
+    call.app
+        .change_server(call.server()?.get(), move |settings| {
+            settings.speech.attribution = mode;
+            settings.speech.silence = silence.unwrap_or(settings.speech.silence);
+        })
+        .await?;
+    Ok(saved(call))
+}
+
+async fn limit(call: &Call) -> Answer {
+    let limit = call
+        .integer("characters")
+        .and_then(|limit| u32::try_from(limit).ok())
+        .unwrap_or_default();
+    call.app
+        .change_server(call.server()?.get(), move |settings| {
+            settings.speech.max_chars = limit
+        })
+        .await?;
+    Ok(saved(call))
+}
+
+async fn announce(call: &Call) -> Answer {
+    let on = call.boolean("announce").unwrap_or_default();
+    call.app
+        .change_server(call.server()?.get(), move |settings| {
+            settings.speech.announce_commands = on
+        })
+        .await?;
+    Ok(saved(call))
+}
+
+async fn rejoin(call: &Call) -> Answer {
+    let on = call.boolean("enabled").unwrap_or(true);
+    call.app
+        .change_server(call.server()?.get(), move |settings| {
+            settings.speech.rejoin = on
+        })
+        .await?;
+    Ok(saved(call))
+}

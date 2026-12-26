@@ -4,9 +4,9 @@ mod access;
 mod basic;
 mod operate;
 mod server;
+mod voice;
 
 pub use basic::version;
-use serenity::all::CreateCommand;
 
 use crate::registry::{Choice, Spec};
 
@@ -15,21 +15,21 @@ pub const ALL: &[&[Spec]] = &[
     access::COMMANDS,
     server::COMMANDS,
     operate::COMMANDS,
+    voice::COMMANDS,
 ];
 
 /// Vietnamese and English description of a group of subcommands.
 pub fn group(root: &str) -> (&'static str, &'static str) {
     match root {
         "access" => ("Ai được dùng tính năng nào", "Who may use which feature"),
+        "prefix" => ("Lệnh của bot khác", "Commands of other bots"),
+        "speech" => ("Cách đọc tin nhắn", "How messages are read"),
+        "vt" => ("Từ điển viết tắt", "The dictionary"),
         "privacy" => ("Dữ liệu của bạn", "Your data"),
         "server" => ("Các máy chủ có Himeko", "The servers Himeko is in"),
         "settings" => ("Cài đặt của máy chủ", "Settings of this server"),
         _ => ("Nhóm lệnh", "A group of commands"),
     }
-}
-
-pub fn context_menus() -> Vec<CreateCommand> {
-    Vec::new()
 }
 
 /// The features, as choices.

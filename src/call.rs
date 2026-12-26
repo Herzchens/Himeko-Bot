@@ -7,7 +7,7 @@ use himeko_core::policy::Actor;
 use himeko_core::settings::{Locale, ServerSettings};
 use serenity::all::{
     Attachment, ChannelId, Context, CreateActionRow, CreateAllowedMentions, CreateAttachment,
-    CreateEmbed, GuildId, User, UserId,
+    CreateEmbed, GuildId, Message, User, UserId,
 };
 
 use crate::app::App;
@@ -21,6 +21,7 @@ pub enum Arg {
     Role(u64),
     Channel(u64),
     File(Box<Attachment>),
+    Message(Box<Message>),
 }
 
 pub type Args = BTreeMap<String, Arg>;
@@ -55,6 +56,7 @@ impl Call {
     argument!(role, Role, u64);
     argument!(channel_arg, Channel, u64);
     argument!(file, File, Box<Attachment>);
+    argument!(message, Message, Box<Message>);
 
     pub fn text(&self, name: &str) -> Option<&str> {
         match self.args.get(name)? {

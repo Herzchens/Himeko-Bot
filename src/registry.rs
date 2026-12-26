@@ -8,7 +8,7 @@ use std::pin::Pin;
 use himeko_core::policy::{Decision, Feature, Level, Request, Scope};
 use himeko_core::settings::Locale;
 use serenity::all::{
-    ButtonStyle, CommandOptionType, CreateActionRow, CreateButton, CreateCommand,
+    ButtonStyle, CommandOptionType, CommandType, CreateActionRow, CreateButton, CreateCommand,
     CreateCommandOption, InstallationContext, InteractionContext, Permissions,
 };
 
@@ -27,6 +27,8 @@ pub enum Kind {
     Role,
     Channel,
     File,
+    /// Chosen from the menu of a message.
+    Message,
 }
 
 /// Value, Vietnamese and English.
@@ -104,6 +106,8 @@ pub struct Spec {
     pub private: bool,
     /// Whether the model may be offered it.
     pub tool: bool,
+    /// Offered in the menu of messages, not as a slash command.
+    pub menu: bool,
     pub vi: &'static str,
     pub en: &'static str,
     pub options: &'static [Opt],
@@ -126,6 +130,7 @@ impl Spec {
             place: Place::Anywhere,
             private: false,
             tool: true,
+            menu: false,
             vi,
             en,
             options: &[],
@@ -170,6 +175,14 @@ impl Spec {
         self
     }
 
+    /// The texts are its names there.
+    #[must_use]
+    pub const fn menu(mut self) -> Self {
+        self.menu = true;
+        self.tool = false;
+        self
+    }
+
     /// For those who manage the server.
     #[must_use]
     pub const fn managers(mut self) -> Self {
@@ -206,6 +219,11 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
 
 pub fn find(path: &str) -> Option<&'static Spec> {
     all().find(|spec| spec.path == path)
+}
+
+/// The command behind an entry in the menu of messages.
+pub fn find_menu(name: &str) -> Option<&'static Spec> {
+    all().find(|spec| spec.menu && spec.en == name)
 }
 
 /// Checks everything that has to hold, and then runs the command.
@@ -307,6 +325,7 @@ fn described(call: &Call) -> String {
             Arg::User(id) => format!("<@{id}>"),
             Arg::Role(id) => format!("<@&{id}>"),
             Arg::Channel(id) => format!("<#{id}>"),
+            Arg::Message(message) => message.link(),
             Arg::File(file) => format!("`{}`", file.filename.replace('`', "'")),
         };
         text.push_str(&format!("\n• {name}: {value}"));
@@ -318,7 +337,7 @@ fn described(call: &Call) -> String {
 pub fn for_discord() -> Vec<CreateCommand> {
     let mut made: Vec<CreateCommand> = Vec::new();
     let mut roots: Vec<&str> = Vec::new();
-    for spec in all() {
+    for spec in all().filter(|spec| !spec.menu) {
         if roots.contains(&spec.root()) {
             continue;
         }
@@ -361,7 +380,13 @@ pub fn for_discord() -> Vec<CreateCommand> {
                 .integration_types(vec![InstallationContext::Guild]),
         );
     }
-    made.extend(commands::context_menus());
+    made.extend(all().filter(|spec| spec.menu).map(|spec| {
+        CreateCommand::new(spec.en)
+            .kind(CommandType::Message)
+            .name_localized("vi", spec.vi)
+            .contexts(vec![InteractionContext::Guild, InteractionContext::BotDm])
+            .integration_types(vec![InstallationContext::Guild])
+    }));
     made
 }
 
@@ -373,7 +398,7 @@ fn option(option: &Opt) -> CreateCommandOption {
         Kind::User => CommandOptionType::User,
         Kind::Role => CommandOptionType::Role,
         Kind::Channel => CommandOptionType::Channel,
-        Kind::File => CommandOptionType::Attachment,
+        Kind::File | Kind::Message => CommandOptionType::Attachment,
     };
     let mut made = CreateCommandOption::new(kind, option.name, option.en)
         .description_localized("vi", option.vi)
@@ -415,7 +440,8 @@ pub fn check(spec: &Spec, call: &Call) -> Result<(), String> {
             | (Kind::User, Arg::User(_))
             | (Kind::Role, Arg::Role(_))
             | (Kind::Channel, Arg::Channel(_))
-            | (Kind::File, Arg::File(_)) => true,
+            | (Kind::File, Arg::File(_))
+            | (Kind::Message, Arg::Message(_)) => true,
             _ => false,
         };
         if !fits {

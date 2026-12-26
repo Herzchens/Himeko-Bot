@@ -12,6 +12,7 @@ pub mod import;
 pub mod logging;
 pub mod registry;
 pub mod reload;
+pub mod speech;
 pub mod time;
 
 /// Several crates link TLS, so one backend is chosen before anything dials.
