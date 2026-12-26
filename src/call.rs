@@ -100,6 +100,8 @@ pub enum Failure {
     /// Said to the user as it is.
     #[error("{0}")]
     Refused(String),
+    #[error("the AI terms are not accepted yet")]
+    Terms,
     #[error("Discord: {0}")]
     Discord(Box<serenity::Error>),
     #[error("{0}")]
@@ -119,10 +121,28 @@ impl Failure {
         Self::Refused(why.into())
     }
 
+    /// Whether nothing is broken and the person only has to know why.
+    pub const fn is_refusal(&self) -> bool {
+        matches!(self, Self::Refused(_) | Self::Terms)
+    }
+
+    pub fn reply(&self, locale: Locale) -> Reply {
+        match self {
+            Self::Terms => crate::intelligence::terms::show(locale),
+            _ => Reply::text(self.text(locale)),
+        }
+    }
+
     /// What the user reads. The cause goes to the log only.
     pub fn text(&self, locale: Locale) -> String {
         match self {
             Self::Refused(why) => why.clone(),
+            Self::Terms => locale
+                .pick(
+                    "Bạn cần đồng ý điều khoản AI trước: `/privacy terms`.",
+                    "Please accept the AI terms first: `/privacy terms`.",
+                )
+                .to_owned(),
             Self::Discord(_) => locale
                 .pick(
                     "Discord từ chối thao tác này. Hãy kiểm tra quyền của mình trong kênh rồi thử lại nhé.",

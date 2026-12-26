@@ -7,6 +7,7 @@
 pub mod harness;
 pub mod memory;
 pub mod provider;
+pub mod terms;
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -26,6 +27,7 @@ use tokio::sync::Semaphore;
 use self::harness::{Ended, FIND, Outcome, Toolbox, Turn};
 use self::memory::{Audience, Exchange, Memory, Overheard};
 use self::provider::{Cloudflare, Function, Message, Model, ModelError};
+use self::terms::Accepted;
 use crate::app::{App, Snapshot, now};
 use crate::call::{Arg, Args, Call, Failure, Reply, shorten};
 use crate::config::Config;
@@ -156,7 +158,12 @@ impl Intelligence {
         {
             return Ok(Some(Reply::text(answer)));
         }
+        if !self.config.get().intelligence.enabled {
+            return Err(self.failed(call, &ModelError::Off));
+        }
         let user = call.actor.user;
+        let own = call.app.user(user).await?;
+        let accepted = Accepted::by(&own).ok_or(Failure::Terms)?;
         if !self
             .busy
             .lock()
@@ -177,7 +184,6 @@ impl Intelligence {
         };
 
         let settings = call.settings().await?;
-        let own = call.app.user(user).await?;
         let audience = if ask.private || call.actor.server.is_none() {
             Audience::Person(call.channel.get(), user)
         } else {
@@ -228,6 +234,7 @@ impl Intelligence {
         };
         let started = std::time::Instant::now();
         let ended = harness::converse(
+            accepted,
             self.model.as_ref(),
             &hands,
             turn,
@@ -274,15 +281,6 @@ impl Intelligence {
             reply.content.push_str(call.say(
                 "\n-# Mình đã bỏ phần trông giống mật khẩu hoặc khóa bí mật trước khi gửi cho AI. Nếu đó là thật, bạn nên đổi nó.",
                 "\n-# I took out what looked like a password or a secret key before asking the AI. If it was real, please change it.",
-            ));
-        }
-        if !own.informed {
-            call.app
-                .change_user(user, |user| user.informed = true)
-                .await?;
-            reply.content.push_str(call.say(
-                "\n-# Câu hỏi cho mình được một dịch vụ AI bên ngoài (Cloudflare) xử lý. Đừng gửi thông tin nhạy cảm nhé; xem thêm ở `/privacy view`.",
-                "\n-# An external AI service (Cloudflare) processes what you ask me. Please do not send anything sensitive; see `/privacy view`.",
             ));
         }
         Ok(Some(reply))
@@ -600,7 +598,7 @@ impl Intelligence {
             Ok(Some(reply)) => reply,
             Ok(None) => return Ok(()),
             Err(_) if unasked => return Ok(()),
-            Err(error @ Failure::Refused(_)) => Reply::text(error.text(locale)),
+            Err(error) if error.is_refusal() => error.reply(locale),
             Err(error) => {
                 message
                     .channel_id

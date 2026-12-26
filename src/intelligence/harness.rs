@@ -9,6 +9,7 @@ use himeko_core::guard;
 use serde_json::{Map, Value};
 
 use super::provider::{Function, Message, Model, ModelError, Proposal, Request};
+use super::terms::Accepted;
 use crate::speech::session::Future_;
 
 /// What came of a proposal.
@@ -77,8 +78,10 @@ pub enum Ended {
     TooLong,
 }
 
-/// Runs one turn. The answer went through every check.
+/// Runs one turn for somebody who accepted the terms. The answer went through
+/// every check.
 pub async fn converse(
+    _: Accepted,
     model: &dyn Model,
     tools: &dyn Toolbox,
     turn: Turn,
@@ -437,6 +440,7 @@ mod tests {
             untrusted: false,
         };
         let ended = converse(
+            Accepted::for_tests(),
             &script,
             &tools,
             turn,

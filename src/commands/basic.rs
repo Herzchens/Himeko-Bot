@@ -63,6 +63,15 @@ pub const COMMANDS: &[Spec] = &[
     .private()
     .by_hand(),
     Spec::new(
+        "privacy terms",
+        Feature::Utilities,
+        "Xem, đồng ý hoặc rút lại điều khoản dùng AI",
+        "Read, accept or withdraw from the AI terms",
+        run!(terms),
+    )
+    .private()
+    .by_hand(),
+    Spec::new(
         "privacy hide",
         Feature::Utilities,
         "Không đưa tin của bạn vào câu hỏi AI của người khác",
@@ -200,6 +209,17 @@ async fn view(call: &Call) -> Answer {
             "Messages are not stored. For a short while, in memory only, I remember what you just told me (`/forget` ends that) and, for 10 minutes, the channel you last wrote in, to send you game news there. I also keep your votes, game news subscriptions, access rules and speech penalties, if there are any. `/privacy delete` removes settings, usage, votes and personal subscriptions; access rules and penalties stay.",
         ),
     )))
+}
+
+async fn terms(call: &Call) -> Answer {
+    use crate::intelligence::terms::{Accepted, show};
+    let mut reply = show(call.locale);
+    reply.content = match Accepted::by(&*call.app.user(call.actor.user).await?) {
+        Some(_) => call.say("Bạn đã đồng ý.", "You have accepted these."),
+        None => call.say("Bạn chưa đồng ý.", "You have not accepted these."),
+    }
+    .to_owned();
+    Ok(reply)
 }
 
 async fn hide(call: &Call) -> Answer {

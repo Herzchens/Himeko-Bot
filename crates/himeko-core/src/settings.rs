@@ -346,8 +346,8 @@ pub struct UserSettings {
     pub private: bool,
     /// Personal game news go to direct messages only.
     pub news_in_dm: bool,
-    /// They saw how AI requests are processed.
-    pub informed: bool,
+    /// Version of the AI terms they accepted. Zero is none.
+    pub terms: u32,
 }
 
 #[cfg(test)]

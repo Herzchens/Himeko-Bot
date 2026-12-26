@@ -57,7 +57,7 @@ Both use unofficial interfaces of Google and Microsoft that may stop working at 
 
 ## Privacy
 
-Messages are not stored. Questions to Himeko, with the few messages they need, go to Cloudflare; texts read aloud go to the speech provider. `/privacy` shows and deletes what is kept about you, and keeps your messages out of other people's questions.
+Messages are not stored. Questions to Himeko, with the few messages they need, go to Cloudflare, once whoever asks has accepted the terms (`/privacy terms`); texts read aloud go to the speech provider. `/privacy` shows and deletes what is kept about you, and keeps your messages out of other people's questions.
 
 ## Running it on a server
 

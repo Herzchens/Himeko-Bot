@@ -115,6 +115,7 @@ This list is made from the command table by a test. Options in `[ ]` may be left
 | `/help` | The commands you can use | Everyone |
 | `/language language` | The language Himeko answers you in | Everyone |
 | `/privacy view` | See what Himeko stores about you | Everyone |
+| `/privacy terms` | Read, accept or withdraw from the AI terms | Everyone |
 | `/privacy hide hide` | Keep your messages out of other people's AI questions | Everyone |
 | `/privacy delete` | Delete what Himeko stores about you | Everyone |
 | `/time now [zones]` | The time here and elsewhere | Everyone |

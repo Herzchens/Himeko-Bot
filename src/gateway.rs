@@ -384,6 +384,14 @@ impl Handler {
             _ => Vec::new(),
         };
         let id = &click.data.custom_id;
+        match crate::intelligence::terms::press(&self.app, actor.user, locale, id).await {
+            Ok(None) => {}
+            Ok(Some(reply)) => return click.create_response(http, first(reply)).await,
+            Err(error) => {
+                let reply = first(failed(id, error, locale));
+                return click.create_response(http, reply).await;
+            }
+        }
         match crate::bulletin::delivery::press(&self.app, &actor, locale, id).await {
             Ok(None) => {}
             Ok(Some(reply)) => return click.create_response(http, first(reply)).await,
@@ -519,10 +527,10 @@ async fn answer(spec: &'static Spec, call: &Call) -> Reply {
 }
 
 fn failed(path: &str, error: Failure, locale: Locale) -> Reply {
-    if !matches!(error, Failure::Refused(_)) {
+    if !error.is_refusal() {
         tracing::error!(command = path, %error, "a command failed");
     }
-    Reply::text(error.text(locale)).private()
+    error.reply(locale).private()
 }
 
 /// The path of the subcommand that was used and its arguments.
