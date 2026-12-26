@@ -138,6 +138,7 @@ pub async fn press(
             let accepted = app.user(user).await?.terms != 0;
             app.change_user(user, |user| user.terms = 0).await?;
             app.intelligence.memory.forget_user(user);
+            app.store.forget_conversations(user).await?;
             if accepted {
                 locale.pick(
                     "Mình đã rút lại đồng ý và quên những gì bạn vừa kể. Đổi ý thì dùng `/privacy terms` nhé. Những điều bạn dặn mình nhớ vẫn còn, xóa bằng `/memory clear`.",

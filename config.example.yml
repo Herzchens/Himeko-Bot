@@ -87,6 +87,9 @@ intelligence:
   daily_total: 300
   # Percent of the total kept for direct questions
   reserve_percent: 50
+  # Days for which questions and answers of people who accepted the terms stay in
+  # the database, to improve how Himeko answers. 0 keeps nothing.
+  keep_conversations_days: 0
   # Functions, groups or features the model never gets, whoever asks:
   # deny: [gaming, "poll create"]. With an allow list it gets nothing else.
   deny: []

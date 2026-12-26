@@ -164,6 +164,9 @@ pub struct Intelligence {
     pub daily_total: u32,
     /// Part of the daily total that only direct questions may use, in percent.
     pub reserve_percent: u8,
+    /// Days for which questions and answers stay in the database, to improve
+    /// how they are answered. Nothing is kept if this is 0.
+    pub keep_conversations_days: u16,
     /// Functions, groups or features the model never gets, whoever asks.
     pub deny: BTreeSet<String>,
     /// If this is not empty, the model gets nothing else.
@@ -180,6 +183,7 @@ impl Default for Intelligence {
             daily_per_user: 40,
             daily_total: 300,
             reserve_percent: 50,
+            keep_conversations_days: 0,
             deny: BTreeSet::new(),
             allow: BTreeSet::new(),
             answers: BTreeMap::new(),

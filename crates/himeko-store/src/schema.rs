@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::{Error, Result};
 
 /// Only ever appended to: a released step is never edited.
-pub(crate) const MIGRATIONS: &[&str] = &[V1, V2];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3];
 
 /// Server 0 stands for the bot owner's own, global scope.
 const V1: &str = "
@@ -149,6 +149,20 @@ CREATE TABLE memory (
     at INTEGER NOT NULL,
     UNIQUE (user, body)
 ) STRICT;
+";
+
+/// Questions and answers, kept for a while to see what goes wrong.
+const V3: &str = "
+CREATE TABLE conversation (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    user INTEGER NOT NULL,
+    question TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    outcome TEXT NOT NULL
+) STRICT;
+CREATE INDEX conversation_at ON conversation (at);
+CREATE INDEX conversation_user ON conversation (user);
 ";
 
 /// A database written by a newer version is refused before it is touched.

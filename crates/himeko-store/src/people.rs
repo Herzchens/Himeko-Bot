@@ -8,6 +8,17 @@ use serde::de::DeserializeOwned;
 
 use crate::{Result, Store};
 
+/// What somebody asked and what came of it.
+#[derive(Debug, Clone)]
+pub struct Conversation {
+    pub at: i64,
+    pub user: u64,
+    pub question: String,
+    pub answer: String,
+    /// `answer`, or why there was none.
+    pub outcome: String,
+}
+
 /// Something a person asked Himeko to remember.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Memory {
@@ -220,6 +231,25 @@ impl Store {
         .await
     }
 
+    /// Keeps a conversation and drops those from before `oldest`.
+    pub async fn keep_conversation(&self, kept: Conversation, oldest: i64) -> Result<()> {
+        self.write(move |tx| {
+            tx.execute("DELETE FROM conversation WHERE at < ?1", [oldest])?;
+            tx.execute(
+                "INSERT INTO conversation (at, user, question, answer, outcome) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![kept.at, kept.user, kept.question, kept.answer, kept.outcome],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// For when somebody withdraws from the terms.
+    pub async fn forget_conversations(&self, user: u64) -> Result<usize> {
+        self.write(move |tx| Ok(tx.execute("DELETE FROM conversation WHERE user = ?1", [user])?))
+            .await
+    }
+
     /// Only one's own.
     pub async fn forget_memory(&self, user: u64, id: i64) -> Result<bool> {
         self.write(move |tx| {
@@ -242,7 +272,7 @@ impl Store {
     pub async fn forget_user(&self, user: u64) -> Result<usize> {
         self.write(move |tx| {
             let mut removed = 0;
-            for table in ["user_settings", "usage", "entry", "memory"] {
+            for table in ["user_settings", "usage", "entry", "memory", "conversation"] {
                 removed += tx.execute(&format!("DELETE FROM {table} WHERE user = ?1"), [user])?;
             }
             for table in ["outbox", "subscription"] {
@@ -347,6 +377,26 @@ mod tests {
         store.forget_user(1).await.unwrap();
         assert_eq!(store.sanctions().await.unwrap().len(), 1);
         assert!(store.pardon(1).await.unwrap() && !store.pardon(1).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn conversations_are_kept_for_a_while_and_go_with_their_person() {
+        let store = Store::in_memory().await.unwrap();
+        let said = |user, at| Conversation {
+            at,
+            user,
+            question: "hỏi".into(),
+            answer: "đáp".into(),
+            outcome: "answer".into(),
+        };
+        for (user, at) in [(1, 10), (1, 20), (2, 30)] {
+            store.keep_conversation(said(user, at), 0).await.unwrap();
+        }
+        // The first one is too old by now.
+        store.keep_conversation(said(3, 40), 15).await.unwrap();
+        assert_eq!(store.forget_conversations(1).await.unwrap(), 1);
+        assert_eq!(store.forget_user(2).await.unwrap(), 1);
+        assert_eq!(store.forget_conversations(3).await.unwrap(), 1);
     }
 
     #[tokio::test]
