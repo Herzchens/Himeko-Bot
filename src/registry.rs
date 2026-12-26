@@ -241,11 +241,18 @@ pub async fn allowed(spec: &Spec, call: &Call) -> Result<(), Failure> {
         call.server()?;
     }
     let decision = call.app.policy.get().check(&call.actor, &spec.request());
-    if !decision.is_allowed() {
+    // Whoever closes speech must still be able to silence her and send her away.
+    let stops = matches!(spec.path, "leave" | "shutup" | "shut")
+        && call
+            .actor
+            .server
+            .is_some_and(|server| call.app.speech.room(server).is_some());
+    let closed = matches!(decision, Decision::NotWhitelisted(_));
+    if !decision.is_allowed() && !(stops && closed) {
         let owner = call.app.config.get().bot.owner_id;
         return Err(Failure::refuse(refusal(&decision, call.locale, owner)));
     }
-    if !call.settings().await?.is_enabled(spec.feature) {
+    if !stops && !call.settings().await?.is_enabled(spec.feature) {
         return Err(Failure::refuse(switched_off(call.locale)));
     }
     Ok(())

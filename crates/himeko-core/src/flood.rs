@@ -35,6 +35,8 @@ pub enum Verdict {
     Fine,
     /// Dropped without a penalty: the first time may be a slip.
     Warned,
+    /// The same, because of its length.
+    TooLong,
     Flooding,
 }
 
@@ -77,11 +79,12 @@ impl Watch {
             .count()
             + 1;
         let total = self.heard.iter().map(|old| old.cost).sum::<usize>() + cost;
-        let flooding = same > limits.repeats * patience
+        let repeats = same > limits.repeats * patience
             || self.heard.len() + 1 > limits.messages * patience
-            // One long message is a story, not a flood.
-            || (!self.heard.is_empty() && total > limits.speech)
             || pads_itself(spoken, if feeling { 200 } else { 40 });
+        // One long message is a story, not a flood, and a few words after it
+        // are none either.
+        let long = !self.heard.is_empty() && total > limits.speech && cost > limits.speech / 10;
 
         // Bounded even if the limits are set very high.
         if self.heard.len() >= 64 {
@@ -92,13 +95,15 @@ impl Watch {
             essence,
             cost,
         });
-        if !flooding {
+        if !repeats && !long {
             return Verdict::Fine;
         }
         let again = self.warned.is_some_and(|at| now - at < MEMORY);
         self.warned = Some(now);
         if again {
             Verdict::Flooding
+        } else if long && !repeats {
+            Verdict::TooLong
         } else {
             Verdict::Warned
         }
@@ -232,13 +237,31 @@ mod tests {
         };
         assert_eq!(say(&mut watch, 0, &wall(3)), Verdict::Fine);
         assert_eq!(say(&mut watch, 1, &wall(7)), Verdict::Fine);
-        assert_eq!(say(&mut watch, 2, &wall(11)), Verdict::Warned);
+        assert_eq!(say(&mut watch, 2, &wall(11)), Verdict::TooLong);
+        assert_eq!(say(&mut watch, 3, &wall(13)), Verdict::Flooding);
     }
 
     #[test]
     fn different_numbers_are_different_messages() {
         assert_ne!(essence("phòng 11"), essence("phòng 1"));
         assert_eq!(essence("haaaaha ha"), "ha");
+    }
+
+    #[test]
+    fn a_few_words_after_a_story_are_heard() {
+        let mut watch = Watch::default();
+        let story: Vec<String> = (0..600).map(|i| format!("từ{i}")).collect();
+        assert_eq!(say(&mut watch, 0, &story.join(" ")), Verdict::Fine);
+        for (at, text) in ["hay không", "kể tiếp nhé", "mọi người thấy sao"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                say(&mut watch, at as i64 + 1, text),
+                Verdict::Fine,
+                "{text}"
+            );
+        }
     }
 
     #[test]

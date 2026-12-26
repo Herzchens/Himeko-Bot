@@ -159,7 +159,23 @@ pub fn is_common(message: &str) -> bool {
             // `$100` and `.5` are amounts.
             && message.trim_start()[prefix.len()..].starts_with(|c: char| c.is_ascii_alphabetic())
     });
-    called || signed || is_request(message)
+    called || signed || is_music(&first) || is_request(message)
+}
+
+/// Music bots with other signs, such as `-play` and `h!p`.
+fn is_music(word: &str) -> bool {
+    const COMMANDS: &[&str] = &[
+        "play", "p", "skip", "stop", "pause", "resume", "queue", "q", "np", "join", "leave",
+        "loop", "shuffle", "volume", "lyrics",
+    ];
+    let mut signs = word.chars();
+    let one = signs.next().is_some_and(|sign| "-+>%&~,".contains(sign))
+        && COMMANDS.contains(&signs.as_str());
+    // `h!play`: one letter, then the command.
+    let two = word
+        .split_once('!')
+        .is_some_and(|(letter, rest)| letter.len() == 1 && COMMANDS.contains(&rest));
+    one || two
 }
 
 /// Whether only numbers and mentions follow the command. "o" is also how people
@@ -465,6 +481,30 @@ mod tests {
         // Dots and dashes in a row are ordinary writing.
         for id in 0..9 {
             assert_eq!(learner.answered(1, 50, id, "...hay"), None);
+        }
+    }
+
+    #[test]
+    fn music_bots_with_other_signs_are_known() {
+        for command in [
+            "-play lạc trôi",
+            "-p abc",
+            "h!play x",
+            "j!p x",
+            ">play x",
+            "+skip",
+        ] {
+            assert!(is_common(command), "{command}");
+        }
+        for talk in [
+            "-1 điểm",
+            "- play gì đây",
+            "+wa",
+            ">hay quá",
+            "p thôi",
+            "-ừ",
+        ] {
+            assert!(!is_common(talk), "{talk}");
         }
     }
 }

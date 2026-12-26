@@ -50,6 +50,8 @@ pub struct Room {
     pub text: u64,
     /// Since when nobody is there.
     deserted: Option<Instant>,
+    /// The connection broke and she is trying to return.
+    pub lost: bool,
 }
 
 pub struct Speech {
@@ -57,6 +59,9 @@ pub struct Speech {
     pub health: Arc<Health>,
     router: Arc<Router>,
     rooms: Mutex<HashMap<u64, Room>>,
+    /// Where Discord showed her while there was no room yet: somebody may drag
+    /// her elsewhere before she has arrived. Only used while `rooms` is locked.
+    arriving: Mutex<HashMap<u64, u64>>,
     /// Joining and leaving one server happen one after another.
     moving: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
     watches: Mutex<HashMap<(u64, u64), Watch>>,
@@ -220,6 +225,7 @@ impl EventHandler for ConnectionWatch {
             (expected, self.app.upgrade(), self.session.upgrade())
         {
             tracing::warn!(server = %self.server, reason = ?data.reason, "voice connection lost");
+            app.speech.set_lost(self.server.get(), &session, true);
             tokio::spawn(rejoin(app, self.context.clone(), self.server, session));
         }
         None
@@ -227,10 +233,21 @@ impl EventHandler for ConnectionWatch {
 }
 
 /// Where Discord says that Himeko is.
-fn own_channel(context: &Context, server: GuildId) -> Option<ChannelId> {
+pub fn own_channel(context: &Context, server: GuildId) -> Option<ChannelId> {
     let me = context.cache.current_user().id;
     let guild = context.cache.guild(server)?;
     guild.voice_states.get(&me)?.channel_id
+}
+
+/// Waits until Discord confirms that Himeko left. The confirmation would
+/// otherwise end the next attempt to join.
+async fn gone(context: &Context, server: GuildId) {
+    for _ in 0..20 {
+        if own_channel(context, server).is_none() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Seconds before each attempt.
@@ -264,6 +281,7 @@ async fn rejoin(app: Arc<App>, context: Context, server: GuildId, session: Arc<S
         match tokio::time::timeout(JOINING, joining).await {
             Ok(Ok(_)) => {
                 tracing::info!(%server, "voice connection restored");
+                app.speech.set_lost(server.get(), &session, false);
                 return;
             }
             Err(_) => tracing::warn!(%server, "the voice server does not answer yet"),
@@ -271,20 +289,37 @@ async fn rejoin(app: Arc<App>, context: Context, server: GuildId, session: Arc<S
                 tracing::warn!(%server, %error, "cannot return to the voice channel yet")
             }
         }
+        // Three attempts failed: this takes longer.
+        if wait == 10 {
+            let locale = language(&app, server).await;
+            tell(&context, room.text, &lost(locale, room.channel)).await;
+        }
     }
     if let Some(room) = still(&app) {
         app.speech.leave(&app, &context, server).await;
-        let locale = app
-            .server(server.get())
-            .await
-            .ok()
-            .and_then(|settings| settings.locale)
-            .unwrap_or_default();
-        let text = locale.pick(
+        let text = language(&app, server).await.pick(
             "Mình bị mất kết nối thoại và không vào lại được. Gọi mình lại bằng `/join` nhé.",
             "I lost the voice connection and could not return. Call me again with `/join`.",
         );
         tell(&context, room.text, text).await;
+    }
+}
+
+async fn language(app: &App, server: GuildId) -> Locale {
+    let settings = app.server(server.get()).await.ok();
+    settings
+        .and_then(|settings| settings.locale)
+        .unwrap_or_default()
+}
+
+pub fn lost(locale: Locale, channel: u64) -> String {
+    match locale {
+        Locale::Vi => format!(
+            "Mình đang mất kết nối thoại và đang thử vào lại <#{channel}>. Tin mới sẽ được đọc khi có kết nối."
+        ),
+        Locale::En => format!(
+            "I lost the voice connection and am trying to return to <#{channel}>. New messages will be read once I am connected."
+        ),
     }
 }
 
@@ -394,6 +429,7 @@ impl Speech {
             health: Arc::default(),
             router: Arc::default(),
             rooms: Mutex::default(),
+            arriving: Mutex::default(),
             moving: Mutex::default(),
             watches: Mutex::default(),
             sanctions: Mutex::new(sanctions.into_iter().collect()),
@@ -413,12 +449,20 @@ impl Speech {
             .collect()
     }
 
+    fn set_lost(&self, server: u64, session: &Arc<Session>, lost: bool) {
+        if let Some(room) = lock(&self.rooms).get_mut(&server)
+            && Arc::ptr_eq(&room.session, session)
+        {
+            room.lost = lost;
+        }
+    }
+
     pub fn moving(&self, server: u64) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(lock(&self.moving).entry(server).or_default())
     }
 
-    /// Joins or moves. A new session starts with an empty queue. Callers hold
-    /// the server's `moving` lock.
+    /// Joins or moves, and returns where she really is. A new session starts
+    /// with an empty queue. Callers hold the server's `moving` lock.
     pub async fn join(
         &self,
         app: &Arc<App>,
@@ -427,26 +471,21 @@ impl Speech {
         channel: ChannelId,
         owner: u64,
         text: u64,
-    ) -> Result<(), NotJoined> {
+    ) -> Result<ChannelId, NotJoined> {
         let songbird = songbird::get(context)
             .await
             .ok_or_else(|| NotJoined::Refused("songbird is not registered".into()))?;
         if let Some(old) = lock(&self.rooms).remove(&server.get()) {
             old.session.close();
         }
+        lock(&self.arriving).remove(&server.get());
         let joining = tokio::time::timeout(JOINING, songbird.join(server, channel)).await;
         let call = match joining {
             Ok(Ok(call)) => call,
             failed => {
                 // A half-open call would block the next attempt.
                 let _ = songbird.remove(server).await;
-                // Discord's answer to that would end the next attempt as well.
-                for _ in 0..10 {
-                    if own_channel(context, server).is_none() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
+                gone(context, server).await;
                 return Err(match failed {
                     Ok(Err(error)) if !error.to_string().contains("timed out") => {
                         NotJoined::Refused(error.to_string())
@@ -475,12 +514,20 @@ impl Speech {
             };
             call.add_global_event(CoreEvent::DriverDisconnect.into(), watch);
         }
-        let room = Room {
-            session,
-            owner,
-            channel: channel.get(),
-            text,
-            deserted: None,
+        let channel = {
+            let mut rooms = lock(&self.rooms);
+            let shown = lock(&self.arriving).remove(&server.get());
+            let channel = shown.map_or(channel, ChannelId::new);
+            let room = Room {
+                session,
+                owner,
+                channel: channel.get(),
+                text,
+                deserted: None,
+                lost: false,
+            };
+            rooms.insert(server.get(), room);
+            channel
         };
         let place = Place {
             channel: channel.get(),
@@ -490,9 +537,11 @@ impl Speech {
         if let Err(error) = app.store.keep_place(server.get(), place).await {
             tracing::warn!(%server, %error, "cannot remember the voice channel");
         }
-        lock(&self.rooms).insert(server.get(), room);
         tracing::info!(%server, %channel, "joined a voice channel");
-        Ok(())
+        // Everybody may have left in the meantime.
+        let (app, context) = (Arc::clone(app), context.clone());
+        tokio::spawn(async move { app.speech.look_around(&app, &context, server).await });
+        Ok(channel)
     }
 
     /// Leaves for good: she does not return after a restart either. Tells
@@ -507,17 +556,28 @@ impl Speech {
         }
         if let Some(songbird) = songbird::get(context).await
             && songbird.get(server).is_some()
-            && let Err(error) = songbird.remove(server).await
         {
-            tracing::warn!(%error, "cannot leave cleanly");
+            if let Err(error) = songbird.remove(server).await {
+                tracing::warn!(%error, "cannot leave cleanly");
+            }
+            gone(context, server).await;
         }
         room.is_some()
+    }
+
+    /// The server switched speech off, so nothing more is read.
+    pub async fn switched_off(&self, app: &App, context: &Context, server: GuildId) {
+        let _moving = self.moving(server.get()).lock_owned().await;
+        self.leave(app, context, server).await;
     }
 
     /// After a restart: back to where she was, if somebody is there or she is
     /// to stay anyway.
     pub async fn come_back(&self, app: &Arc<App>, context: &Context, server: GuildId) {
-        for wait in std::iter::once(0).chain(BACKOFF) {
+        let waits = std::iter::once(0)
+            .chain(BACKOFF)
+            .chain(std::iter::repeat(300));
+        for (attempt, wait) in waits.enumerate() {
             tokio::time::sleep(Duration::from_secs(wait)).await;
             let _moving = self.moving(server.get()).lock_owned().await;
             if self.room(server.get()).is_some() {
@@ -534,6 +594,10 @@ impl Speech {
             let Some(place) = place else {
                 break;
             };
+            // Only whoever is to stay goes on trying.
+            if attempt > BACKOFF.len() && !settings.speech.always {
+                break;
+            }
             let wanted = context.cache.guild(server).is_some_and(|guild| {
                 guild.channels.contains_key(&place.channel.into())
                     && returns(
@@ -553,7 +617,7 @@ impl Speech {
                 .join(app, context, server, channel, place.owner, place.text)
                 .await
             {
-                Ok(()) => return,
+                Ok(_) => return,
                 Err(error) => {
                     tracing::warn!(%server, %error, "cannot return to the voice channel yet");
                 }
@@ -650,6 +714,7 @@ impl Speech {
                 let place = {
                     let mut rooms = lock(&self.rooms);
                     let Some(room) = rooms.get_mut(&server.get()) else {
+                        lock(&self.arriving).insert(server.get(), channel.get());
                         return;
                     };
                     if room.channel == channel.get() {
@@ -900,11 +965,18 @@ impl Speech {
         }
         match verdict {
             Verdict::Fine => {}
-            Verdict::Warned => {
-                let warning = locale.pick(
-                    "Mình đang bỏ qua tin lặp lại quá nhiều. Tiếp tục thì mình sẽ tạm ngừng đọc cho bạn.",
-                    "I am skipping messages that repeat too much. If it goes on, I will stop reading yours for a while.",
-                );
+            Verdict::Warned | Verdict::TooLong => {
+                let warning = if verdict == Verdict::TooLong {
+                    locale.pick(
+                        "Bạn gửi nhiều chữ quá nên mình đọc không kịp, mình bỏ qua tin này. Đợi khoảng 20 giây rồi nhắn tiếp nhé.",
+                        "That is more text than I can read in time, so I skipped this message. Wait about 20 seconds.",
+                    )
+                } else {
+                    locale.pick(
+                        "Bạn gửi quá nhanh hoặc lặp lại quá nhiều nên mình bỏ qua bớt. Tiếp tục thì mình sẽ tạm ngừng đọc cho bạn.",
+                        "You are sending too fast or repeating too much, so I am skipping some. If it goes on, I will stop reading yours for a while.",
+                    )
+                };
                 tell(
                     context,
                     message.channel_id.get(),

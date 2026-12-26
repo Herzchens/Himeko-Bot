@@ -182,6 +182,12 @@ async fn feature(call: &Call) -> Answer {
             }
         })
         .await?;
+    if shown == Feature::Speech.name() && !enabled {
+        let speech = &call.app.speech;
+        speech
+            .switched_off(&call.app, &call.context, call.server()?)
+            .await;
+    }
     Ok(Reply::text(format!(
         "`{shown}`: **{}**",
         if enabled {

@@ -13,7 +13,9 @@ use crate::call::{Answer, Call, Failure, Reply};
 use crate::config::Provider;
 use crate::registry::{Choice, Kind, Opt, Spec};
 use crate::speech::audio;
-use crate::speech::rooms::{NotJoined, Request_, Room, Unheard, learn, listeners, speakable};
+use crate::speech::rooms::{
+    NotJoined, Request_, Room, Unheard, learn, listeners, own_channel, speakable,
+};
 use crate::speech::session::order_at;
 
 const GENDERS: &[Choice] = &[
@@ -153,8 +155,8 @@ pub const COMMANDS: &[Spec] = &[
     .options(&[Opt::new(
         "speed",
         Kind::Text(6),
-        "Để trống để về 1.00",
-        "Leave empty for 1.00",
+        "Ví dụ: 1.25; 1 là bình thường; để trống để xem",
+        "Such as 1.25; 1 is normal; empty to look it up",
     )])
     .changes()
     .private(),
@@ -349,11 +351,22 @@ pub(super) const EVERYWHERE: Opt = Opt::new(
     "In every server (bot owner only)",
 );
 
+fn connecting(call: &Call) -> &'static str {
+    call.say(
+        "Mình đang nối vào kênh thoại. Bạn thử lại sau một lát nhé.",
+        "I am still connecting to voice. Please try again in a moment.",
+    )
+}
+
 fn room(call: &Call) -> Result<Room, Failure> {
-    call.app
-        .speech
-        .room(call.server()?.get())
-        .ok_or_else(|| Failure::refuse(Unheard::NoRoom.text(call.locale)))
+    call.app.speech.room(call.server()?.get()).ok_or_else(|| {
+        let server = call.actor.server;
+        let shown = server.and_then(|server| own_channel(&call.context, server.into()));
+        if shown.is_some() {
+            return Failure::refuse(connecting(call));
+        }
+        Failure::refuse(Unheard::NoRoom.text(call.locale))
+    })
 }
 
 /// The people in the caller's voice channel, without bots.
@@ -404,9 +417,20 @@ async fn join(call: &Call) -> Answer {
         ))
     })?;
     let speech = &call.app.speech;
-    let _moving = speech.moving(server.get()).lock_owned().await;
+    let moving = speech.moving(server.get()).lock_owned();
+    let Ok(_moving) = tokio::time::timeout(std::time::Duration::from_secs(8), moving).await else {
+        return Err(Failure::refuse(connecting(call)));
+    };
+    let mut dropped = 0;
     if let Some(room) = speech.room(server.get()) {
+        dropped = room.session.queue().1.len();
         if room.channel == channel.get() {
+            if room.lost {
+                return Err(Failure::refuse(crate::speech::rooms::lost(
+                    call.locale,
+                    room.channel,
+                )));
+            }
             return Ok(Reply::text(
                 call.say("Mình đang ở đây rồi.", "I am here already."),
             ));
@@ -435,10 +459,19 @@ async fn join(call: &Call) -> Answer {
         )
         .await
     {
-        Ok(()) => Ok(Reply::text(format!(
-            "{} <#{channel}>.",
-            call.say("Mình đã vào", "I joined")
-        ))),
+        Ok(channel) => {
+            let mut text = format!("{} <#{channel}>.", call.say("Mình đã vào", "I joined"));
+            if dropped > 0 {
+                text.push_str(&format!(
+                    " {} {dropped}.",
+                    call.say(
+                        "Số tin đang chờ đã bỏ:",
+                        "Waiting messages that were dropped:"
+                    )
+                ));
+            }
+            Ok(Reply::text(text))
+        }
         Err(error) => {
             tracing::warn!(%server, %channel, %error, "cannot join");
             if matches!(error, NotJoined::Late) {
@@ -482,11 +515,15 @@ async fn leave(call: &Call) -> Answer {
 async fn hush(call: &Call) -> Answer {
     let room = room(call)?;
     may_control(call, &room)?;
-    Ok(Reply::text(format!(
-        "{} ({})",
-        call.say("Mình im rồi.", "I am quiet now."),
-        room.session.hush()
-    )))
+    let dropped = room.session.hush();
+    let mut text = call.say("Mình im rồi.", "I am quiet now.").to_owned();
+    if dropped > 0 {
+        text.push_str(&format!(
+            " {} {dropped}.",
+            call.say("Số tin đã bỏ:", "Messages dropped:")
+        ));
+    }
+    Ok(Reply::text(text))
 }
 
 async fn skip(call: &Call) -> Answer {
@@ -704,17 +741,21 @@ async fn server_voice(call: &Call) -> Answer {
 
 async fn speed(call: &Call) -> Answer {
     let speed = match call.text("speed") {
-        None => Speed::default(),
-        Some(text) => Speed::parse(text).ok_or_else(|| {
-            Failure::refuse(call.say(
-                "Tốc độ phải từ 0.25 đến 2.00.",
-                "The speed has to be between 0.25 and 2.00.",
-            ))
-        })?,
+        // Only looking must not change anything.
+        None => call.app.user(call.actor.user).await?.speed,
+        Some(text) => {
+            let speed = Speed::parse(text).ok_or_else(|| {
+                Failure::refuse(call.say(
+                    "Tốc độ phải từ 0.25 đến 2.00, ví dụ `1.25`.",
+                    "The speed has to be between 0.25 and 2.00, such as `1.25`.",
+                ))
+            })?;
+            call.app
+                .change_user(call.actor.user, move |user| user.speed = speed)
+                .await?;
+            speed
+        }
     };
-    call.app
-        .change_user(call.actor.user, move |user| user.speed = speed)
-        .await?;
     Ok(Reply::text(format!(
         "{} **{:.2}×**",
         call.say("Tốc độ đọc của bạn:", "Your reading speed:"),
@@ -966,6 +1007,11 @@ async fn prefix_remove(call: &Call) -> Answer {
     call.app.speech.forget_prefix(server, &prefix);
     Ok(Reply::text(if removed {
         call.say("Đã gỡ.", "Removed.")
+    } else if himeko_core::prefix::COMMON.contains(&prefix.as_str()) {
+        call.say(
+            "Tiền tố này có sẵn trong mình nên không gỡ được.",
+            "That prefix is built in and cannot be removed.",
+        )
     } else {
         call.say("Không có tiền tố đó.", "There is no such prefix.")
     }))
@@ -1030,16 +1076,35 @@ async fn input(call: &Call) -> Answer {
         Some("linked") => Input::Linked,
         _ => Input::Combined,
     };
-    call.app
+    let settings = call
+        .app
         .change_server(call.server()?.get(), move |settings| {
             settings.speech.input = input
         })
         .await?;
-    Ok(saved(call))
-}
-
-fn saved(call: &Call) -> Reply {
-    Reply::text(call.say("Đã lưu.", "Saved."))
+    let text = match input {
+        Input::Manual => call.say(
+            "Mình chỉ đọc khi có người dùng `/say`.",
+            "I read only what is said with `/say`.",
+        ),
+        Input::VoiceChat => call.say(
+            "Mình đọc phần chat của kênh thoại.",
+            "I read the chat of the voice channel.",
+        ),
+        Input::Linked if settings.speech.linked_channels.is_empty() => call.say(
+            "⚠️ Chưa có kênh liên kết nào nên mình sẽ không đọc gì. Thêm kênh bằng `/speech link`.",
+            "⚠️ No channel is linked, so I will read nothing. Add one with `/speech link`.",
+        ),
+        Input::Linked => call.say(
+            "Mình chỉ đọc các kênh đã liên kết bằng `/speech link`.",
+            "I read only the channels linked with `/speech link`.",
+        ),
+        Input::Combined => call.say(
+            "Mình đọc tin của người đang ở kênh thoại với mình.",
+            "I read what the people in my voice channel write.",
+        ),
+    };
+    Ok(Reply::text(text))
 }
 
 async fn link(call: &Call) -> Answer {
@@ -1057,6 +1122,16 @@ async fn link(call: &Call) -> Answer {
             call.say("Tối đa 50 kênh.", "At most 50 channels."),
         ));
     }
+    if settings.speech.input != Input::Linked {
+        return Ok(Reply::text(format!(
+            "{} <#{channel}>. {}",
+            call.say("Đã liên kết", "Linked"),
+            call.say(
+                "⚠️ Chưa có tác dụng: hãy đặt `/speech input` thành “Các kênh đã liên kết”.",
+                "⚠️ No effect yet: set `/speech input` to “Linked channels”."
+            )
+        )));
+    }
     Ok(Reply::text(format!(
         "{} <#{channel}>. {}",
         call.say("Mình sẽ đọc", "I will read"),
@@ -1069,12 +1144,20 @@ async fn link(call: &Call) -> Answer {
 
 async fn unlink(call: &Call) -> Answer {
     let channel = call.channel_arg("channel").unwrap_or_default();
-    call.app
+    let settings = call
+        .app
         .change_server(call.server()?.get(), move |settings| {
             settings.speech.linked_channels.remove(&channel);
         })
         .await?;
-    Ok(saved(call))
+    let mut text = format!("{} <#{channel}>.", call.say("Đã bỏ liên kết", "Unlinked"));
+    if settings.speech.input == Input::Combined {
+        text.push_str(call.say(
+            " Mình vẫn đọc kênh này vì đang đọc mọi kênh mà người nghe xem được. Muốn chỉ đọc kênh đã liên kết, dùng `/speech input`.",
+            " I still read it, because I read every channel the listeners can see. To read linked channels only, use `/speech input`.",
+        ));
+    }
+    Ok(Reply::text(text))
 }
 
 async fn names(call: &Call) -> Answer {
@@ -1093,7 +1176,24 @@ async fn names(call: &Call) -> Answer {
             settings.speech.silence = silence.unwrap_or(settings.speech.silence);
         })
         .await?;
-    Ok(saved(call))
+    Ok(Reply::text(match mode {
+        Attribution::Disabled => call.say(
+            "Mình không đọc tên người nhắn nữa.",
+            "I no longer say who wrote something.",
+        ),
+        Attribution::Always => call.say(
+            "Mình đọc tên người nhắn trước mỗi tin.",
+            "I say who wrote it before every message.",
+        ),
+        Attribution::OnChange => call.say(
+            "Mình đọc tên khi đổi sang người khác nhắn.",
+            "I say the name whenever somebody else writes.",
+        ),
+        Attribution::Smart => call.say(
+            "Mình đọc tên khi đổi người nhắn hoặc sau một lúc im lặng.",
+            "I say the name when somebody else writes or after a silence.",
+        ),
+    }))
 }
 
 async fn limit(call: &Call) -> Answer {
@@ -1106,7 +1206,21 @@ async fn limit(call: &Call) -> Answer {
             settings.speech.max_chars = limit
         })
         .await?;
-    Ok(saved(call))
+    Ok(Reply::text(if limit == 0 {
+        call.say(
+            "Mình đọc tin dài bao nhiêu cũng được.",
+            "I read messages of any length.",
+        )
+        .to_owned()
+    } else {
+        format!(
+            "{} **{limit}**.",
+            call.say(
+                "Mình bỏ qua tin dài hơn số ký tự này:",
+                "I skip messages longer than this many characters:"
+            )
+        )
+    }))
 }
 
 async fn announce(call: &Call) -> Answer {
@@ -1116,7 +1230,17 @@ async fn announce(call: &Call) -> Answer {
             settings.speech.announce_commands = on
         })
         .await?;
-    Ok(saved(call))
+    Ok(Reply::text(if on {
+        call.say(
+            "Đã bật: mình đọc ra ai vừa điều khiển việc đọc.",
+            "On: I say aloud who controls the reading.",
+        )
+    } else {
+        call.say(
+            "Đã tắt: mình không đọc ra ai vừa điều khiển việc đọc.",
+            "Off: I do not say aloud who controls the reading.",
+        )
+    }))
 }
 
 async fn always(call: &Call) -> Answer {
@@ -1165,5 +1289,15 @@ async fn rejoin(call: &Call) -> Answer {
             settings.speech.rejoin = on
         })
         .await?;
-    Ok(saved(call))
+    Ok(Reply::text(if on {
+        call.say(
+            "Đã bật: sau khi khởi động lại, mình tự vào lại kênh thoại nếu còn người.",
+            "On: after a restart I return to the voice channel if people are there.",
+        )
+    } else {
+        call.say(
+            "Đã tắt: sau khi khởi động lại, bạn cần gọi `/join` (trừ khi `/247` đang bật).",
+            "Off: after a restart you have to use `/join`, unless `/247` is on.",
+        )
+    }))
 }
