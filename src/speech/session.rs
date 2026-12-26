@@ -44,6 +44,13 @@ const AHEAD: usize = 3;
 /// Requests at the same time for one message.
 const PARALLEL: usize = 3;
 
+/// Where a text written now belongs among messages, whose IDs hold their time.
+pub const fn order_at(milliseconds: u64) -> u64 {
+    /// The first millisecond of 2015, where Discord starts to count.
+    const EPOCH: u64 = 1_420_070_400_000;
+    milliseconds.saturating_sub(EPOCH) << 22
+}
+
 pub struct Said {
     /// Discord's ID of the message, which grows with time. Events are handled
     /// side by side, so messages may arrive here in another order.
@@ -609,6 +616,27 @@ mod tests {
         room.session.say(third).unwrap();
         room.session.say(second).unwrap();
         assert_eq!(room.heard(3000).await, ["a", "b", "c"].map(sum));
+    }
+
+    /// Message 1457000000000000000 was written at this time.
+    #[tokio::test(start_paused = true)]
+    async fn a_text_for_say_takes_its_turn_between_messages() {
+        let room = room(Attribution::Disabled);
+        let id = 1_457_000_000_000_000_000_u64;
+        let time = (id >> 22) + 1_420_070_400_000;
+        for (order, text) in [
+            (id, "a"),
+            (order_at(time + 1000), "said"),
+            (id + (2000 << 22), "c"),
+            (id + (3000 << 22), "d"),
+        ] {
+            let said = Said {
+                order,
+                ..said(1, &[text])
+            };
+            room.session.say(said).unwrap();
+        }
+        assert_eq!(room.heard(5000).await, ["a", "said", "c", "d"].map(sum));
     }
 
     #[tokio::test(start_paused = true)]

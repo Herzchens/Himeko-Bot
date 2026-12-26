@@ -12,6 +12,7 @@ use crate::config::Provider;
 use crate::registry::{Choice, Kind, Opt, Spec};
 use crate::speech::audio;
 use crate::speech::rooms::{Request_, Room, Unheard, listeners, speakable};
+use crate::speech::session::order_at;
 
 const GENDERS: &[Choice] = &[
     ("female", "Nữ", "Female"),
@@ -568,11 +569,14 @@ async fn say(call: &Call) -> Answer {
 }
 
 async fn speak(call: &Call, text: String) -> Answer {
+    let milliseconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| u64::try_from(time.as_millis()).unwrap_or(0));
     let request = Request_ {
         server: call.actor.server,
         user: call.actor.user,
         name: call.user.display_name(),
-        order: u64::MAX,
+        order: order_at(milliseconds),
         text,
         written: Instant::now(),
     };
