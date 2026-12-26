@@ -300,6 +300,19 @@ fn is_missing(error: &serenity::Error) -> bool {
         if error.status_code().is_some_and(|status| status.as_u16() == 404))
 }
 
+/// After drawing again: whoever left the server gives way to somebody else.
+pub async fn only_present<B: Board>(
+    call: &Call,
+    board: Activity<B>,
+) -> Result<Activity<B>, Failure> {
+    let before = B::drawn(&board);
+    let board = replace_absent(&call.app, &call.context, board).await?;
+    if B::drawn(&board) != before {
+        show(&call.app, &call.context, &board).await;
+    }
+    Ok(board)
+}
+
 /// Those who were drawn but left the server are replaced.
 async fn replace_absent<B: Board>(
     app: &App,

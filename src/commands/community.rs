@@ -394,6 +394,8 @@ async fn giveaway(call: &Call) -> Answer {
         role: call.role("role"),
         drawn: None,
         replaced: Vec::new(),
+        latest: Vec::new(),
+        displaced: Vec::new(),
     };
     let closes = ends(call, "duration", 86_400)?;
     started(call, body, Some(closes)).await
@@ -420,8 +422,14 @@ async fn reroll(call: &Call) -> Answer {
         Giveaway::reroll(board, by, count)
     })
     .await?;
-    let drawn = board.body.drawn.unwrap_or_default();
-    let new = &drawn[drawn.len().saturating_sub(count)..];
+    let board = crate::boards::only_present(call, board).await?;
+    let new = &board.body.latest;
+    if new.is_empty() {
+        return Err(Failure::refuse(call.say(
+            "Không còn ai khác để quay: những người còn lại đã rời máy chủ.",
+            "There is nobody else left to draw: the others have left the server.",
+        )));
+    }
     let mut news = Reply::text(format!(
         "🎉 {} **{}**: {}",
         call.say("Quay lại", "Drawn again:"),

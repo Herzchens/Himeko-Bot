@@ -365,6 +365,13 @@ pub struct Giveaway {
     pub drawn: Option<Vec<u64>>,
     /// Drawn before, and replaced since.
     pub replaced: Vec<u64>,
+    /// Those of `drawn` who came with the last draw.
+    #[serde(default)]
+    pub latest: Vec<u64>,
+    /// Those who gave way in the last draw. They keep the prize when nobody
+    /// else can have it.
+    #[serde(default)]
+    pub displaced: Vec<u64>,
 }
 
 impl Giveaway {
@@ -394,6 +401,8 @@ impl Giveaway {
         })?;
         let kept = drawn.len().saturating_sub(count);
         board.body.replaced.extend(&drawn[kept..]);
+        board.body.displaced = drawn[kept..].to_vec();
+        board.body.latest.clone_from(&new);
         board.body.drawn = Some(drawn[..kept].iter().copied().chain(new).collect());
         Ok(())
     }
@@ -442,7 +451,7 @@ impl Board for Giveaway {
     }
 
     fn drawn(board: &Activity<Self>) -> Vec<u64> {
-        board.body.drawn.clone().unwrap_or_default()
+        board.body.latest.clone()
     }
 
     fn replace(board: &mut Activity<Self>, absent: &[u64]) {
@@ -460,15 +469,25 @@ impl Board for Giveaway {
             .filter(|user| !drawn.contains(user) && !body.replaced.contains(user))
             .collect();
         let count = (before - drawn.len()).min(left.len());
-        drawn.extend(lottery::draw(&mut rand::rng(), &left, count).unwrap_or_default());
+        let new = lottery::draw(&mut rand::rng(), &left, count).unwrap_or_default();
+        body.latest.retain(|user| !absent.contains(user));
+        body.latest.extend(&new);
+        drawn.extend(new);
+        while drawn.len() < before
+            && let Some(user) = body.displaced.pop()
+        {
+            body.replaced.retain(|other| *other != user);
+            drawn.push(user);
+        }
     }
 
     fn finish(board: &mut Activity<Self>) {
         if board.body.drawn.is_none() {
             let entries: Vec<u64> = board.choices.keys().copied().collect();
             let count = board.body.winners.min(entries.len());
-            board.body.drawn =
-                Some(lottery::draw(&mut rand::rng(), &entries, count).unwrap_or_default());
+            let drawn = lottery::draw(&mut rand::rng(), &entries, count).unwrap_or_default();
+            board.body.latest.clone_from(&drawn);
+            board.body.drawn = Some(drawn);
         }
     }
 
@@ -577,6 +596,8 @@ mod tests {
             role: None,
             drawn: None,
             replaced: Vec::new(),
+            latest: Vec::new(),
+            displaced: Vec::new(),
         });
         for user in 1..=people {
             Giveaway::press(&mut giveaway, &person(user), "join", &[]).unwrap();
@@ -628,6 +649,23 @@ mod tests {
     }
 
     #[test]
+    fn a_reroll_only_names_and_checks_the_new_people() {
+        let mut giveaway = giveaway(4, 3);
+        Giveaway::finish(&mut giveaway);
+        let first = giveaway.body.drawn.clone().unwrap();
+        assert_eq!(Giveaway::drawn(&giveaway), first);
+        // Three are asked for, but only one more took part.
+        Giveaway::reroll(&mut giveaway, &person(100), 3).unwrap();
+        let new = Giveaway::drawn(&giveaway);
+        assert_eq!(new.len(), 1);
+        assert!(!first.contains(&new[0]));
+        // That one has left, and nobody else remains.
+        Giveaway::replace(&mut giveaway, &new);
+        assert!(Giveaway::drawn(&giveaway).is_empty());
+        assert_eq!(giveaway.body.drawn, Some(first));
+    }
+
+    #[test]
     fn a_decided_suggestion_takes_no_votes() {
         let mut suggestion = board(Suggestion {
             text: "x".into(),
@@ -651,6 +689,8 @@ mod tests {
             role: None,
             drawn: None,
             replaced: Vec::new(),
+            latest: Vec::new(),
+            displaced: Vec::new(),
         });
         for user in 1..=4 {
             board.choices.insert(user, BTreeSet::from([0]));
