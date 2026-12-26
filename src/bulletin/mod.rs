@@ -320,12 +320,16 @@ async fn look(
     published.sort_unstable_by(|a, b| b.cmp(a));
     published.dedup();
     published.truncate(20);
+    // The same entry twice with different texts would look changed every time.
+    let mut items = page.items;
+    let mut known = std::collections::HashSet::new();
+    items.retain(|item| known.insert(item.identity.clone()));
     state.published = published;
     succeed(source, state, at, max_age(&headers));
     let found = Found {
         source: source.name.into(),
         state: json(state)?,
-        items: page.items,
+        items,
         complete: page.complete,
         since: (!first).then_some(at - FRESH),
         now: at,
