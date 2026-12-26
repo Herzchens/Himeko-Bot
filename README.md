@@ -1,6 +1,6 @@
 # Himeko Bot
 
-[![Hardening CI](https://github.com/Herzchens/Himeko-Bot/actions/workflows/hardening-ci.yml/badge.svg?branch=main)](https://github.com/Herzchens/Himeko-Bot/actions/workflows/hardening-ci.yml?query=branch%3Amain)
+[![CI](https://github.com/Herzchens/Himeko-Bot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Herzchens/Himeko-Bot/actions/workflows/ci.yml?query=branch%3Amain)
 
 > A personal Discord bot written in Rust for text-to-speech, AI chat, voice-session utilities, rank management, and small server tools.
 >
