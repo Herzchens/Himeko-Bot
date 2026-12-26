@@ -44,8 +44,9 @@ struct OldBot {
 #[derive(Deserialize)]
 struct OldPermissions {
     owner_id: u64,
+    /// Without a value in some old files.
     #[serde(default)]
-    allowed_users: Vec<u64>,
+    allowed_users: Option<Vec<u64>>,
 }
 
 #[derive(Deserialize)]
@@ -154,7 +155,7 @@ pub fn plan(text: &str) -> Result<Plan, Error> {
     }
 
     let owner = old.permissions.owner_id;
-    let mut users = old.permissions.allowed_users;
+    let mut users = old.permissions.allowed_users.unwrap_or_default();
     let listed = users.len();
     users.retain(|user| *user != 0 && *user != owner);
     users.sort_unstable();
