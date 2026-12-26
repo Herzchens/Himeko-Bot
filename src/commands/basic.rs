@@ -63,6 +63,16 @@ pub const COMMANDS: &[Spec] = &[
     .private()
     .by_hand(),
     Spec::new(
+        "privacy hide",
+        Feature::Utilities,
+        "Không đưa tin của bạn vào câu hỏi AI của người khác",
+        "Keep your messages out of other people's AI questions",
+        run!(hide),
+    )
+    .options(&[Opt::new("hide", Kind::Boolean, "Bật?", "On?").required()])
+    .changes()
+    .private(),
+    Spec::new(
         "privacy delete",
         Feature::Utilities,
         "Xóa dữ liệu Himeko lưu về bạn",
@@ -192,9 +202,21 @@ async fn view(call: &Call) -> Answer {
     )))
 }
 
+async fn hide(call: &Call) -> Answer {
+    let hide = call.boolean("hide").unwrap_or(true);
+    call.app
+        .change_user(call.actor.user, move |user| user.private = hide)
+        .await?;
+    if hide {
+        call.app.intelligence.memory.forget_user(call.actor.user);
+    }
+    Ok(Reply::text(call.say("Đã lưu.", "Saved.")))
+}
+
 async fn delete(call: &Call) -> Answer {
     let removed = call.app.store.forget_user(call.actor.user).await?;
     call.app.forget(call.actor.user);
+    call.app.intelligence.memory.forget_user(call.actor.user);
     Ok(Reply::text(format!(
         "{} ({removed})",
         call.say(

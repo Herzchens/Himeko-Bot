@@ -1,7 +1,7 @@
 //! The configuration file: what the operator decides before the bot starts,
 //! secrets included. Everything that changes while it runs is in the database.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -169,6 +169,10 @@ pub struct Intelligence {
     pub daily_total: u32,
     /// Part of the daily total that only direct questions may use, in percent.
     pub reserve_percent: u8,
+    /// Functions, groups or features the model never gets, whoever asks.
+    pub deny: BTreeSet<String>,
+    /// If this is not empty, the model gets nothing else.
+    pub allow: BTreeSet<String>,
     /// Fixed answers to fixed questions, given without a model.
     pub answers: BTreeMap<String, String>,
 }
@@ -185,6 +189,8 @@ impl Default for Intelligence {
             daily_per_user: 40,
             daily_total: 300,
             reserve_percent: 50,
+            deny: BTreeSet::new(),
+            allow: BTreeSet::new(),
             answers: BTreeMap::new(),
         }
     }

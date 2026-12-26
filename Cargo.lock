@@ -880,6 +880,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 name = "himeko-bot"
 version = "2.0.0"
 dependencies = [
+ "base64",
  "futures",
  "himeko-core",
  "himeko-store",
@@ -912,6 +913,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.24",
+ "unicode-normalization",
  "unicode-properties",
  "unicode-script",
  "unicode-segmentation",
@@ -2747,6 +2749,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+
+[[package]]
 name = "tls_codec"
 version = "0.5.0"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
@@ -2987,6 +2994,14 @@ source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f289
 name = "unicode-ident"
 version = "1.0.27"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-properties"

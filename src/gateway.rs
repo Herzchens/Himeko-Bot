@@ -7,10 +7,10 @@ use himeko_core::policy::Actor;
 use himeko_core::settings::Locale;
 use serenity::all::{
     ChannelId, Client, Command, CommandInteraction, ComponentInteraction, Context,
-    CreateAutocompleteResponse, CreateInteractionResponse, CreateInteractionResponseMessage,
-    EditInteractionResponse, EventHandler, GatewayIntents, GuildId, Interaction, Member, Message,
-    Permissions, Ready, ResolvedOption, ResolvedTarget, ResolvedValue, ResumedEvent, User,
-    VoiceState,
+    CreateAutocompleteResponse, CreateInteractionResponse, CreateInteractionResponseFollowup,
+    CreateInteractionResponseMessage, CreateMessage, EditInteractionResponse, EventHandler,
+    GatewayIntents, GuildId, Interaction, Member, Message, MessageFlags, Permissions, Ready,
+    ResolvedOption, ResolvedTarget, ResolvedValue, ResumedEvent, User, VoiceState,
 };
 use serenity::async_trait;
 use songbird::SerenityInit as _;
@@ -48,8 +48,14 @@ impl EventHandler for Handler {
 
     async fn message(&self, context: Context, message: Message) {
         self.learn_prefix(&message).await;
-        if let Err(error) = self.app.speech.hear(&self.app, &context, &message).await {
+        let speak = self.app.speech.hear(&self.app, &context, &message);
+        let answer = self.app.intelligence.hear(&self.app, &context, &message);
+        let (spoken, answered) = tokio::join!(speak, answer);
+        if let Err(error) = spoken {
             tracing::warn!(%error, "cannot read a message aloud");
+        }
+        if let Err(error) = answered {
+            tracing::warn!(%error, "cannot answer a message");
         }
     }
 
@@ -367,6 +373,23 @@ impl Handler {
             (_, Err(error)) => failed(pending.path, error, fallback),
             (None, _) => Reply::default(),
         };
+        let seen_by_all = !click
+            .message
+            .flags
+            .is_some_and(|flags| flags.contains(MessageFlags::EPHEMERAL));
+        if reply.private && seen_by_all {
+            // The question was public, but its answer is not.
+            let done = fallback.pick("Xong.", "Done.");
+            click
+                .edit_response(
+                    &http,
+                    EditInteractionResponse::new()
+                        .content(done)
+                        .components(Vec::new()),
+                )
+                .await?;
+            return click.create_followup(&http, follow(reply)).await.map(drop);
+        }
         click.edit_response(&http, edit(reply)).await.map(drop)
     }
 }
@@ -428,6 +451,28 @@ fn update(reply: Reply) -> CreateInteractionResponseMessage {
         .files(reply.files)
         .allowed_mentions(allowed)
         .ephemeral(reply.private)
+}
+
+fn follow(reply: Reply) -> CreateInteractionResponseFollowup {
+    let allowed = reply.allowed();
+    CreateInteractionResponseFollowup::new()
+        .content(crate::call::shorten(&reply.content, 2000))
+        .embeds(reply.embeds)
+        .components(reply.rows)
+        .files(reply.files)
+        .allowed_mentions(allowed)
+        .ephemeral(reply.private)
+}
+
+/// An ordinary message, which everybody in the channel sees.
+pub fn message(reply: Reply) -> CreateMessage {
+    let allowed = reply.allowed().replied_user(true);
+    CreateMessage::new()
+        .content(crate::call::shorten(&reply.content, 2000))
+        .embeds(reply.embeds)
+        .components(reply.rows)
+        .files(reply.files)
+        .allowed_mentions(allowed)
 }
 
 pub fn first(reply: Reply) -> CreateInteractionResponse {

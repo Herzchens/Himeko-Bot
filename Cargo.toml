@@ -13,6 +13,7 @@ exclude = ["vendor"]
 resolver = "3"
 
 [dependencies]
+base64 = "0.23"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 himeko-core = { path = "crates/himeko-core" }
 himeko-store = { path = "crates/himeko-store" }
@@ -263,6 +264,7 @@ thiserror = { version = "2.0.24", git = "https://github.com/Herzchens/Arsenal", 
 thiserror-impl = { version = "2.0.24", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
 thread_local = { version = "1.1.10", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
 tinystr = { version = "0.8.5", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
+tinyvec = { version = "1.13.3", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
 tls_codec = { version = "0.5.0", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
 tls_codec_derive = { version = "0.5.0", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
 tokio = { version = "1.55.0", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
@@ -284,6 +286,7 @@ tungstenite = { version = "0.30.0", git = "https://github.com/Herzchens/Arsenal"
 typemap_rev = { version = "0.4.0", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
 typenum = { version = "1.20.1", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
 unicode-ident = { version = "1.0.27", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
+unicode-normalization = { version = "0.1.26", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
 unicode-width = { version = "0.2.3", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
 universal-hash = { version = "0.6.1", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }
 untrusted = { version = "0.9.0", git = "https://github.com/Herzchens/Arsenal", rev = "430fb0fc3900979d232e3f2892bdf5ee42702df5" }

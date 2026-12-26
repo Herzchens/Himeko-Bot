@@ -2,11 +2,14 @@
 
 pub mod ballot;
 pub mod flood;
+pub mod guard;
 pub mod lottery;
 pub mod maps;
+pub mod participation;
 pub mod policy;
 pub mod prefix;
 pub mod sanction;
+pub mod search;
 pub mod settings;
 pub mod speaker;
 pub mod teams;

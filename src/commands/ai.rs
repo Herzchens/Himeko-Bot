@@ -1,0 +1,825 @@
+//! Conversation, explanations, summaries and what the server teaches Himeko.
+
+use himeko_core::policy::Feature;
+use himeko_core::settings::Participation;
+use serenity::all::{ChannelId, Message};
+
+use super::run;
+use super::voice::{EVERYWHERE, USER, set_ban};
+use crate::app::now;
+use crate::call::{Answer, Call, Failure, Reply, shorten};
+use crate::intelligence::{Ask, gather, may_read, pictures};
+use crate::registry::{Choice, Kind, Opt, Spec};
+
+const STYLES: &[Choice] = &[
+    ("simple", "Đơn giản", "Simple"),
+    ("detailed", "Chi tiết", "Detailed"),
+    ("teaching", "Như giảng bài", "Teaching"),
+];
+const MODES: &[Choice] = &[
+    ("explicit", "Chỉ khi được gọi", "Only when addressed"),
+    (
+        "contextual",
+        "Theo mạch trò chuyện",
+        "Following the conversation",
+    ),
+    ("proactive", "Thỉnh thoảng gợi ý", "Occasional suggestions"),
+    ("natural", "Tham gia tự nhiên", "Natural participation"),
+];
+const QUESTION: Opt = Opt::new("question", Kind::Text(2000), "Câu hỏi", "Question").required();
+const PICTURE: Opt = Opt::new(
+    "picture",
+    Kind::File,
+    "Ảnh để Himeko xem hoặc đọc chữ",
+    "A picture to look at or read",
+);
+const MESSAGE: Opt = Opt::new("message", Kind::Message, "Tin nhắn", "Message").required();
+const CHANNEL: Opt = Opt::new("channel", Kind::Channel, "Kênh", "Channel").required();
+const NAME: Opt = Opt::new(
+    "name",
+    Kind::Text(60),
+    "Tên tài liệu",
+    "Name of the document",
+)
+.required();
+
+const fn menu(
+    path: &'static str,
+    vi: &'static str,
+    en: &'static str,
+    run: for<'a> fn(&'a Call) -> crate::registry::Running<'a>,
+) -> Spec {
+    Spec::new(path, Feature::Assistance, vi, en, run)
+        .options(&[MESSAGE])
+        .private()
+        .menu()
+}
+
+const fn setting(
+    path: &'static str,
+    vi: &'static str,
+    en: &'static str,
+    run: for<'a> fn(&'a Call) -> crate::registry::Running<'a>,
+) -> Spec {
+    Spec::new(path, Feature::Administration, vi, en, run)
+        .managers()
+        .changes()
+        .private()
+}
+
+pub const COMMANDS: &[Spec] = &[
+    Spec::new(
+        "ask",
+        Feature::Intelligence,
+        "Hỏi Himeko",
+        "Ask Himeko",
+        run!(ask),
+    )
+    .options(&[
+        QUESTION,
+        PICTURE,
+        Opt::new(
+            "private",
+            Kind::Boolean,
+            "Chỉ mình bạn thấy",
+            "Only you see the answer",
+        ),
+    ])
+    .by_hand(),
+    Spec::new(
+        "whisper",
+        Feature::Intelligence,
+        "Hỏi riêng Himeko, chỉ bạn thấy",
+        "Ask Himeko in private",
+        run!(whisper),
+    )
+    .options(&[QUESTION, PICTURE])
+    .private()
+    .by_hand(),
+    Spec::new(
+        "forget",
+        Feature::Intelligence,
+        "Quên những gì bạn vừa nói với Himeko",
+        "Forget what you just told Himeko",
+        run!(forget),
+    )
+    .private()
+    .by_hand(),
+    Spec::new(
+        "usage",
+        Feature::Intelligence,
+        "Lượt AI bạn đã dùng hôm nay",
+        "Your AI use today",
+        run!(usage),
+    )
+    .private(),
+    Spec::new(
+        "explain",
+        Feature::Assistance,
+        "Giải thích một nội dung hoặc ảnh",
+        "Explain a text or picture",
+        run!(explain),
+    )
+    .options(&[
+        Opt::new("text", Kind::Text(4000), "Nội dung", "Text"),
+        PICTURE,
+        Opt::new("style", Kind::Text(10), "Cách giải thích", "Style").choices(STYLES),
+    ])
+    .by_hand(),
+    Spec::new(
+        "summarize",
+        Feature::Assistance,
+        "Tóm tắt kênh, luồng hoặc văn bản",
+        "Summarize channels, threads or a text",
+        run!(summarize),
+    )
+    .options(&[
+        Opt::new(
+            "hours",
+            Kind::Integer(1, 168),
+            "Bao nhiêu giờ gần đây, mặc định 1",
+            "How many recent hours, 1 by default",
+        ),
+        Opt::new(
+            "catchup",
+            Kind::Boolean,
+            "Từ tin nhắn cuối của bạn trong kênh",
+            "Since your last message there",
+        ),
+        Opt::new(
+            "channel",
+            Kind::Channel,
+            "Kênh hoặc luồng, mặc định là ở đây",
+            "Channel or thread, here by default",
+        ),
+        Opt::new(
+            "channel2",
+            Kind::Channel,
+            "Thêm một kênh",
+            "Another channel",
+        ),
+        Opt::new(
+            "channel3",
+            Kind::Channel,
+            "Thêm một kênh",
+            "Another channel",
+        ),
+        Opt::new("focus", Kind::Text(200), "Chỉ quan tâm tới", "Only about"),
+        Opt::new(
+            "text",
+            Kind::Text(4000),
+            "Tóm tắt văn bản này thay vì kênh",
+            "Summarize this text instead",
+        ),
+    ])
+    .private()
+    .by_hand(),
+    menu("askthis", "Hỏi Himeko", "Ask Himeko", run!(ask_this)),
+    menu("explainthis", "Giải thích", "Explain", run!(explain_this)),
+    menu(
+        "summarizethis",
+        "Tóm tắt",
+        "Summarize",
+        run!(summarize_this),
+    ),
+    menu("teachthis", "Giảng bài", "Teach", run!(teach_this)),
+    setting(
+        "banai",
+        "Cấm một người dùng AI",
+        "Ban somebody from AI",
+        run!(ban),
+    )
+    .options(&[USER, EVERYWHERE])
+    .by_hand(),
+    setting(
+        "unbanai",
+        "Gỡ cấm AI cho một người",
+        "Lift an AI ban",
+        run!(unban),
+    )
+    .options(&[USER, EVERYWHERE])
+    .by_hand(),
+    setting(
+        "conversation mode",
+        "Khi nào Himeko lên tiếng",
+        "When Himeko speaks up",
+        run!(mode),
+    )
+    .options(&[Opt::new("mode", Kind::Text(10), "Chế độ", "Mode")
+        .required()
+        .choices(MODES)]),
+    setting(
+        "conversation open",
+        "Cho Himeko tự lên tiếng trong một kênh",
+        "Let Himeko speak up in a channel",
+        run!(open),
+    )
+    .options(&[CHANNEL]),
+    setting(
+        "conversation close",
+        "Himeko chỉ trả lời khi được gọi trong kênh này",
+        "Himeko only answers when addressed there",
+        run!(close),
+    )
+    .options(&[CHANNEL]),
+    setting(
+        "conversation instructions",
+        "Giọng điệu và chủ đề riêng của máy chủ",
+        "This server's own tone and topics",
+        run!(instructions),
+    )
+    .options(&[Opt::new(
+        "text",
+        Kind::Text(2000),
+        "Để trống để xóa",
+        "Leave empty to remove",
+    )]),
+    setting(
+        "knowledge add",
+        "Dạy Himeko một tài liệu của máy chủ",
+        "Teach Himeko a document of this server",
+        run!(knowledge_add),
+    )
+    .options(&[
+        NAME,
+        Opt::new("text", Kind::Text(4000), "Nội dung", "Text"),
+        Opt::new(
+            "file",
+            Kind::File,
+            "Hoặc tệp .txt, .md",
+            "Or a .txt or .md file",
+        ),
+    ]),
+    setting(
+        "knowledge link",
+        "Dùng một trang web công khai làm tài liệu",
+        "Use a public web page as a document",
+        run!(knowledge_link),
+    )
+    .options(&[
+        NAME,
+        Opt::new(
+            "url",
+            Kind::Text(500),
+            "Địa chỉ https://",
+            "https:// address",
+        )
+        .required(),
+    ]),
+    setting(
+        "knowledge refresh",
+        "Tải lại các trang đã liên kết",
+        "Load the linked pages again",
+        run!(knowledge_refresh),
+    ),
+    setting(
+        "knowledge remove",
+        "Xóa một tài liệu",
+        "Remove a document",
+        run!(knowledge_remove),
+    )
+    .options(&[NAME]),
+    Spec::new(
+        "knowledge list",
+        Feature::Administration,
+        "Xem các tài liệu",
+        "See the documents",
+        run!(knowledge_list),
+    )
+    .managers()
+    .private(),
+];
+
+const AI: &[Feature] = &[Feature::Intelligence, Feature::Assistance];
+
+async fn ban(call: &Call) -> Answer {
+    let answer = set_ban(call, AI, true).await?;
+    call.app
+        .intelligence
+        .memory
+        .forget_user(call.user_arg("user").unwrap_or_default());
+    Ok(answer)
+}
+
+async fn unban(call: &Call) -> Answer {
+    set_ban(call, AI, false).await
+}
+
+async fn think(call: &Call, ask: Ask) -> Answer {
+    let private = ask.private;
+    let mut reply = call
+        .app
+        .intelligence
+        .answer(call, ask)
+        .await?
+        .unwrap_or_default();
+    reply.private = private;
+    Ok(reply)
+}
+
+async fn picture(call: &Call) -> Result<Vec<String>, Failure> {
+    let Some(file) = call.file("picture") else {
+        return Ok(Vec::new());
+    };
+    let pictures = pictures(&call.app, &[*file]).await;
+    if pictures.is_empty() {
+        return Err(Failure::refuse(call.say(
+            "Mình chỉ xem được ảnh PNG, JPEG hoặc WebP dưới 4 MB.",
+            "I can only look at PNG, JPEG or WebP pictures under 4 MB.",
+        )));
+    }
+    Ok(pictures)
+}
+
+async fn ask(call: &Call) -> Answer {
+    let private = call.boolean("private").unwrap_or(false);
+    think(
+        call,
+        Ask {
+            question: call.text("question").unwrap_or_default().to_owned(),
+            pictures: picture(call).await?,
+            private,
+            ..Ask::default()
+        },
+    )
+    .await
+}
+
+async fn whisper(call: &Call) -> Answer {
+    think(
+        call,
+        Ask {
+            question: call.text("question").unwrap_or_default().to_owned(),
+            pictures: picture(call).await?,
+            private: true,
+            ..Ask::default()
+        },
+    )
+    .await
+}
+
+async fn forget(call: &Call) -> Answer {
+    call.app.intelligence.memory.forget_user(call.actor.user);
+    Ok(Reply::text(call.say(
+        "Mình quên hết những gì bạn vừa kể rồi.",
+        "I have forgotten what you just told me.",
+    )))
+}
+
+async fn usage(call: &Call) -> Answer {
+    let day = now() / 86_400;
+    let (own, all) = (
+        call.app.store.usage(day, call.actor.user).await?,
+        call.app.store.usage_of_all(day).await?,
+    );
+    let config = call.app.config.get();
+    Ok(Reply::text(format!(
+        "{} **{}/{}**\n{} **{}/{}**\n{} <t:{}:t>",
+        call.say("Lượt của bạn hôm nay:", "Your requests today:"),
+        own.requests,
+        config.intelligence.daily_per_user,
+        call.say("Lượt chung:", "Everybody's requests:"),
+        all.requests,
+        config.intelligence.daily_total,
+        call.say("Tính lại lúc", "Starts over at"),
+        (day + 1) * 86_400
+    )))
+}
+
+const SIMPLE: &str = "Explain this in plain words for somebody who knows nothing about it, in at most five sentences.";
+const DETAILED: &str =
+    "Explain this thoroughly: what it means, the background, and what to watch out for.";
+const TEACHING: &str = "Teach this step by step like a patient teacher: start from what is known, build up, give an example, and end with one question to check the understanding.";
+const SUMMARY: &str = "Summarize this. Lead with what matters most, name who said or decided what, and list open questions. Do not add anything that is not there.";
+
+async fn explain(call: &Call) -> Answer {
+    let (text, pictures) = (
+        call.text("text").unwrap_or_default().to_owned(),
+        picture(call).await?,
+    );
+    if text.trim().is_empty() && pictures.is_empty() {
+        return Err(Failure::refuse(call.say(
+            "Bạn gửi nội dung hoặc ảnh cần giải thích nhé.",
+            "Please give me a text or a picture to explain.",
+        )));
+    }
+    let task = match call.text("style") {
+        Some("detailed") => DETAILED,
+        Some("teaching") => TEACHING,
+        _ => SIMPLE,
+    };
+    think(
+        call,
+        Ask {
+            question: text,
+            pictures,
+            task,
+            plain: true,
+            long: true,
+            ..Ask::default()
+        },
+    )
+    .await
+}
+
+async fn about(call: &Call, task: &'static str) -> Answer {
+    let message: Box<Message> = call
+        .message("message")
+        .ok_or_else(|| Failure::Internal("a menu without its message".into()))?;
+    let mut text = message.content.clone();
+    for embed in &message.embeds {
+        for part in [&embed.title, &embed.description].into_iter().flatten() {
+            text.push('\n');
+            text.push_str(part);
+        }
+    }
+    let pictures = pictures(&call.app, &message.attachments).await;
+    if text.trim().is_empty() && pictures.is_empty() {
+        return Err(Failure::refuse(call.say(
+            "Tin này không có gì để mình đọc.",
+            "There is nothing in this message for me to read.",
+        )));
+    }
+    let source = format!("message by {}", message.author.display_name());
+    think(
+        call,
+        Ask {
+            task,
+            about: vec![(source, shorten(&text, 8000))],
+            pictures,
+            private: true,
+            plain: true,
+            long: true,
+            ..Ask::default()
+        },
+    )
+    .await
+}
+
+async fn ask_this(call: &Call) -> Answer {
+    about(call, "The person points at this message and wants to know what you think. Answer the question in it, or say what is useful about it.").await
+}
+
+async fn explain_this(call: &Call) -> Answer {
+    about(call, SIMPLE).await
+}
+
+async fn summarize_this(call: &Call) -> Answer {
+    about(call, SUMMARY).await
+}
+
+async fn teach_this(call: &Call) -> Answer {
+    about(call, TEACHING).await
+}
+
+/// All channels together get this much text.
+const MOST_TEXT: usize = 30_000;
+
+async fn summarize(call: &Call) -> Answer {
+    let focus = call
+        .text("focus")
+        .map(|focus| format!("Only what has to do with: {focus}"))
+        .unwrap_or_default();
+    if let Some(text) = call.text("text") {
+        let about = vec![("text".to_owned(), text.to_owned())];
+        return think(
+            call,
+            Ask {
+                task: SUMMARY,
+                question: focus,
+                about,
+                private: true,
+                plain: true,
+                long: true,
+                ..Ask::default()
+            },
+        )
+        .await;
+    }
+    let server = call.server()?.get();
+    let mut channels: Vec<ChannelId> = ["channel", "channel2", "channel3"]
+        .iter()
+        .filter_map(|name| call.channel_arg(name))
+        .map(ChannelId::new)
+        .collect();
+    if channels.is_empty() {
+        channels.push(call.channel);
+    }
+    channels.sort_unstable();
+    channels.dedup();
+    let hours = call.integer("hours");
+    let (mut about, mut notes, mut count) = (Vec::new(), Vec::new(), 0);
+    for channel in &channels {
+        if !may_read(&call.context, server, *channel, call.user_id()) {
+            return Err(Failure::refuse(format!(
+                "<#{channel}>: {}",
+                call.say(
+                    "bạn không đọc được lịch sử kênh này (hoặc đây là luồng riêng tư).",
+                    "you cannot read the history of this channel, or it is a private thread."
+                )
+            )));
+        }
+        let since = if call.boolean("catchup").unwrap_or(false) {
+            last_message(call, *channel)
+                .await?
+                .unwrap_or(now() - hours.unwrap_or(24) * 3600)
+        } else {
+            now() - hours.unwrap_or(1) * 3600
+        };
+        let found = gather(
+            &call.app,
+            &call.context,
+            *channel,
+            call.actor.user,
+            since,
+            MOST_TEXT / channels.len(),
+        )
+        .await?;
+        count += found.messages;
+        let partial = if found.partial {
+            call.say(
+                " (không đầy đủ: kênh quá dài hoặc có người không muốn được đưa vào)",
+                " (not complete: too long, or somebody opted out)",
+            )
+        } else {
+            ""
+        };
+        notes.push(format!(
+            "<#{channel}> {} <t:{since}:f>: {} {}{partial}",
+            call.say("từ", "since"),
+            found.messages,
+            call.say("tin", "messages")
+        ));
+        if found.messages > 0 {
+            about.push((format!("channel {channel}"), found.text));
+        }
+    }
+    if count == 0 {
+        return Err(Failure::refuse(call.say(
+            "Trong khoảng đó không có tin nào.",
+            "There are no messages in that time.",
+        )));
+    }
+    let mut reply = think(
+        call,
+        Ask {
+            task: SUMMARY,
+            question: focus,
+            about,
+            private: true,
+            plain: true,
+            long: true,
+            ..Ask::default()
+        },
+    )
+    .await?;
+    reply.content = shorten(&reply.content, 1500);
+    reply
+        .content
+        .push_str(&format!("\n-# {}", notes.join(" · ")));
+    Ok(reply)
+}
+
+/// When the person last wrote there, within the last messages.
+async fn last_message(call: &Call, channel: ChannelId) -> Result<Option<i64>, Failure> {
+    let messages = channel
+        .messages(
+            &call.context.http,
+            serenity::all::GetMessages::new().limit(100),
+        )
+        .await?;
+    Ok(messages
+        .iter()
+        .find(|message| message.author.id == call.user_id())
+        .map(|message| message.timestamp.unix_timestamp() + 1))
+}
+
+fn saved(call: &Call) -> Reply {
+    Reply::text(call.say("Đã lưu.", "Saved."))
+}
+
+async fn mode(call: &Call) -> Answer {
+    let mode = match call.text("mode") {
+        Some("contextual") => Participation::Contextual,
+        Some("proactive") => Participation::Proactive,
+        Some("natural") => Participation::Natural,
+        _ => Participation::Explicit,
+    };
+    let settings = call
+        .app
+        .change_server(call.server()?.get(), move |settings| {
+            settings.conversation.participation = mode
+        })
+        .await?;
+    let mut reply = saved(call);
+    if mode != Participation::Explicit && settings.conversation.channels.is_empty() {
+        reply.content.push_str(call.say(
+            " Chế độ này chỉ có tác dụng ở kênh được mở bằng `/conversation open`.",
+            " This works only in channels opened with `/conversation open`.",
+        ));
+    }
+    Ok(reply)
+}
+
+async fn open(call: &Call) -> Answer {
+    let channel = call.channel_arg("channel").unwrap_or_default();
+    let settings = call
+        .app
+        .change_server(call.server()?.get(), move |settings| {
+            if settings.conversation.channels.len() < 50 {
+                settings.conversation.channels.insert(channel);
+            }
+        })
+        .await?;
+    if !settings.conversation.channels.contains(&channel) {
+        return Err(Failure::refuse(
+            call.say("Tối đa 50 kênh.", "At most 50 channels."),
+        ));
+    }
+    Ok(Reply::text(format!(
+        "<#{channel}>: {}",
+        call.say(
+            "mình có thể tự lên tiếng ở đây. Khi đó vài tin gần nhất trong kênh được gửi tới dịch vụ AI; ai không muốn thì dùng `/privacy hide`.",
+            "I may speak up here. A few recent messages of the channel then go to the AI service; whoever does not want that can use `/privacy hide`."
+        )
+    )))
+}
+
+async fn close(call: &Call) -> Answer {
+    let channel = call.channel_arg("channel").unwrap_or_default();
+    call.app
+        .change_server(call.server()?.get(), move |settings| {
+            settings.conversation.channels.remove(&channel);
+        })
+        .await?;
+    call.app
+        .intelligence
+        .memory
+        .forget(crate::intelligence::memory::Audience::Channel(channel));
+    Ok(saved(call))
+}
+
+async fn instructions(call: &Call) -> Answer {
+    let text = call.text("text").unwrap_or_default().trim().to_owned();
+    call.app
+        .change_server(call.server()?.get(), move |settings| {
+            settings.conversation.instructions = text
+        })
+        .await?;
+    Ok(saved(call))
+}
+
+const DOCUMENTS: usize = 20;
+const LARGEST_DOCUMENT: usize = 200_000;
+
+async fn keep(call: &Call, name: String, source: Option<String>, body: String) -> Answer {
+    let server = call.server()?.get();
+    let known = call.app.store.knowledge(server).await?;
+    if known.len() >= DOCUMENTS && known.iter().all(|(old, ..)| *old != name) {
+        return Err(Failure::refuse(call.say(
+            "Mỗi máy chủ tối đa 20 tài liệu.",
+            "At most 20 documents per server.",
+        )));
+    }
+    if body.trim().is_empty() {
+        return Err(Failure::refuse(
+            call.say("Tài liệu trống.", "The document is empty."),
+        ));
+    }
+    let length = body.chars().count();
+    call.app
+        .store
+        .set_knowledge(server, name.clone(), source, body, now())
+        .await?;
+    Ok(Reply::text(format!(
+        "**{}**: {length} {}",
+        name.replace(['*', '`'], ""),
+        call.say("ký tự đã lưu.", "characters saved.")
+    )))
+}
+
+fn name(call: &Call) -> String {
+    call.text("name").unwrap_or_default().trim().to_owned()
+}
+
+fn unreadable(call: &Call, error: &crate::web::Error) -> Failure {
+    Failure::refuse(format!(
+        "{} ({error})",
+        call.say("Mình không đọc được nội dung đó.", "I cannot read that.")
+    ))
+}
+
+async fn knowledge_add(call: &Call) -> Answer {
+    let body = match (call.text("text"), call.file("file")) {
+        (Some(text), _) => text.to_owned(),
+        (None, Some(file)) => {
+            let bytes = crate::web::attachment(&call.app.web, &file.url, LARGEST_DOCUMENT)
+                .await
+                .map_err(|error| unreadable(call, &error))?;
+            String::from_utf8(bytes).map_err(|_| unreadable(call, &crate::web::Error::NotText))?
+        }
+        (None, None) => {
+            return Err(Failure::refuse(call.say(
+                "Bạn gửi nội dung hoặc tệp nhé.",
+                "Please give a text or a file.",
+            )));
+        }
+    };
+    keep(call, name(call), None, body).await
+}
+
+async fn knowledge_link(call: &Call) -> Answer {
+    let url = call.text("url").unwrap_or_default().trim().to_owned();
+    let body = crate::web::page(&url, 1024 * 1024)
+        .await
+        .map_err(|error| unreadable(call, &error))?;
+    keep(
+        call,
+        name(call),
+        Some(url),
+        shorten(&body, LARGEST_DOCUMENT),
+    )
+    .await
+}
+
+async fn knowledge_refresh(call: &Call) -> Answer {
+    let server = call.server()?.get();
+    let mut lines = Vec::new();
+    for (name, source, old) in call.app.store.knowledge(server).await? {
+        let Some(source) = source else {
+            continue;
+        };
+        // A page that is gone for now keeps its last text.
+        let result = match crate::web::page(&source, 1024 * 1024).await {
+            Ok(body) if body.trim().is_empty() => call
+                .say("trang trống, giữ bản cũ", "empty, kept the old text")
+                .to_owned(),
+            Ok(body) if shorten(&body, LARGEST_DOCUMENT) == old => {
+                call.say("không đổi", "unchanged").to_owned()
+            }
+            Ok(body) => {
+                call.app
+                    .store
+                    .set_knowledge(
+                        server,
+                        name.clone(),
+                        Some(source),
+                        shorten(&body, LARGEST_DOCUMENT),
+                        now(),
+                    )
+                    .await?;
+                call.say("đã cập nhật", "updated").to_owned()
+            }
+            Err(error) => format!(
+                "{} ({error})",
+                call.say("lỗi, giữ bản cũ", "failed, kept the old text")
+            ),
+        };
+        lines.push(format!("**{}**: {result}", name.replace(['*', '`'], "")));
+    }
+    Ok(Reply::text(if lines.is_empty() {
+        call.say("Chưa có trang nào được liên kết.", "No pages are linked.")
+            .to_owned()
+    } else {
+        lines.join("\n")
+    }))
+}
+
+async fn knowledge_remove(call: &Call) -> Answer {
+    let removed = call
+        .app
+        .store
+        .remove_knowledge(call.server()?.get(), name(call))
+        .await?;
+    Ok(Reply::text(if removed {
+        call.say("Đã xóa.", "Removed.")
+    } else {
+        call.say("Không có tài liệu đó.", "There is no such document.")
+    }))
+}
+
+async fn knowledge_list(call: &Call) -> Answer {
+    let lines: Vec<String> = call
+        .app
+        .store
+        .knowledge(call.server()?.get())
+        .await?
+        .into_iter()
+        .map(|(name, source, body)| {
+            let source = source
+                .map(|source| format!(" · <{source}>"))
+                .unwrap_or_default();
+            format!(
+                "**{}** ({}){source}",
+                name.replace(['*', '`'], ""),
+                body.chars().count()
+            )
+        })
+        .collect();
+    Ok(Reply::text(if lines.is_empty() {
+        call.say("Chưa có tài liệu nào.", "No documents yet.")
+            .to_owned()
+    } else {
+        lines.join("\n")
+    }))
+}

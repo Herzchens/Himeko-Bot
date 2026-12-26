@@ -9,11 +9,13 @@ pub mod confirm;
 pub mod diagnostics;
 pub mod gateway;
 pub mod import;
+pub mod intelligence;
 pub mod logging;
 pub mod registry;
 pub mod reload;
 pub mod speech;
 pub mod time;
+pub mod web;
 
 /// Several crates link TLS, so one backend is chosen before anything dials.
 pub fn ensure_crypto_provider() {

@@ -13,6 +13,7 @@ use serenity::all::{Cache, GuildId, ShardId, ShardManager};
 
 use crate::config::Config;
 use crate::confirm::Confirmations;
+use crate::intelligence::Intelligence;
 use crate::speech::provider::Synthesizer;
 use crate::speech::rooms::Speech;
 
@@ -76,6 +77,7 @@ pub struct App {
     pub policy: Snapshot<Policy>,
     pub dictionary: Snapshot<Dictionary>,
     pub speech: Speech,
+    pub intelligence: Intelligence,
     pub confirmations: Confirmations,
     pub web: reqwest::Client,
     pub started: Instant,
@@ -106,8 +108,10 @@ impl App {
             store.sanctions().await?,
             store.prefixes().await?,
         );
+        let intelligence = Intelligence::new(web.clone(), Arc::clone(&config));
         Ok(Self {
             speech,
+            intelligence,
             config,
             config_path,
             policy: Snapshot::new(policy),

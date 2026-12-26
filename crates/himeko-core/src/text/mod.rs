@@ -18,6 +18,6 @@ pub fn graphemes(text: &str) -> usize {
     text.graphemes(true).count()
 }
 
-fn squeeze(text: &str) -> String {
+pub fn squeeze(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
