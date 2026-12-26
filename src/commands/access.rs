@@ -1,0 +1,464 @@
+//! Rules about who may use what.
+
+use himeko_core::policy::{Effect, Feature, Mode, Rule, Scope, Subject, Target};
+
+use super::{FEATURES, run};
+use crate::call::{Answer, Call, Failure, Reply};
+use crate::registry::{self, Choice, Kind, Opt, Spec};
+
+const SCOPES: &[Choice] = &[
+    ("server", "Máy chủ này", "This server"),
+    (
+        "bot",
+        "Toàn bot (chỉ chủ bot)",
+        "The whole bot (bot owner only)",
+    ),
+];
+const MODES: &[Choice] = &[
+    (
+        "whitelist",
+        "Chỉ người được cho phép",
+        "Only those who are allowed",
+    ),
+    (
+        "blacklist",
+        "Mọi người trừ người bị chặn",
+        "Everybody who is not denied",
+    ),
+];
+
+const USER: Opt = Opt::new("user", Kind::User, "Một người", "One person");
+const ROLE: Opt = Opt::new("role", Kind::Role, "Một vai trò", "One role");
+const FEATURE: Opt =
+    Opt::new("feature", Kind::Text(20), "Một tính năng", "One feature").choices(FEATURES);
+const COMMAND: Opt = Opt::new(
+    "command",
+    Kind::Text(65),
+    "Một lệnh, ví dụ: vt add",
+    "One command, such as: vt add",
+)
+.suggest(commands);
+const SCOPE: Opt =
+    Opt::new("scope", Kind::Text(6), "Áp dụng ở đâu", "Where it applies").choices(SCOPES);
+const WHOLE_SERVER: Opt = Opt::new(
+    "server_id",
+    Kind::Text(20),
+    "ID của cả một máy chủ (chỉ chủ bot)",
+    "The ID of a whole server (bot owner only)",
+);
+
+const RULE: &[Opt] = &[USER, ROLE, FEATURE, COMMAND, SCOPE, WHOLE_SERVER];
+
+pub const COMMANDS: &[Spec] = &[
+    Spec::new(
+        "access allow",
+        Feature::Administration,
+        "Cho phép dùng tính năng",
+        "Allow a feature or command",
+        run!(allow),
+    )
+    .options(RULE)
+    .managers()
+    .changes()
+    .private(),
+    Spec::new(
+        "access deny",
+        Feature::Administration,
+        "Chặn dùng tính năng; luôn thắng luật cho phép",
+        "Deny a feature or command; beats every allow",
+        run!(deny),
+    )
+    .options(RULE)
+    .managers()
+    .changes()
+    .private(),
+    Spec::new(
+        "access remove",
+        Feature::Administration,
+        "Gỡ một luật cho phép hoặc chặn",
+        "Remove an allow or deny rule",
+        run!(remove),
+    )
+    .options(RULE)
+    .managers()
+    .changes()
+    .private(),
+    Spec::new(
+        "access list",
+        Feature::Administration,
+        "Xem các luật",
+        "List the rules",
+        run!(list),
+    )
+    .options(&[SCOPE])
+    .managers()
+    .private(),
+    Spec::new(
+        "access check",
+        Feature::Administration,
+        "Xem một người dùng được gì và vì sao",
+        "See what a person may use, and why",
+        run!(check),
+    )
+    .options(&[Opt::new("user", Kind::User, "Một người", "One person").required()])
+    .managers()
+    .private(),
+    Spec::new(
+        "access mode",
+        Feature::Administration,
+        "Chọn mặc định của tính năng: mở hay đóng",
+        "Choose whether a feature is open or closed by default",
+        run!(mode),
+    )
+    .options(&[
+        Opt::new("feature", Kind::Text(20), "Tính năng", "Feature")
+            .required()
+            .choices(FEATURES),
+        Opt::new("mode", Kind::Text(10), "Chế độ", "Mode")
+            .required()
+            .choices(MODES),
+        SCOPE,
+    ])
+    .managers()
+    .changes()
+    .private(),
+    Spec::new(
+        "access reset",
+        Feature::Administration,
+        "Xóa mọi luật của máy chủ này",
+        "Remove every rule of this server",
+        run!(reset),
+    )
+    .managers()
+    .destroys()
+    .by_hand()
+    .private(),
+    // V1's names for the same thing.
+    Spec::new(
+        "add",
+        Feature::Administration,
+        "Cho một người dùng giọng nói và AI",
+        "Let a person use speech and AI",
+        run!(add),
+    )
+    .options(&[Opt::new("user", Kind::User, "Một người", "One person").required()])
+    .owner()
+    .changes(),
+    Spec::new(
+        "remove",
+        Feature::Administration,
+        "Thu lại quyền dùng giọng nói và AI",
+        "Take speech and AI access back",
+        run!(revoke),
+    )
+    .options(&[Opt::new("user", Kind::User, "Một người", "One person").required()])
+    .owner()
+    .changes(),
+];
+
+fn commands(_: &crate::app::App, typed: &str) -> Vec<String> {
+    registry::all()
+        .map(|spec| spec.path)
+        .filter(|path| path.contains(typed))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The bot's scope belongs to the owner; servers decide for themselves only.
+fn scope(call: &Call) -> Result<Scope, Failure> {
+    match call.text("scope") {
+        Some("bot") if call.is_owner() => Ok(Scope::Bot),
+        Some("bot") => Err(Failure::refuse(call.say(
+            "Chỉ chủ bot đặt được luật toàn bot.",
+            "Only the bot owner sets rules for the whole bot.",
+        ))),
+        _ => Ok(Scope::Server(call.server()?.get())),
+    }
+}
+
+fn rule(call: &Call, effect: Effect) -> Result<Rule, Failure> {
+    let scope = scope(call)?;
+    let refuse = |vi: &str, en: &str| Err(Failure::refuse(call.say(vi, en)));
+    let subject = match (
+        call.user_arg("user"),
+        call.role("role"),
+        call.text("server_id"),
+    ) {
+        (Some(user), None, None) => Subject::User(user),
+        (None, Some(role), None) => Subject::Role(role),
+        (None, None, Some(id)) => match id.trim().parse() {
+            Ok(id) if scope == Scope::Bot && id != 0 => Subject::Server(id),
+            _ => {
+                return refuse(
+                    "Cả máy chủ chỉ dùng với phạm vi toàn bot và một ID đúng.",
+                    "A whole server needs the bot scope and a valid ID.",
+                );
+            }
+        },
+        (None, None, None) => Subject::Everyone,
+        _ => {
+            return refuse(
+                "Chỉ chọn một đối tượng thôi nhé.",
+                "Please choose one subject only.",
+            );
+        }
+    };
+    let target = match (
+        call.text("feature").and_then(Feature::from_name),
+        call.text("command"),
+    ) {
+        (Some(feature), None) => Target::Feature(feature),
+        (None, Some(command)) => {
+            let path = command.trim().trim_start_matches('/').to_owned();
+            let known = registry::all()
+                .any(|spec| spec.path == path || spec.path.starts_with(&format!("{path} ")));
+            if !known {
+                return refuse("Mình không có lệnh đó.", "There is no such command.");
+            }
+            Target::Command(path)
+        }
+        (None, None) if subject != Subject::Everyone => Target::Everything,
+        (None, None) => {
+            return refuse(
+                "Hãy chọn người, vai trò, tính năng hoặc lệnh.",
+                "Please choose a person, role, feature or command.",
+            );
+        }
+        _ => {
+            return refuse(
+                "Chỉ chọn tính năng hoặc lệnh, không chọn cả hai.",
+                "Please choose a feature or a command, not both.",
+            );
+        }
+    };
+    Ok(Rule {
+        scope,
+        subject,
+        target,
+        effect,
+    })
+}
+
+fn shown(call: &Call, rule: &Rule) -> String {
+    let who = match rule.subject {
+        Subject::Everyone => call.say("mọi người", "everybody").to_owned(),
+        Subject::User(id) => format!("<@{id}>"),
+        Subject::Role(id) => format!("<@&{id}>"),
+        Subject::Server(id) => format!("{} `{id}`", call.say("máy chủ", "server")),
+    };
+    let what = match &rule.target {
+        Target::Everything => call.say("mọi thứ", "everything").to_owned(),
+        Target::Feature(feature) => format!("`{}`", feature.name()),
+        Target::Command(path) => format!("`/{path}`"),
+    };
+    let sign = if rule.effect == Effect::Allow {
+        "✅"
+    } else {
+        "⛔"
+    };
+    let place = if rule.scope == Scope::Bot {
+        " (bot)"
+    } else {
+        ""
+    };
+    format!("{sign} {who} → {what}{place}")
+}
+
+async fn allow(call: &Call) -> Answer {
+    add_rule(call, Effect::Allow).await
+}
+
+async fn deny(call: &Call) -> Answer {
+    add_rule(call, Effect::Deny).await
+}
+
+async fn add_rule(call: &Call, effect: Effect) -> Answer {
+    let rule = rule(call, effect)?;
+    let line = shown(call, &rule);
+    let _one_at_a_time = call.app.changing.lock().await;
+    if !call.app.store.add_rule(rule).await? {
+        return Ok(Reply::text(
+            call.say("Luật này đã có rồi.", "That rule exists already."),
+        ));
+    }
+    call.app.refresh_policy().await?;
+    Ok(Reply::text(line))
+}
+
+async fn remove(call: &Call) -> Answer {
+    let _one_at_a_time = call.app.changing.lock().await;
+    let mut gone = Vec::new();
+    for effect in [Effect::Allow, Effect::Deny] {
+        let rule = rule(call, effect)?;
+        let line = shown(call, &rule);
+        if call.app.store.remove_rule(rule).await? {
+            gone.push(line);
+        }
+    }
+    if gone.is_empty() {
+        return Ok(Reply::text(
+            call.say("Không có luật nào như vậy.", "There is no such rule."),
+        ));
+    }
+    call.app.refresh_policy().await?;
+    Ok(Reply::text(format!(
+        "{}\n{}",
+        call.say("Đã gỡ:", "Removed:"),
+        gone.join("\n")
+    )))
+}
+
+async fn list(call: &Call) -> Answer {
+    let scope = scope(call)?;
+    let policy = call.app.policy.get();
+    let modes: Vec<String> = Feature::ALL
+        .iter()
+        .map(|feature| {
+            format!(
+                "`{}`: {}",
+                feature.name(),
+                policy.mode(scope, *feature).name()
+            )
+        })
+        .collect();
+    let rules: Vec<String> = policy
+        .rules()
+        .iter()
+        .filter(|rule| rule.scope == scope)
+        .map(|rule| shown(call, rule))
+        .collect();
+    let rules = if rules.is_empty() {
+        call.say("Chưa có luật nào.", "No rules yet.").to_owned()
+    } else {
+        rules.join("\n")
+    };
+    let text = format!("{}\n\n{rules}", modes.join("\n"));
+    if text.chars().count() > 1900 {
+        return Ok(Reply::text(call.say(
+            "Danh sách dài nên mình gửi thành tệp.",
+            "The list is long, so here is a file.",
+        ))
+        .file("access.txt", text));
+    }
+    Ok(Reply::text(text))
+}
+
+async fn check(call: &Call) -> Answer {
+    let server = call.server()?;
+    let user = call.user_arg("user").unwrap_or(call.actor.user);
+    let member = server.member(&call.context, user).await?;
+    let actor = crate::gateway::actor_of(&call.context, &member);
+    let policy = call.app.policy.get();
+    let settings = call.settings().await?;
+    let mut lines = vec![format!("<@{user}>")];
+    for feature in Feature::ALL {
+        let request = himeko_core::policy::Request {
+            feature: *feature,
+            command: "",
+            level: himeko_core::policy::Level::Everyone,
+        };
+        let decision = policy.check(&actor, &request);
+        let on = settings.is_enabled(*feature);
+        let why = match &decision {
+            himeko_core::policy::Decision::Denied(rule) => shown(call, rule),
+            _ if !on => call
+                .say("máy chủ đã tắt", "switched off by this server")
+                .to_owned(),
+            other => registry::explain(other, call.locale).to_owned(),
+        };
+        lines.push(format!(
+            "{} `{}` — {why}",
+            if decision.is_allowed() && on {
+                "✅"
+            } else {
+                "⛔"
+            },
+            feature.name()
+        ));
+    }
+    Ok(Reply::text(lines.join("\n")))
+}
+
+async fn mode(call: &Call) -> Answer {
+    let scope = scope(call)?;
+    let (Some(feature), Some(mode)) = (
+        call.text("feature").and_then(Feature::from_name),
+        call.text("mode").and_then(Mode::from_name),
+    ) else {
+        return Err(Failure::Internal(
+            "access mode without its arguments".into(),
+        ));
+    };
+    let _one_at_a_time = call.app.changing.lock().await;
+    call.app.store.set_mode(scope, feature, mode).await?;
+    call.app.refresh_policy().await?;
+    Ok(Reply::text(format!(
+        "`{}`: **{}**. {}",
+        feature.name(),
+        mode.name(),
+        call.say("Các luật cũ vẫn được giữ.", "Existing rules were kept.")
+    )))
+}
+
+async fn reset(call: &Call) -> Answer {
+    let _one_at_a_time = call.app.changing.lock().await;
+    let removed = call
+        .app
+        .store
+        .reset_access(Scope::Server(call.server()?.get()))
+        .await?;
+    call.app.refresh_policy().await?;
+    Ok(Reply::text(format!(
+        "{} {removed}",
+        call.say("Số luật đã xóa:", "Rules removed:")
+    )))
+}
+
+const LEGACY: [Feature; 3] = [Feature::Speech, Feature::Intelligence, Feature::Assistance];
+
+fn legacy(user: u64) -> impl Iterator<Item = Rule> {
+    LEGACY.into_iter().map(move |feature| Rule {
+        scope: Scope::Bot,
+        subject: Subject::User(user),
+        target: Target::Feature(feature),
+        effect: Effect::Allow,
+    })
+}
+
+async fn add(call: &Call) -> Answer {
+    let user = call.user_arg("user").unwrap_or_default();
+    let _one_at_a_time = call.app.changing.lock().await;
+    let mut added = false;
+    for rule in legacy(user) {
+        added |= call.app.store.add_rule(rule).await?;
+    }
+    call.app.refresh_policy().await?;
+    let text = if added {
+        call.say(
+            "giờ dùng được giọng nói và AI.",
+            "can use speech and AI now.",
+        )
+    } else {
+        call.say("đã có quyền từ trước.", "had access already.")
+    };
+    Ok(Reply::text(format!("<@{user}> {text}")))
+}
+
+async fn revoke(call: &Call) -> Answer {
+    let user = call.user_arg("user").unwrap_or_default();
+    let _one_at_a_time = call.app.changing.lock().await;
+    let mut removed = false;
+    for rule in legacy(user) {
+        removed |= call.app.store.remove_rule(rule).await?;
+    }
+    call.app.refresh_policy().await?;
+    let text = if removed {
+        call.say(
+            "không còn quyền dùng giọng nói và AI.",
+            "cannot use speech and AI any more.",
+        )
+    } else {
+        call.say("vốn không có quyền.", "had no access.")
+    };
+    Ok(Reply::text(format!("<@{user}> {text}")))
+}

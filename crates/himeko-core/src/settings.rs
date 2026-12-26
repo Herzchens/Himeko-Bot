@@ -1,0 +1,438 @@
+//! What servers and people choose for themselves.
+//!
+//! Every field has a default, so that older documents stay readable.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::policy::Feature;
+
+/// The languages Himeko answers in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Locale {
+    #[default]
+    #[serde(rename = "vi")]
+    Vi,
+    #[serde(rename = "en")]
+    En,
+}
+
+impl Locale {
+    /// From a Discord locale such as `en-GB`. Others have no translation.
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code.split('-').next()? {
+            "vi" => Some(Self::Vi),
+            "en" => Some(Self::En),
+            _ => None,
+        }
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Vi => "vi",
+            Self::En => "en",
+        }
+    }
+
+    /// The person's own choice, then the server's, then what their Discord uses.
+    pub fn choose(user: Option<Self>, server: Option<Self>, client: &str) -> Self {
+        user.or(server)
+            .or_else(|| Self::from_code(client))
+            .unwrap_or(Self::En)
+    }
+
+    pub const fn pick<'a>(self, vi: &'a str, en: &'a str) -> &'a str {
+        match self {
+            Self::Vi => vi,
+            Self::En => en,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gender {
+    #[default]
+    Female,
+    Male,
+}
+
+/// Percent of normal speed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
+pub struct Speed(u16);
+
+impl Speed {
+    pub const MIN: u16 = 25;
+    pub const MAX: u16 = 200;
+
+    pub const fn from_percent(percent: u16) -> Option<Self> {
+        if percent >= Self::MIN && percent <= Self::MAX {
+            Some(Self(percent))
+        } else {
+            None
+        }
+    }
+
+    /// `1.25`; more than two decimals are refused instead of rounded.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().trim_end_matches(['x', 'X']).replace(',', ".");
+        let (whole, part) = text.split_once('.').unwrap_or((&text, ""));
+        if part.len() > 2
+            || !(whole.to_owned() + part)
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let part = format!("{part:0<2}").parse::<u16>().ok()?;
+        Self::from_percent(
+            whole
+                .parse::<u16>()
+                .ok()?
+                .checked_mul(100)?
+                .checked_add(part)?,
+        )
+    }
+
+    pub const fn percent(self) -> u16 {
+        self.0
+    }
+
+    pub fn factor(self) -> f64 {
+        f64::from(self.0) / 100.0
+    }
+}
+
+impl Default for Speed {
+    fn default() -> Self {
+        Self(100)
+    }
+}
+
+impl TryFrom<u16> for Speed {
+    type Error = &'static str;
+
+    fn try_from(percent: u16) -> Result<Self, Self::Error> {
+        Self::from_percent(percent).ok_or("the speed has to be between 25 and 200 percent")
+    }
+}
+
+impl From<Speed> for u16 {
+    fn from(speed: Speed) -> Self {
+        speed.0
+    }
+}
+
+/// Which text channels are read aloud.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Input {
+    /// Only what is asked for, message by message.
+    Manual,
+    /// The chat of the voice channel.
+    VoiceChat,
+    /// The channels linked by the server.
+    Linked,
+    /// The voice chat, linked channels, and any channel that everyone who is
+    /// listening can read anyway.
+    #[default]
+    Combined,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Attribution {
+    Disabled,
+    Always,
+    OnChange,
+    #[default]
+    Smart,
+}
+
+/// When Himeko joins a conversation. It never changes what it may do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Participation {
+    #[default]
+    Explicit,
+    Contextual,
+    Proactive,
+    Natural,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpeechSettings {
+    pub input: Input,
+    pub linked_channels: BTreeSet<u64>,
+    pub attribution: Attribution,
+    /// Seconds of silence after which Smart names the speaker again.
+    pub silence: u32,
+    /// Longest message in characters. 0 leaves only the safety limit.
+    pub max_chars: u32,
+    pub gender: Option<Gender>,
+    /// Says that somebody used a command instead of skipping it silently.
+    pub announce_commands: bool,
+    pub rejoin: bool,
+}
+
+impl Default for SpeechSettings {
+    fn default() -> Self {
+        Self {
+            input: Input::default(),
+            linked_channels: BTreeSet::new(),
+            attribution: Attribution::default(),
+            silence: 30,
+            max_chars: 0,
+            gender: None,
+            announce_commands: false,
+            rejoin: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConversationSettings {
+    pub participation: Participation,
+    /// Where Himeko may speak up unasked. Empty means nowhere.
+    pub channels: BTreeSet<u64>,
+    /// Added to the persona for this server.
+    pub instructions: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Greeting {
+    pub channel: Option<u64>,
+    /// Empty means the default text.
+    pub template: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Onboarding {
+    pub enabled: bool,
+    pub rules_channel: Option<u64>,
+    /// Channel and what it is for.
+    pub guide: BTreeMap<u64, String>,
+    /// Answers newcomers' questions from the server's knowledge.
+    pub intelligent: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerSettings {
+    pub locale: Option<Locale>,
+    pub timezone: Option<String>,
+    /// Names of features the server switched off.
+    pub disabled: BTreeSet<String>,
+    pub speech: SpeechSettings,
+    pub conversation: ConversationSettings,
+    pub welcome: Greeting,
+    pub goodbye: Greeting,
+    pub onboarding: Onboarding,
+    pub suggestion_channel: Option<u64>,
+    /// Map pools by lower-case game name.
+    pub maps: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Invalid {
+    #[error("it is not a settings file: {0}")]
+    Format(String),
+    #[error("unknown setting: {0}")]
+    Unknown(String),
+    #[error("{0} is out of range or too long")]
+    Range(&'static str),
+}
+
+pub const MAX_TEMPLATE: usize = 1500;
+pub const MAX_INSTRUCTIONS: usize = 2000;
+
+impl ServerSettings {
+    pub fn is_enabled(&self, feature: Feature) -> bool {
+        // Switching administration off would leave no way to switch it on.
+        feature == Feature::Administration || !self.disabled.contains(feature.name())
+    }
+
+    pub fn validate(&self) -> Result<(), Invalid> {
+        let long = |text: &str, limit| text.chars().count() > limit;
+        if self.speech.silence > 3600 {
+            return Err(Invalid::Range("speech.silence"));
+        }
+        if self.speech.max_chars > 10_000 {
+            return Err(Invalid::Range("speech.max_chars"));
+        }
+        if self.speech.linked_channels.len() > 50 || self.conversation.channels.len() > 50 {
+            return Err(Invalid::Range("channels"));
+        }
+        if long(&self.conversation.instructions, MAX_INSTRUCTIONS) {
+            return Err(Invalid::Range("conversation.instructions"));
+        }
+        if long(&self.welcome.template, MAX_TEMPLATE) || long(&self.goodbye.template, MAX_TEMPLATE)
+        {
+            return Err(Invalid::Range("template"));
+        }
+        if self.onboarding.guide.len() > 25
+            || self.onboarding.guide.values().any(|text| long(text, 200))
+        {
+            return Err(Invalid::Range("onboarding.guide"));
+        }
+        let pool_too_big = |pool: &Vec<String>| {
+            pool.len() > 100 || pool.iter().any(|map| map.is_empty() || long(map, 60))
+        };
+        if self.maps.len() > 50 || self.maps.values().any(pool_too_big) {
+            return Err(Invalid::Range("maps"));
+        }
+        if let Some(name) = self
+            .disabled
+            .iter()
+            .find(|name| Feature::from_name(name).is_none())
+        {
+            return Err(Invalid::Unknown(name.clone()));
+        }
+        Ok(())
+    }
+
+    /// Holds no secret: secrets are never part of a server's settings.
+    pub fn export(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    /// Reads an exported file and refuses whatever it would have to ignore.
+    pub fn import(text: &str) -> Result<Self, Invalid> {
+        let given: serde_json::Value =
+            serde_json::from_str(text).map_err(|error| Invalid::Format(error.to_string()))?;
+        let settings: Self = serde_json::from_value(given.clone())
+            .map_err(|error| Invalid::Format(error.to_string()))?;
+        settings.validate()?;
+        let known =
+            serde_json::to_value(&settings).map_err(|error| Invalid::Format(error.to_string()))?;
+        match unknown(&given, &known, "") {
+            Some(path) => Err(Invalid::Unknown(path)),
+            None => Ok(settings),
+        }
+    }
+}
+
+fn unknown(given: &serde_json::Value, known: &serde_json::Value, path: &str) -> Option<String> {
+    let (Some(given), Some(known)) = (given.as_object(), known.as_object()) else {
+        return None;
+    };
+    given.iter().find_map(|(key, value)| {
+        let path = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
+        };
+        match known.get(key) {
+            None => Some(path),
+            Some(known) => unknown(value, known, &path),
+        }
+    })
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserSettings {
+    pub locale: Option<Locale>,
+    pub timezone: Option<String>,
+    pub gender: Option<Gender>,
+    pub speed: Speed,
+    /// Keeps their messages out of conversations they did not start.
+    pub private: bool,
+    /// Personal game news go to direct messages only.
+    pub news_in_dm: bool,
+    /// They saw how AI requests are processed.
+    pub informed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speeds_are_exact() {
+        for (text, percent) in [
+            ("1", 100),
+            ("0.25", 25),
+            ("1,5", 150),
+            ("2.00x", 200),
+            ("1.05", 105),
+        ] {
+            assert_eq!(
+                Speed::parse(text).map(Speed::percent),
+                Some(percent),
+                "{text}"
+            );
+        }
+        for text in [
+            "0.24", "2.01", "", ".", "-1", "1.255", "nhanh", "1.5.1", "99999999",
+        ] {
+            assert_eq!(Speed::parse(text), None, "{text}");
+        }
+        assert!(serde_json::from_str::<Speed>("201").is_err());
+    }
+
+    #[test]
+    fn languages_fall_back_in_order() {
+        use Locale::{En, Vi};
+        assert_eq!(Locale::choose(Some(En), Some(Vi), "vi"), En);
+        assert_eq!(Locale::choose(None, Some(Vi), "en-US"), Vi);
+        assert_eq!(Locale::choose(None, None, "vi"), Vi);
+        assert_eq!(Locale::choose(None, None, "fr"), En);
+    }
+
+    #[test]
+    fn an_export_can_be_imported_again() {
+        let mut settings = ServerSettings {
+            timezone: Some("Asia/Ho_Chi_Minh".into()),
+            ..ServerSettings::default()
+        };
+        settings
+            .speech
+            .linked_channels
+            .insert(929_418_407_814_787_113);
+        settings.maps.insert("valorant".into(), vec!["Bind".into()]);
+        settings.onboarding.guide.insert(5, "Luật".into());
+        assert_eq!(ServerSettings::import(&settings.export()), Ok(settings));
+        assert_eq!(ServerSettings::import("{}"), Ok(ServerSettings::default()));
+    }
+
+    #[test]
+    fn an_import_that_would_lose_something_is_refused() {
+        let unknown = |text: &str| ServerSettings::import(text).unwrap_err();
+        assert_eq!(
+            unknown(r#"{"speech":{"slience":3}}"#),
+            Invalid::Unknown("speech.slience".into())
+        );
+        assert_eq!(
+            unknown(r#"{"disabled":["teleport"]}"#),
+            Invalid::Unknown("teleport".into())
+        );
+        assert_eq!(
+            unknown(r#"{"speech":{"silence":99999}}"#),
+            Invalid::Range("speech.silence")
+        );
+        assert!(matches!(unknown("[1"), Invalid::Format(_)));
+        assert!(matches!(
+            unknown(r#"{"speech":{"input":"everything"}}"#),
+            Invalid::Format(_)
+        ));
+    }
+
+    #[test]
+    fn administration_cannot_be_switched_off() {
+        let disabled = ["administration", "speech"].map(str::to_owned).into();
+        let settings = ServerSettings {
+            disabled,
+            ..ServerSettings::default()
+        };
+        assert!(
+            settings.is_enabled(Feature::Administration) && !settings.is_enabled(Feature::Speech)
+        );
+    }
+}

@@ -1,11 +1,43 @@
 //! The dictionary, command prefixes and written knowledge.
 
+use himeko_core::policy::Rule;
 use himeko_core::text::dictionary::normal_key;
 use rusqlite::{OptionalExtension, params};
 
 use crate::{Result, Store};
 
 impl Store {
+    /// Takes over words and rules, once for each source. Existing words stay.
+    pub async fn import(
+        &self,
+        source: &'static str,
+        words: Vec<(String, String)>,
+        rules: Vec<Rule>,
+        now: i64,
+    ) -> Result<bool> {
+        self.write(move |tx| {
+            if tx.execute(
+                "INSERT OR IGNORE INTO imported VALUES (?1, ?2)",
+                params![source, now],
+            )? == 0
+            {
+                return Ok(false);
+            }
+            for (written, spoken) in words {
+                let key = normal_key(&written);
+                tx.execute(
+                    "INSERT OR IGNORE INTO word VALUES (?1, ?2, ?3)",
+                    params![key, written, spoken],
+                )?;
+            }
+            for rule in rules {
+                crate::access::insert(tx, &rule)?;
+            }
+            Ok(true)
+        })
+        .await
+    }
+
     pub async fn words(&self) -> Result<Vec<(String, String)>> {
         self.call(|connection| {
             let mut query = connection.prepare("SELECT written, spoken FROM word ORDER BY key")?;

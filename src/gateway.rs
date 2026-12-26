@@ -1,98 +1,432 @@
-//! The connection to Discord.
+//! The connection to Discord: events in, answers out.
 
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
+use himeko_core::policy::Actor;
+use himeko_core::settings::Locale;
 use serenity::all::{
-    Client, Command, CommandInteraction, Context, CreateCommand, CreateInteractionResponse,
-    CreateInteractionResponseMessage, EditInteractionResponse, EventHandler, GatewayIntents,
-    Interaction, Ready, ShardId, ShardManager,
+    ChannelId, Client, Command, CommandInteraction, CommandType, ComponentInteraction, Context,
+    CreateAutocompleteResponse, CreateInteractionResponse, CreateInteractionResponseMessage,
+    EditInteractionResponse, EventHandler, GatewayIntents, GuildId, Interaction, Member,
+    Permissions, Ready, ResolvedOption, ResolvedValue, ResumedEvent, User,
 };
 use serenity::async_trait;
-use songbird::SerenityInit;
+use songbird::SerenityInit as _;
 
-use crate::config::Config;
+use crate::app::App;
+use crate::call::{Answer, Arg, Args, Call, Failure, Reply};
+use crate::confirm::Refused;
+use crate::registry::{self, Spec};
 
-#[derive(Default)]
+/// Discord waits three seconds for a first sign.
+const PATIENCE: Duration = Duration::from_millis(1500);
+
 struct Handler {
-    /// Exists only once the client has been built.
-    shards: OnceLock<Arc<ShardManager>>,
-}
-
-impl Handler {
-    async fn heartbeat(&self, shard: ShardId) -> Option<Duration> {
-        let runners = self.shards.get()?.runners.lock().await;
-        runners.get(&shard)?.latency
-    }
+    app: Arc<App>,
 }
 
 #[async_trait]
 impl EventHandler for Handler {
     async fn ready(&self, context: Context, ready: Ready) {
-        let ping = CreateCommand::new("ping").description("Measure the connection to Discord");
-        match Command::set_global_commands(&context.http, vec![ping]).await {
-            Ok(_) => tracing::info!(guilds = ready.guilds.len(), "connected"),
+        match Command::set_global_commands(&context.http, registry::for_discord()).await {
+            Ok(commands) => {
+                tracing::info!(
+                    guilds = ready.guilds.len(),
+                    commands = commands.len(),
+                    "connected"
+                );
+            }
             Err(error) => tracing::error!(%error, "cannot register the commands"),
         }
     }
 
+    async fn resume(&self, _: Context, _: ResumedEvent) {
+        tracing::info!("gateway session resumed");
+    }
+
     async fn interaction_create(&self, context: Context, interaction: Interaction) {
-        if let Interaction::Command(command) = interaction
-            && command.data.name == "ping"
-            && let Err(error) =
-                ping(&context, &command, self.heartbeat(context.shard_id).await).await
-        {
-            tracing::warn!(%error, "cannot answer");
+        let result = match interaction {
+            Interaction::Command(command) if command.data.kind == CommandType::ChatInput => {
+                self.command(context, &command).await
+            }
+            Interaction::Autocomplete(command) => self.complete(&context, &command).await,
+            Interaction::Component(click) => self.click(context, &click).await,
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, "cannot answer an interaction");
         }
     }
 }
 
-async fn ping(
-    context: &Context,
-    command: &CommandInteraction,
-    heartbeat: Option<Duration>,
-) -> serenity::Result<()> {
-    let sent = Instant::now();
-    let waiting = CreateInteractionResponseMessage::new().content("...");
-    command
-        .create_response(&context.http, CreateInteractionResponse::Message(waiting))
-        .await?;
-    let rest = sent.elapsed();
-    let text = measured(heartbeat, rest);
-    command
-        .edit_response(&context.http, EditInteractionResponse::new().content(text))
-        .await?;
-    Ok(())
+/// Roles and permissions as Discord sent them with the event.
+fn actor(user: &User, server: Option<GuildId>, member: Option<&Member>) -> Actor {
+    let permissions = member
+        .and_then(|member| member.permissions)
+        .unwrap_or_default();
+    Actor {
+        user: user.id.get(),
+        server: server.map(GuildId::get),
+        roles: member
+            .map(|member| member.roles.iter().map(|role| role.get()).collect())
+            .unwrap_or_default(),
+        manages_server: manages(permissions),
+    }
 }
 
-fn measured(heartbeat: Option<Duration>, rest: Duration) -> String {
-    // Discord answers the first heartbeat only some time after connecting.
-    let heartbeat = heartbeat.map_or_else(
-        || "n/a".to_owned(),
-        |time| format!("{} ms", time.as_millis()),
-    );
-    format!(
-        "Gateway heartbeat: {heartbeat}\nREST round trip: {} ms",
-        rest.as_millis()
-    )
+fn manages(permissions: Permissions) -> bool {
+    permissions.intersects(Permissions::MANAGE_GUILD | Permissions::ADMINISTRATOR)
+}
+
+/// For a member who did not send the event, from what the cache knows.
+pub fn actor_of(context: &Context, member: &Member) -> Actor {
+    let permissions = context
+        .cache
+        .guild(member.guild_id)
+        .map(|guild| {
+            if guild.owner_id == member.user.id {
+                Permissions::all()
+            } else {
+                guild.member_permissions(member)
+            }
+        })
+        .unwrap_or_default();
+    Actor {
+        user: member.user.id.get(),
+        server: Some(member.guild_id.get()),
+        roles: member.roles.iter().map(|role| role.get()).collect(),
+        manages_server: manages(permissions),
+    }
+}
+
+/// The language to answer somebody in.
+pub async fn locale(
+    app: &App,
+    user: u64,
+    server: Option<u64>,
+    client: &str,
+) -> Result<Locale, Failure> {
+    let personal = app.user(user).await?.locale;
+    let shared = match server {
+        Some(server) => app.server(server).await?.locale,
+        None => None,
+    };
+    Ok(Locale::choose(personal, shared, client))
+}
+
+struct From<'a> {
+    user: &'a User,
+    server: Option<GuildId>,
+    member: Option<&'a Member>,
+    channel: ChannelId,
+    client: &'a str,
+}
+
+impl Handler {
+    async fn call(
+        &self,
+        context: Context,
+        from: From<'_>,
+        args: Args,
+        confirmed: bool,
+    ) -> Result<Call, Failure> {
+        let actor = actor(from.user, from.server, from.member);
+        let locale = locale(&self.app, actor.user, actor.server, from.client).await?;
+        Ok(Call {
+            app: Arc::clone(&self.app),
+            context,
+            actor,
+            user: from.user.clone(),
+            channel: from.channel,
+            locale,
+            args,
+            confirmed,
+        })
+    }
+
+    async fn command(
+        &self,
+        context: Context,
+        command: &CommandInteraction,
+    ) -> serenity::Result<()> {
+        let (path, args) = parse(&command.data.name, command.data.options());
+        let http = Arc::clone(&context.http);
+        let fallback = Locale::choose(None, None, &command.locale);
+        let from = From {
+            user: &command.user,
+            server: command.guild_id,
+            member: command.member.as_deref(),
+            channel: command.channel_id,
+            client: &command.locale,
+        };
+        let call = self.call(context, from, args, false).await;
+        let (spec, call) = match (registry::find(&path), call) {
+            (Some(spec), Ok(call)) => (spec, call),
+            (None, _) => {
+                let gone =
+                    fallback.pick("Lệnh này không còn nữa.", "This command no longer exists.");
+                return command
+                    .create_response(&http, first(Reply::text(gone).private()))
+                    .await;
+            }
+            (_, Err(error)) => {
+                let reply = failed(&path, error, fallback);
+                return command.create_response(&http, first(reply)).await;
+            }
+        };
+        let locale = call.locale;
+        let mut running = std::pin::pin!(answer(spec, &call));
+        let reply = tokio::select! {
+            reply = &mut running => reply,
+            () = tokio::time::sleep(PATIENCE) => {
+                let waiting = CreateInteractionResponseMessage::new().ephemeral(spec.private);
+                command.create_response(&http, CreateInteractionResponse::Defer(waiting)).await?;
+                let reply = running.await;
+                if reply.content.is_empty() && reply.embeds.is_empty() && reply.files.is_empty() {
+                    let done = locale.pick("Xong.", "Done.");
+                    return command.edit_response(&http, EditInteractionResponse::new().content(done)).await.map(drop);
+                }
+                return command.edit_response(&http, edit(reply)).await.map(drop);
+            }
+        };
+        command.create_response(&http, first(reply)).await
+    }
+
+    async fn complete(
+        &self,
+        context: &Context,
+        command: &CommandInteraction,
+    ) -> serenity::Result<()> {
+        let Some(focused) = command.data.autocomplete() else {
+            return Ok(());
+        };
+        let (path, _) = parse(&command.data.name, command.data.options());
+        let option = registry::find(&path).and_then(|spec| {
+            spec.options
+                .iter()
+                .find(|option| option.name == focused.name)
+        });
+        let typed = focused.value.to_lowercase();
+        let mut found = option
+            .and_then(|option| option.suggest)
+            .map(|suggest| suggest(&self.app, &typed))
+            .unwrap_or_default();
+        found.truncate(25);
+        let response = found
+            .into_iter()
+            .fold(CreateAutocompleteResponse::new(), |response, value| {
+                response.add_string_choice(crate::call::shorten(&value, 100), value)
+            });
+        command
+            .create_response(
+                &context.http,
+                CreateInteractionResponse::Autocomplete(response),
+            )
+            .await
+    }
+
+    async fn click(&self, context: Context, click: &ComponentInteraction) -> serenity::Result<()> {
+        let http = Arc::clone(&context.http);
+        let mut parts = click.data.custom_id.splitn(3, ':');
+        if parts.next() != Some("confirm") {
+            return Ok(());
+        }
+        let action = parts.next().unwrap_or_default();
+        let key = parts
+            .next()
+            .and_then(|key| u128::from_str_radix(key, 16).ok())
+            .unwrap_or_default();
+        let (user, server) = (click.user.id.get(), click.guild_id.map(GuildId::get));
+        let fallback = Locale::choose(None, None, &click.locale);
+        let pending = match self
+            .app
+            .confirmations
+            .take(key, user, server, click.channel_id.get())
+        {
+            Ok(pending) => pending,
+            Err(Refused::NotYours) => {
+                let text = fallback.pick(
+                    "Chỉ người yêu cầu mới xác nhận được.",
+                    "Only the person who asked can confirm this.",
+                );
+                return click
+                    .create_response(&http, first(Reply::text(text).private()))
+                    .await;
+            }
+            Err(Refused::Gone) => {
+                let text = fallback.pick(
+                    "Yêu cầu này đã hết hạn hoặc đã dùng rồi.",
+                    "This request has expired or was used already.",
+                );
+                return click
+                    .create_response(
+                        &http,
+                        CreateInteractionResponse::UpdateMessage(update(Reply::text(text))),
+                    )
+                    .await;
+            }
+        };
+        if action != "yes" {
+            let text = fallback.pick("Đã hủy.", "Cancelled.");
+            return click
+                .create_response(
+                    &http,
+                    CreateInteractionResponse::UpdateMessage(update(Reply::text(text))),
+                )
+                .await;
+        }
+        // The buttons go first, so that nobody waits in front of a dead one.
+        let text = fallback.pick("Đang làm…", "Working on it…");
+        click
+            .create_response(
+                &http,
+                CreateInteractionResponse::UpdateMessage(update(Reply::text(text))),
+            )
+            .await?;
+        let from = From {
+            user: &click.user,
+            server: click.guild_id,
+            member: click.member.as_ref(),
+            channel: click.channel_id,
+            client: &click.locale,
+        };
+        let reply = match (
+            registry::find(pending.path),
+            self.call(context, from, pending.args, true).await,
+        ) {
+            (Some(spec), Ok(call)) => answer(spec, &call).await,
+            (_, Err(error)) => failed(pending.path, error, fallback),
+            (None, _) => Reply::default(),
+        };
+        click.edit_response(&http, edit(reply)).await.map(drop)
+    }
+}
+
+/// Runs a command and turns a failure into something to read.
+async fn answer(spec: &'static Spec, call: &Call) -> Reply {
+    let result: Answer = match registry::check(spec, call) {
+        Ok(()) => registry::run(spec, call).await,
+        Err(why) => Err(Failure::refuse(why)),
+    };
+    match result {
+        Ok(mut reply) => {
+            reply.private |= spec.private;
+            reply
+        }
+        Err(error) => failed(spec.path, error, call.locale),
+    }
+}
+
+fn failed(path: &str, error: Failure, locale: Locale) -> Reply {
+    if !matches!(error, Failure::Refused(_)) {
+        tracing::error!(command = path, %error, "a command failed");
+    }
+    Reply::text(error.text(locale)).private()
+}
+
+/// The path of the subcommand that was used and its arguments.
+fn parse(name: &str, options: Vec<ResolvedOption<'_>>) -> (String, Args) {
+    let mut path = name.to_owned();
+    let mut args = Args::new();
+    for option in options {
+        let value = match option.value {
+            ResolvedValue::SubCommand(inner) => {
+                let (_, inner) = parse("", inner);
+                path = format!("{name} {}", option.name);
+                args.extend(inner);
+                continue;
+            }
+            ResolvedValue::String(text) => Arg::Text(text.to_owned()),
+            ResolvedValue::Integer(number) => Arg::Integer(number),
+            ResolvedValue::Boolean(yes) => Arg::Boolean(yes),
+            ResolvedValue::User(user, _) => Arg::User(user.id.get()),
+            ResolvedValue::Role(role) => Arg::Role(role.id.get()),
+            ResolvedValue::Channel(channel) => Arg::Channel(channel.id.get()),
+            ResolvedValue::Attachment(file) => Arg::File(Box::new(file.clone())),
+            _ => continue,
+        };
+        args.insert(option.name.to_owned(), value);
+    }
+    (path, args)
+}
+
+fn update(reply: Reply) -> CreateInteractionResponseMessage {
+    let allowed = reply.allowed();
+    CreateInteractionResponseMessage::new()
+        .content(crate::call::shorten(&reply.content, 2000))
+        .embeds(reply.embeds)
+        .components(reply.rows)
+        .files(reply.files)
+        .allowed_mentions(allowed)
+        .ephemeral(reply.private)
+}
+
+pub fn first(reply: Reply) -> CreateInteractionResponse {
+    CreateInteractionResponse::Message(update(reply))
+}
+
+pub fn edit(reply: Reply) -> EditInteractionResponse {
+    let allowed = reply.allowed();
+    let mut edit = EditInteractionResponse::new()
+        .content(crate::call::shorten(&reply.content, 2000))
+        .embeds(reply.embeds)
+        .components(reply.rows)
+        .allowed_mentions(allowed);
+    for file in reply.files {
+        edit = edit.new_attachment(file);
+    }
+    edit
 }
 
 /// Runs until the process is asked to stop or the connection fails for good.
-pub async fn run(config: &Config) -> serenity::Result<()> {
-    let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
-    let handler = Arc::new(Handler::default());
-    let mut client = Client::builder(config.bot.token.expose(), intents)
-        .event_handler_arc(handler.clone())
+pub async fn run(app: Arc<App>) -> serenity::Result<()> {
+    let token = app.config.get().bot.token.clone();
+    let mut cache = serenity::cache::Settings::default();
+    cache.max_messages = 0;
+    cache.cache_users = false;
+    let intents = GatewayIntents::GUILDS
+        | GatewayIntents::GUILD_MEMBERS
+        | GatewayIntents::GUILD_VOICE_STATES
+        | GatewayIntents::GUILD_MESSAGES
+        | GatewayIntents::DIRECT_MESSAGES
+        | GatewayIntents::MESSAGE_CONTENT;
+    let mut client = Client::builder(token.expose(), intents)
+        .cache_settings(cache)
+        .event_handler(Handler {
+            app: Arc::clone(&app),
+        })
         .register_songbird()
         .await?;
-    let shards = client.shard_manager.clone();
-    let _ = handler.shards.set(shards.clone());
+    let shards = Arc::clone(&client.shard_manager);
+    let _ = app.shards.set(Arc::clone(&shards));
+    let _ = app.cache.set(Arc::clone(&client.cache));
     tokio::spawn(async move {
         stop_requested().await;
         tracing::info!("stopping");
         shards.shutdown_all().await;
     });
     client.start_autosharded().await
+}
+
+/// Copies the database from time to time, for as long as the bot runs.
+pub async fn keep_backups(app: Arc<App>) {
+    let storage = app.config.get().storage.clone();
+    let mut every =
+        tokio::time::interval(Duration::from_secs(u64::from(storage.every_hours) * 3600));
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let stamp = crate::time::stamp(crate::app::now());
+        match app
+            .store
+            .back_up(storage.backups.clone(), stamp, storage.keep)
+            .await
+        {
+            Ok(path) => tracing::info!(path = %path.display(), "database backed up and checked"),
+            Err(error) => tracing::error!(%error, "cannot back up the database"),
+        }
+    }
 }
 
 async fn stop_requested() {
@@ -107,19 +441,4 @@ async fn stop_requested() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_heartbeat_that_was_not_measured_is_not_made_up() {
-        let rest = Duration::from_millis(87);
-        assert_eq!(
-            measured(None, rest),
-            "Gateway heartbeat: n/a\nREST round trip: 87 ms"
-        );
-        assert!(measured(Some(Duration::from_millis(41)), rest).contains("41 ms"));
-    }
 }

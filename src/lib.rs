@@ -1,8 +1,18 @@
 //! Himeko, a Discord community assistance and accessibility bot.
 
+pub mod app;
+pub mod call;
 pub mod cli;
+pub mod commands;
 pub mod config;
+pub mod confirm;
+pub mod diagnostics;
 pub mod gateway;
+pub mod import;
+pub mod logging;
+pub mod registry;
+pub mod reload;
+pub mod time;
 
 /// Several crates link TLS, so one backend is chosen before anything dials.
 pub fn ensure_crypto_provider() {

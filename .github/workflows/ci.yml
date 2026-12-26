@@ -19,6 +19,8 @@ env:
   CARGO_TERM_COLOR: always
   # Warnings fail the build, in the vendored crates too.
   RUSTFLAGS: "-D warnings"
+  # Lets /info link to the source of the running version.
+  HIMEKO_REVISION: ${{ github.sha }}
 
 jobs:
   changes:

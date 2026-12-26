@@ -1,0 +1,205 @@
+//! Commands about the bot itself and the person asking.
+
+use std::time::Instant;
+
+use himeko_core::policy::Feature;
+use himeko_core::settings::{Locale, UserSettings};
+use serenity::all::CreateEmbed;
+
+use super::run;
+use crate::call::{Answer, Call, Reply};
+use crate::registry::{self, Choice, Kind, Opt, Spec};
+
+const LANGUAGES: &[Choice] = &[
+    ("vi", "Tiếng Việt", "Vietnamese"),
+    ("en", "Tiếng Anh", "English"),
+    ("auto", "Tự động", "Automatic"),
+];
+
+pub const COMMANDS: &[Spec] = &[
+    Spec::new(
+        "ping",
+        Feature::Utilities,
+        "Đo kết nối tới Discord",
+        "Measure the connection to Discord",
+        run!(ping),
+    ),
+    Spec::new(
+        "info",
+        Feature::Utilities,
+        "Thông tin về Himeko",
+        "About Himeko",
+        run!(info),
+    ),
+    Spec::new(
+        "help",
+        Feature::Utilities,
+        "Các lệnh bạn dùng được",
+        "The commands you can use",
+        run!(help),
+    )
+    .private(),
+    Spec::new(
+        "language",
+        Feature::Utilities,
+        "Ngôn ngữ Himeko trả lời bạn",
+        "The language Himeko answers you in",
+        run!(language),
+    )
+    .options(
+        &[Opt::new("language", Kind::Text(4), "Ngôn ngữ", "Language")
+            .required()
+            .choices(LANGUAGES)],
+    )
+    .changes()
+    .private(),
+    Spec::new(
+        "privacy view",
+        Feature::Utilities,
+        "Xem dữ liệu Himeko lưu về bạn",
+        "See what Himeko stores about you",
+        run!(view),
+    )
+    .private()
+    .by_hand(),
+    Spec::new(
+        "privacy delete",
+        Feature::Utilities,
+        "Xóa dữ liệu Himeko lưu về bạn",
+        "Delete what Himeko stores about you",
+        run!(delete),
+    )
+    .destroys()
+    .private()
+    .by_hand(),
+];
+
+async fn ping(call: &Call) -> Answer {
+    let started = Instant::now();
+    let rest = call
+        .context
+        .http
+        .get_current_user()
+        .await
+        .map(|_| started.elapsed());
+    let heartbeat = call.app.heartbeat(call.context.shard_id).await;
+    let missing = call.say("chưa đo được", "not measured yet");
+    let time = |time: Option<std::time::Duration>| {
+        time.map_or_else(
+            || missing.to_owned(),
+            |time| format!("{} ms", time.as_millis()),
+        )
+    };
+    Ok(Reply::text(format!(
+        "Gateway heartbeat: **{}**\nREST: **{}**",
+        // Discord answers the first heartbeat only some time after connecting.
+        time(heartbeat),
+        time(rest.ok()),
+    )))
+}
+
+pub const REVISION: Option<&str> = option_env!("HIMEKO_REVISION");
+
+/// Where the source of exactly this version is.
+fn source() -> String {
+    let repository = env!("CARGO_PKG_REPOSITORY");
+    REVISION.map_or_else(
+        || repository.to_owned(),
+        |revision| format!("{repository}/tree/{revision}"),
+    )
+}
+
+async fn info(call: &Call) -> Answer {
+    let servers = call.context.cache.guild_count();
+    let embed = CreateEmbed::new()
+        .title("Himeko")
+        .url(source())
+        .description(call.say(
+            "Cô thủ thư khiếm thị của máy chủ: đọc tin nhắn thành tiếng, trò chuyện và giúp mọi người cùng tham gia.",
+            "The blind librarian of your server: reads messages aloud, talks with you and helps everybody take part.",
+        ))
+        .field(call.say("Phiên bản", "Version"), version(), true)
+        .field(call.say("Hoạt động từ", "Running since"), format!("<t:{}:R>", crate::app::now() - i64::try_from(call.app.started.elapsed().as_secs()).unwrap_or(0)), true)
+        .field(call.say("Máy chủ", "Servers"), servers.to_string(), true)
+        .field(
+            call.say("Mã nguồn", "Source code"),
+            format!("[AGPL-3.0]({}) — {}", source(), call.say("đúng phiên bản đang chạy", "of the running version")),
+            false,
+        );
+    Ok(Reply::embed(embed))
+}
+
+pub fn version() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    REVISION.map_or_else(
+        || version.to_owned(),
+        |revision| format!("{version} ({})", revision.get(..7).unwrap_or(revision)),
+    )
+}
+
+async fn help(call: &Call) -> Answer {
+    let settings = call.settings().await?;
+    let policy = call.app.policy.get();
+    let mut embed = CreateEmbed::new().title(call.say("Bạn dùng được", "You can use"));
+    for feature in Feature::ALL {
+        let usable: Vec<String> = registry::all()
+            .filter(|spec| spec.feature == *feature && settings.is_enabled(*feature))
+            .filter(|spec| spec.place == registry::Place::Anywhere || call.actor.server.is_some())
+            .filter(|spec| policy.check(&call.actor, &spec.request()).is_allowed())
+            .map(|spec| format!("`/{}` {}", spec.path, call.locale.pick(spec.vi, spec.en)))
+            .collect();
+        if usable.is_empty() {
+            continue;
+        }
+        let title = super::FEATURES
+            .iter()
+            .find(|(name, ..)| *name == feature.name());
+        let title = title.map_or(feature.name(), |(_, vi, en)| call.locale.pick(vi, en));
+        // A field holds 1024 characters.
+        embed = embed.field(title, crate::call::shorten(&usable.join("\n"), 1024), false);
+    }
+    Ok(Reply::embed(embed))
+}
+
+async fn language(call: &Call) -> Answer {
+    let chosen = call.text("language").and_then(Locale::from_code);
+    call.app
+        .change_user(call.actor.user, move |user: &mut UserSettings| {
+            user.locale = chosen
+        })
+        .await?;
+    let locale = chosen.unwrap_or(call.locale);
+    Ok(Reply::text(locale.pick(
+        "Từ giờ mình nói tiếng Việt với bạn nhé.",
+        "I will speak English with you from now on.",
+    )))
+}
+
+async fn view(call: &Call) -> Answer {
+    let user = call.app.user(call.actor.user).await?;
+    let day = crate::app::now() / 86_400;
+    let usage = call.app.store.usage(day, call.actor.user).await?;
+    let settings = serde_json::to_string_pretty(&*user).unwrap_or_default();
+    Ok(Reply::text(format!(
+        "{}\n```json\n{settings}\n```\n{} {}\n\n{}",
+        call.say("**Cài đặt của bạn**", "**Your settings**"),
+        call.say("Lượt hỏi AI hôm nay:", "AI questions today:"),
+        usage.requests,
+        call.say(
+            "Nội dung tin nhắn không được lưu lại. Mình còn giữ lượt bầu chọn, đăng ký tin game, quyền sử dụng và lịch sử phạt spam giọng nói nếu có. `/privacy delete` xóa cài đặt, số lượt dùng, lượt bầu và đăng ký cá nhân; quyền và lịch sử phạt vẫn ở lại.",
+            "Messages are not stored. I also keep your votes, game news subscriptions, access rules and speech penalties, if there are any. `/privacy delete` removes settings, usage, votes and personal subscriptions; access rules and penalties stay.",
+        ),
+    )))
+}
+
+async fn delete(call: &Call) -> Answer {
+    let removed = call.app.store.forget_user(call.actor.user).await?;
+    call.app.forget(call.actor.user);
+    Ok(Reply::text(format!(
+        "{} ({removed})",
+        call.say(
+            "Mình đã xóa dữ liệu của bạn.",
+            "Your data has been deleted."
+        )
+    )))
+}

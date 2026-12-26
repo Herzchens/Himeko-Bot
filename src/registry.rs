@@ -1,0 +1,507 @@
+//! Every command, once.
+//!
+//! Slash commands, confirmations and the model's tools are all made from this
+//! table and run through [`run`], so none of them can skip a check.
+
+use std::pin::Pin;
+
+use himeko_core::policy::{Decision, Feature, Level, Request, Scope};
+use himeko_core::settings::Locale;
+use serenity::all::{
+    ButtonStyle, CommandOptionType, CreateActionRow, CreateButton, CreateCommand,
+    CreateCommandOption, InstallationContext, InteractionContext, Permissions,
+};
+
+use crate::app::App;
+use crate::call::{Answer, Arg, Call, Failure, Reply};
+use crate::commands;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// With the longest length.
+    Text(u16),
+    /// With both bounds.
+    Integer(i64, i64),
+    Boolean,
+    User,
+    Role,
+    Channel,
+    File,
+}
+
+/// Value, Vietnamese and English.
+pub type Choice = (&'static str, &'static str, &'static str);
+
+#[derive(Clone, Copy)]
+pub struct Opt {
+    pub name: &'static str,
+    pub vi: &'static str,
+    pub en: &'static str,
+    pub kind: Kind,
+    pub required: bool,
+    pub choices: &'static [Choice],
+    pub suggest: Option<fn(&App, &str) -> Vec<String>>,
+}
+
+impl Opt {
+    pub const fn new(name: &'static str, kind: Kind, vi: &'static str, en: &'static str) -> Self {
+        Self {
+            name,
+            vi,
+            en,
+            kind,
+            required: false,
+            choices: &[],
+            suggest: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn choices(mut self, choices: &'static [Choice]) -> Self {
+        self.choices = choices;
+        self
+    }
+
+    #[must_use]
+    pub const fn suggest(mut self, suggest: fn(&App, &str) -> Vec<String>) -> Self {
+        self.suggest = Some(suggest);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    Reads,
+    /// The model has to have it confirmed.
+    Changes,
+    /// Everybody has to confirm it.
+    Destroys,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Anywhere,
+    Server,
+}
+
+pub type Running<'a> = Pin<Box<dyn Future<Output = Answer> + Send + 'a>>;
+
+#[derive(Clone, Copy)]
+pub struct Spec {
+    /// `ping`, or `access allow` for a subcommand.
+    pub path: &'static str,
+    pub feature: Feature,
+    pub level: Level,
+    pub effect: Effect,
+    pub place: Place,
+    /// Whether the answer is for the caller only, also while it is awaited.
+    pub private: bool,
+    /// Whether the model may be offered it.
+    pub tool: bool,
+    pub vi: &'static str,
+    pub en: &'static str,
+    pub options: &'static [Opt],
+    pub run: for<'a> fn(&'a Call) -> Running<'a>,
+}
+
+impl Spec {
+    pub const fn new(
+        path: &'static str,
+        feature: Feature,
+        vi: &'static str,
+        en: &'static str,
+        run: for<'a> fn(&'a Call) -> Running<'a>,
+    ) -> Self {
+        Self {
+            path,
+            feature,
+            level: Level::Everyone,
+            effect: Effect::Reads,
+            place: Place::Anywhere,
+            private: false,
+            tool: true,
+            vi,
+            en,
+            options: &[],
+            run,
+        }
+    }
+
+    #[must_use]
+    pub const fn options(mut self, options: &'static [Opt]) -> Self {
+        self.options = options;
+        self
+    }
+
+    #[must_use]
+    pub const fn changes(mut self) -> Self {
+        self.effect = Effect::Changes;
+        self
+    }
+
+    #[must_use]
+    pub const fn destroys(mut self) -> Self {
+        self.effect = Effect::Destroys;
+        self
+    }
+
+    #[must_use]
+    pub const fn in_server(mut self) -> Self {
+        self.place = Place::Server;
+        self
+    }
+
+    #[must_use]
+    pub const fn private(mut self) -> Self {
+        self.private = true;
+        self
+    }
+
+    /// Never offered to the model.
+    #[must_use]
+    pub const fn by_hand(mut self) -> Self {
+        self.tool = false;
+        self
+    }
+
+    /// For those who manage the server.
+    #[must_use]
+    pub const fn managers(mut self) -> Self {
+        self.level = Level::ServerManager;
+        self.place = Place::Server;
+        self
+    }
+
+    /// For the bot owner, and never for the model.
+    #[must_use]
+    pub const fn owner(mut self) -> Self {
+        self.level = Level::BotOwner;
+        self.tool = false;
+        self.private = true;
+        self
+    }
+
+    fn root(&self) -> &'static str {
+        self.path.split(' ').next().unwrap_or(self.path)
+    }
+
+    pub fn request(&self) -> Request<'static> {
+        Request {
+            feature: self.feature,
+            command: self.path,
+            level: self.level,
+        }
+    }
+}
+
+pub fn all() -> impl Iterator<Item = &'static Spec> {
+    commands::ALL.iter().copied().flatten()
+}
+
+pub fn find(path: &str) -> Option<&'static Spec> {
+    all().find(|spec| spec.path == path)
+}
+
+/// Checks everything that has to hold, and then runs the command.
+pub async fn run(spec: &'static Spec, call: &Call) -> Answer {
+    allowed(spec, call).await?;
+    if spec.effect == Effect::Destroys && !call.confirmed {
+        return Ok(ask(spec, call));
+    }
+    (spec.run)(call).await
+}
+
+/// Whether the caller may use the command here and now.
+pub async fn allowed(spec: &Spec, call: &Call) -> Result<(), Failure> {
+    if spec.place == Place::Server {
+        call.server()?;
+    }
+    let decision = call.app.policy.get().check(&call.actor, &spec.request());
+    if !decision.is_allowed() {
+        return Err(Failure::refuse(explain(&decision, call.locale)));
+    }
+    if !call.settings().await?.is_enabled(spec.feature) {
+        return Err(Failure::refuse(call.say(
+            "Máy chủ này đã tắt tính năng đó.",
+            "This server has switched that feature off.",
+        )));
+    }
+    Ok(())
+}
+
+pub fn explain(decision: &Decision, locale: Locale) -> &'static str {
+    match decision {
+        Decision::Owner | Decision::Allowed => locale.pick("Được phép.", "Allowed."),
+        Decision::NeedsBotOwner => locale.pick(
+            "Chỉ chủ bot dùng được lệnh này.",
+            "Only the bot owner can use this.",
+        ),
+        Decision::NeedsServerManager => locale.pick(
+            "Bạn cần quyền Quản lý máy chủ.",
+            "You need the Manage Server permission.",
+        ),
+        Decision::Denied(_) => locale.pick(
+            "Bạn đang bị chặn dùng tính năng này.",
+            "You are blocked from using this.",
+        ),
+        Decision::NotWhitelisted(Scope::Bot) => locale.pick(
+            "Tính năng này chỉ dành cho người được chủ bot cấp quyền.",
+            "The bot owner has to give you access to this feature.",
+        ),
+        Decision::NotWhitelisted(Scope::Server(_)) => locale.pick(
+            "Tính năng này chỉ dành cho người được máy chủ cấp quyền.",
+            "This server has to give you access to this feature.",
+        ),
+    }
+}
+
+/// Shows exactly what is going to happen, with a button that does it.
+pub fn ask(spec: &'static Spec, call: &Call) -> Reply {
+    let key = call.app.confirmations.ask(
+        call.actor.user,
+        call.actor.server,
+        call.channel.get(),
+        spec.path,
+        call.args.clone(),
+    );
+    let button = |action: &str, label: &str, style| {
+        CreateButton::new(format!("confirm:{action}:{key:x}"))
+            .label(label)
+            .style(style)
+    };
+    let warning = if spec.effect == Effect::Destroys {
+        call.say("\nKhông hoàn tác được.", "\nThis cannot be undone.")
+    } else {
+        ""
+    };
+    let text = format!(
+        "{}\n**/{}** — {}{}{warning}",
+        call.say("Bạn xác nhận chứ?", "Do you confirm this?"),
+        spec.path,
+        call.locale.pick(spec.vi, spec.en),
+        described(call),
+    );
+    let mut reply = Reply::text(text).row(CreateActionRow::Buttons(vec![
+        button("yes", call.say("Xác nhận", "Confirm"), ButtonStyle::Danger),
+        button("no", call.say("Hủy", "Cancel"), ButtonStyle::Secondary),
+    ]));
+    reply.private = spec.private;
+    reply
+}
+
+fn described(call: &Call) -> String {
+    let mut text = String::new();
+    for (name, arg) in &call.args {
+        let value = match arg {
+            Arg::Text(value) => {
+                format!("`{}`", crate::call::shorten(&value.replace('`', "'"), 300))
+            }
+            Arg::Integer(value) => value.to_string(),
+            Arg::Boolean(value) => value.to_string(),
+            Arg::User(id) => format!("<@{id}>"),
+            Arg::Role(id) => format!("<@&{id}>"),
+            Arg::Channel(id) => format!("<#{id}>"),
+            Arg::File(file) => format!("`{}`", file.filename.replace('`', "'")),
+        };
+        text.push_str(&format!("\n• {name}: {value}"));
+    }
+    text
+}
+
+/// The table in Discord's form.
+pub fn for_discord() -> Vec<CreateCommand> {
+    let mut made: Vec<CreateCommand> = Vec::new();
+    let mut roots: Vec<&str> = Vec::new();
+    for spec in all() {
+        if roots.contains(&spec.root()) {
+            continue;
+        }
+        roots.push(spec.root());
+        let below: Vec<&Spec> = all().filter(|other| other.root() == spec.root()).collect();
+        // Discord hides what a member cannot use only for whole commands.
+        let managers = below.iter().all(|spec| spec.level == Level::ServerManager);
+        let everywhere = below.iter().any(|spec| spec.place == Place::Anywhere);
+        let mut command = if spec.path == spec.root() {
+            CreateCommand::new(spec.path)
+                .description(spec.en)
+                .description_localized("vi", spec.vi)
+                .set_options(spec.options.iter().map(option).collect())
+        } else {
+            let (vi, en) = commands::group(spec.root());
+            below.iter().fold(
+                CreateCommand::new(spec.root())
+                    .description(en)
+                    .description_localized("vi", vi),
+                |command, sub| {
+                    let name = sub.path.split(' ').nth(1).unwrap_or(sub.path);
+                    let sub_command =
+                        CreateCommandOption::new(CommandOptionType::SubCommand, name, sub.en)
+                            .description_localized("vi", sub.vi)
+                            .set_sub_options(sub.options.iter().map(option).collect::<Vec<_>>());
+                    command.add_option(sub_command)
+                },
+            )
+        };
+        if managers {
+            command = command.default_member_permissions(Permissions::MANAGE_GUILD);
+        }
+        let mut contexts = vec![InteractionContext::Guild];
+        if everywhere {
+            contexts.push(InteractionContext::BotDm);
+        }
+        made.push(
+            command
+                .contexts(contexts)
+                .integration_types(vec![InstallationContext::Guild]),
+        );
+    }
+    made.extend(commands::context_menus());
+    made
+}
+
+fn option(option: &Opt) -> CreateCommandOption {
+    let kind = match option.kind {
+        Kind::Text(_) => CommandOptionType::String,
+        Kind::Integer(..) => CommandOptionType::Integer,
+        Kind::Boolean => CommandOptionType::Boolean,
+        Kind::User => CommandOptionType::User,
+        Kind::Role => CommandOptionType::Role,
+        Kind::Channel => CommandOptionType::Channel,
+        Kind::File => CommandOptionType::Attachment,
+    };
+    let mut made = CreateCommandOption::new(kind, option.name, option.en)
+        .description_localized("vi", option.vi)
+        .required(option.required)
+        .set_autocomplete(option.suggest.is_some());
+    match option.kind {
+        Kind::Text(longest) => made = made.max_length(longest),
+        // Discord's builder only takes bounds from zero up. `check` holds all.
+        Kind::Integer(low, high) => {
+            if let Ok(low) = u64::try_from(low) {
+                made = made.min_int_value(low);
+            }
+            if let Ok(high) = u64::try_from(high) {
+                made = made.max_int_value(high);
+            }
+        }
+        _ => {}
+    }
+    option.choices.iter().fold(made, |made, (value, vi, en)| {
+        made.add_string_choice_localized(*en, *value, [("vi", *vi)])
+    })
+}
+
+/// Whether arguments fit the options. Discord checks what it sends, but the
+/// model does not.
+pub fn check(spec: &Spec, call: &Call) -> Result<(), String> {
+    for (name, arg) in &call.args {
+        let Some(option) = spec.options.iter().find(|option| option.name == name) else {
+            return Err(format!("unknown argument: {name}"));
+        };
+        let fits = match (option.kind, arg) {
+            (Kind::Text(longest), Arg::Text(value)) => {
+                value.chars().count() <= usize::from(longest)
+                    && (option.choices.is_empty()
+                        || option.choices.iter().any(|(choice, ..)| choice == value))
+            }
+            (Kind::Integer(low, high), Arg::Integer(value)) => (low..=high).contains(value),
+            (Kind::Boolean, Arg::Boolean(_))
+            | (Kind::User, Arg::User(_))
+            | (Kind::Role, Arg::Role(_))
+            | (Kind::Channel, Arg::Channel(_))
+            | (Kind::File, Arg::File(_)) => true,
+            _ => false,
+        };
+        if !fits {
+            return Err(format!("invalid value for {name}"));
+        }
+    }
+    match spec
+        .options
+        .iter()
+        .find(|option| option.required && !call.args.contains_key(option.name))
+    {
+        Some(missing) => Err(format!("missing argument: {}", missing.name)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// Discord refuses the whole list for one mistake.
+    #[test]
+    fn the_table_keeps_discords_limits() {
+        let mut paths = BTreeSet::new();
+        for spec in all() {
+            assert!(paths.insert(spec.path), "{} is there twice", spec.path);
+            let words: Vec<&str> = spec.path.split(' ').collect();
+            assert!(words.len() <= 2, "{}", spec.path);
+            for name in words
+                .iter()
+                .copied()
+                .chain(spec.options.iter().map(|option| option.name))
+            {
+                let fine =
+                    |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-';
+                assert!(
+                    (1..=32).contains(&name.len()) && name.chars().all(fine),
+                    "{name}"
+                );
+            }
+            let texts = spec
+                .options
+                .iter()
+                .flat_map(|option| [option.vi, option.en]);
+            for text in texts.chain([spec.vi, spec.en]) {
+                assert!(
+                    (1..=100).contains(&text.chars().count()),
+                    "{}: {text}",
+                    spec.path
+                );
+            }
+            assert!(spec.options.len() <= 25);
+            let required: Vec<bool> = spec.options.iter().map(|option| option.required).collect();
+            assert!(
+                required.is_sorted_by(|a, b| a >= b),
+                "{}: required options come first",
+                spec.path
+            );
+            for option in spec.options {
+                assert!(
+                    option.choices.len() <= 25
+                        && (option.choices.is_empty() || option.suggest.is_none())
+                );
+            }
+        }
+        let roots: BTreeSet<&str> = all().map(Spec::root).collect();
+        assert!(roots.len() <= 100);
+        for root in roots {
+            let below = all().filter(|spec| spec.root() == root).count();
+            assert!(below <= 25, "{root}");
+            // A command with subcommands cannot be used by itself.
+            assert!(find(root).is_none() || below == 1, "{root}");
+        }
+        assert!(for_discord().len() > 5);
+    }
+
+    #[test]
+    fn what_destroys_or_belongs_to_the_owner_is_not_offered_to_the_model() {
+        for spec in all().filter(|spec| spec.tool) {
+            assert!(
+                spec.level != Level::BotOwner && spec.effect != Effect::Destroys,
+                "{}",
+                spec.path
+            );
+        }
+    }
+}

@@ -3,10 +3,12 @@
 use std::path::PathBuf;
 
 pub const HELP: &str = "\
-Usage: himeko-bot [run | check-config] [--config FILE]
+Usage: himeko-bot [run | check-config | import-v1 FILE] [--config FILE]
 
   run            Connect to Discord (default)
   check-config   Validate the configuration and exit
+  import-v1 FILE Take over the configuration of V1: writes the new
+                 configuration file and fills the database
   --config FILE  Configuration file (default: config.yml)
   --version      Print the version
   --help         Print this help";
@@ -15,6 +17,7 @@ Usage: himeko-bot [run | check-config] [--config FILE]
 pub enum Command {
     Run { path: PathBuf },
     CheckConfig { path: PathBuf },
+    Import { from: PathBuf, path: PathBuf },
     Version,
     Help,
 }
@@ -23,23 +26,28 @@ pub enum Command {
 pub enum Refused {
     #[error("unknown argument: {0}")]
     Unknown(String),
-    #[error("--config needs a file")]
+    #[error("a file name is missing")]
     MissingPath,
 }
 
 pub fn parse(arguments: &[String]) -> Result<Command, Refused> {
     let mut path = PathBuf::from("config.yml");
     let mut check = false;
+    let mut import = None;
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "run" => check = false,
             "check-config" | "--check-config" => check = true,
+            "import-v1" => import = Some(arguments.next().ok_or(Refused::MissingPath)?.into()),
             "--config" => path = arguments.next().ok_or(Refused::MissingPath)?.into(),
             "--version" | "-V" => return Ok(Command::Version),
             "--help" | "-h" => return Ok(Command::Help),
             other => return Err(Refused::Unknown(other.to_owned())),
         }
+    }
+    if let Some(from) = import {
+        return Ok(Command::Import { from, path });
     }
     Ok(if check {
         Command::CheckConfig { path }

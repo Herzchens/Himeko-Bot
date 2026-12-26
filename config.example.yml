@@ -1,8 +1,64 @@
 # Copy to config.yml, which Git ignores, and fill in your own values.
 # Check it with: himeko-bot check-config
+#
+# Only `bot` is required. Every other value below is the default. What changes
+# while the bot runs, such as permissions, the dictionary and the settings of a
+# server, is set with commands and kept in the database.
 
 bot:
   # Discord Developer Portal > Bot > Token
   token: "YOUR_DISCORD_BOT_TOKEN"
   # Your own Discord user ID
   owner_id: 0
+
+storage:
+  database: "himeko.db"
+  # Checked copies of the database
+  backups: "backups"
+  keep: 7
+  every_hours: 24
+
+speech:
+  # gtts: one voice for each language
+  # edge: male and female voices, unofficial, falls back to gtts
+  provider: gtts
+  default_gender: female
+  # edge only: percent and hertz around the voice's own
+  rate: 0
+  pitch: 0
+  voices:
+    vi: { female: "vi-VN-HoaiMyNeural", male: "vi-VN-NamMinhNeural" }
+    en: { female: "en-US-JennyNeural", male: "en-US-GuyNeural" }
+    zh: { female: "zh-CN-XiaoxiaoNeural", male: "zh-CN-YunxiNeural" }
+    ja: { female: "ja-JP-NanamiNeural", male: "ja-JP-KeitaNeural" }
+    ko: { female: "ko-KR-SunHiNeural", male: "ko-KR-InJoonNeural" }
+  # Clean days after a penalty that wipe its history
+  clean_days: 7
+
+intelligence:
+  enabled: false
+  # Cloudflare Workers AI. Use an account on the Workers Free plan: when its
+  # daily quota is used up, Himeko says so and nothing is charged.
+  account_id: ""
+  api_token: ""
+  # gateway: "name-of-an-ai-gateway"
+  model: "@cf/google/gemma-4-26b-a4b-it"
+  fallback_model: "@cf/zai-org/glm-4.7-flash"
+  # Requests a day
+  daily_per_user: 40
+  daily_total: 300
+  # Percent of the total kept for direct questions
+  reserve_percent: 50
+  # Fixed answers to fixed questions
+  answers: {}
+
+bulletin:
+  enabled: true
+  # Names of sources that are not asked
+  without: []
+
+logging:
+  # A webhook in a private channel, for errors of the bot itself
+  webhook_url: ""
+  # info, warn or error
+  webhook_level: warn

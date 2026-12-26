@@ -1,0 +1,200 @@
+//! One use of a command, whether typed, clicked or proposed by the model.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use himeko_core::policy::Actor;
+use himeko_core::settings::{Locale, ServerSettings};
+use serenity::all::{
+    Attachment, ChannelId, Context, CreateActionRow, CreateAllowedMentions, CreateAttachment,
+    CreateEmbed, GuildId, User, UserId,
+};
+
+use crate::app::App;
+
+#[derive(Debug, Clone)]
+pub enum Arg {
+    Text(String),
+    Integer(i64),
+    Boolean(bool),
+    User(u64),
+    Role(u64),
+    Channel(u64),
+    File(Box<Attachment>),
+}
+
+pub type Args = BTreeMap<String, Arg>;
+
+pub struct Call {
+    pub app: Arc<App>,
+    pub context: Context,
+    pub actor: Actor,
+    pub user: User,
+    pub channel: ChannelId,
+    pub locale: Locale,
+    pub args: Args,
+    /// The person already saw and confirmed exactly these arguments.
+    pub confirmed: bool,
+}
+
+macro_rules! argument {
+    ($name:ident, $variant:ident, $type:ty) => {
+        pub fn $name(&self, name: &str) -> Option<$type> {
+            match self.args.get(name)? {
+                Arg::$variant(value) => Some(value.to_owned()),
+                _ => None,
+            }
+        }
+    };
+}
+
+impl Call {
+    argument!(integer, Integer, i64);
+    argument!(boolean, Boolean, bool);
+    argument!(user_arg, User, u64);
+    argument!(role, Role, u64);
+    argument!(channel_arg, Channel, u64);
+    argument!(file, File, Box<Attachment>);
+
+    pub fn text(&self, name: &str) -> Option<&str> {
+        match self.args.get(name)? {
+            Arg::Text(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub const fn say<'a>(&self, vi: &'a str, en: &'a str) -> &'a str {
+        self.locale.pick(vi, en)
+    }
+
+    /// The server's ID. Commands that need one are marked so in the registry.
+    pub fn server(&self) -> Result<GuildId, Failure> {
+        self.actor.server.map(GuildId::new).ok_or_else(|| {
+            Failure::refuse(self.say(
+                "Lệnh này chỉ dùng được trong máy chủ.",
+                "This command only works in a server.",
+            ))
+        })
+    }
+
+    pub async fn settings(&self) -> Result<Arc<ServerSettings>, Failure> {
+        match self.actor.server {
+            Some(server) => Ok(self.app.server(server).await?),
+            None => Ok(Arc::default()),
+        }
+    }
+
+    pub const fn user_id(&self) -> UserId {
+        self.user.id
+    }
+
+    pub fn is_owner(&self) -> bool {
+        self.app.policy.get().is_owner(self.actor.user)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Failure {
+    /// Said to the user as it is.
+    #[error("{0}")]
+    Refused(String),
+    #[error("Discord: {0}")]
+    Discord(Box<serenity::Error>),
+    #[error("{0}")]
+    Store(#[from] himeko_store::Error),
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl From<serenity::Error> for Failure {
+    fn from(error: serenity::Error) -> Self {
+        Self::Discord(Box::new(error))
+    }
+}
+
+impl Failure {
+    pub fn refuse(why: impl Into<String>) -> Self {
+        Self::Refused(why.into())
+    }
+
+    /// What the user reads. The cause goes to the log only.
+    pub fn text(&self, locale: Locale) -> String {
+        match self {
+            Self::Refused(why) => why.clone(),
+            Self::Discord(_) => locale
+                .pick(
+                    "Discord từ chối thao tác này. Hãy kiểm tra quyền của mình trong kênh rồi thử lại nhé.",
+                    "Discord refused this. Please check my permissions in this channel and try again.",
+                )
+                .to_owned(),
+            Self::Store(_) | Self::Internal(_) => locale
+                .pick(
+                    "Mình gặp lỗi bên trong nên chưa làm được. Chủ bot đã được báo.",
+                    "Something went wrong on my side. The bot owner has been told.",
+                )
+                .to_owned(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Reply {
+    pub content: String,
+    pub embeds: Vec<CreateEmbed>,
+    pub rows: Vec<CreateActionRow>,
+    pub files: Vec<CreateAttachment>,
+    /// Seen only by whoever asked.
+    pub private: bool,
+    /// People the message may notify. Nobody else ever is.
+    pub mentions: Vec<UserId>,
+}
+
+impl Reply {
+    pub fn text(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn embed(embed: CreateEmbed) -> Self {
+        Self {
+            embeds: vec![embed],
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn private(mut self) -> Self {
+        self.private = true;
+        self
+    }
+
+    #[must_use]
+    pub fn row(mut self, row: CreateActionRow) -> Self {
+        self.rows.push(row);
+        self
+    }
+
+    #[must_use]
+    pub fn file(mut self, name: &str, text: impl Into<Vec<u8>>) -> Self {
+        self.files.push(CreateAttachment::bytes(text.into(), name));
+        self
+    }
+
+    pub fn allowed(&self) -> CreateAllowedMentions {
+        CreateAllowedMentions::new().users(self.mentions.clone())
+    }
+}
+
+pub type Answer = Result<Reply, Failure>;
+
+/// Cuts at a character, marked, for places where Discord sets the limit.
+pub fn shorten(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut short: String = text.chars().take(limit.saturating_sub(1)).collect();
+    short.push('…');
+    short
+}

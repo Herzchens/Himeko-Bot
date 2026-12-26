@@ -726,12 +726,18 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 name = "himeko-bot"
 version = "2.0.0"
 dependencies = [
+ "himeko-core",
+ "himeko-store",
+ "jiff",
+ "rand",
  "reqwest",
  "rustls",
  "serde",
  "serde-saphyr",
+ "serde_json",
  "serenity",
  "songbird",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",
@@ -744,6 +750,8 @@ version = "0.1.0"
 dependencies = [
  "lingua",
  "rand",
+ "serde",
+ "serde_json",
  "thiserror",
  "unicode-properties",
  "unicode-script",
@@ -1032,6 +1040,48 @@ dependencies = [
 name = "itoa"
 version = "1.0.19"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+
+[[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core",
+ "jiff-static",
+ "jiff-tzdb",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
 
 [[package]]
 name = "jni"

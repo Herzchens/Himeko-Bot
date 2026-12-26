@@ -1,0 +1,54 @@
+//! The commands, by subject.
+
+mod access;
+mod basic;
+mod operate;
+mod server;
+
+pub use basic::version;
+use serenity::all::CreateCommand;
+
+use crate::registry::{Choice, Spec};
+
+pub const ALL: &[&[Spec]] = &[
+    basic::COMMANDS,
+    access::COMMANDS,
+    server::COMMANDS,
+    operate::COMMANDS,
+];
+
+/// Vietnamese and English description of a group of subcommands.
+pub fn group(root: &str) -> (&'static str, &'static str) {
+    match root {
+        "access" => ("Ai được dùng tính năng nào", "Who may use which feature"),
+        "privacy" => ("Dữ liệu của bạn", "Your data"),
+        "server" => ("Các máy chủ có Himeko", "The servers Himeko is in"),
+        "settings" => ("Cài đặt của máy chủ", "Settings of this server"),
+        _ => ("Nhóm lệnh", "A group of commands"),
+    }
+}
+
+pub fn context_menus() -> Vec<CreateCommand> {
+    Vec::new()
+}
+
+/// The features, as choices.
+pub const FEATURES: &[Choice] = &[
+    ("speech", "Đọc tin nhắn", "Speech"),
+    ("intelligence", "Trò chuyện AI", "Intelligence"),
+    ("assistance", "Trợ giúp và tóm tắt", "Assistance"),
+    ("receptionist", "Lễ tân", "Receptionist"),
+    ("community", "Cộng đồng", "Community"),
+    ("bulletin", "Tin game", "Game bulletin"),
+    ("gaming", "Chơi game", "Gaming"),
+    ("utilities", "Tiện ích", "Utilities"),
+    ("administration", "Quản trị", "Administration"),
+];
+
+/// What a command returns, written shorter in the tables.
+macro_rules! run {
+    ($function:path) => {
+        |call| Box::pin($function(call))
+    };
+}
+use run;

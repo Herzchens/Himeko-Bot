@@ -8,6 +8,8 @@ description = "Domain rules of Himeko, free of Discord, network and storage"
 
 [dependencies]
 rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 lingua = { version = "1.8.0", default-features = false, features = ["chinese", "english", "japanese", "korean", "vietnamese"] }
 unicode-properties = { version = "0.1", default-features = false, features = ["emoji"] }
