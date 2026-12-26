@@ -193,6 +193,35 @@ async fn help(call: &Call) -> Answer {
         let title = title.map_or(feature.name(), |(_, vi, en)| call.locale.pick(vi, en));
         embed = embed.field(title, crate::call::shorten(&text, 1024), false);
     }
+    // What is missing here exists all the same, and somebody can open it.
+    let closed: Vec<&str> = [Feature::Speech, Feature::Intelligence]
+        .into_iter()
+        .filter(|feature| {
+            let request = himeko_core::policy::Request {
+                feature: *feature,
+                command: "",
+                level: himeko_core::policy::Level::Everyone,
+            };
+            !settings.is_enabled(*feature) || !policy.check(&call.actor, &request).is_allowed()
+        })
+        .filter_map(|feature| {
+            super::FEATURES
+                .iter()
+                .find(|(name, ..)| *name == feature.name())
+                .map(|(_, vi, en)| call.say(vi, en))
+        })
+        .collect();
+    if !closed.is_empty() {
+        embed = embed.footer(serenity::all::CreateEmbedFooter::new(format!(
+            "{} {}. {}",
+            call.say("Chưa mở cho bạn:", "Not open to you:"),
+            closed.join(", "),
+            call.say(
+                "Hỏi quản lý máy chủ hoặc chủ bot để được dùng.",
+                "Ask a server manager or the bot owner for access."
+            )
+        )));
+    }
     Ok(Reply::embed(embed))
 }
 
@@ -203,7 +232,12 @@ async fn language(call: &Call) -> Answer {
             user.locale = chosen
         })
         .await?;
-    let locale = chosen.unwrap_or(call.locale);
+    let Some(locale) = chosen else {
+        return Ok(Reply::text(call.say(
+            "Từ giờ mình theo ngôn ngữ của máy chủ, hoặc ngôn ngữ Discord của bạn.",
+            "From now on I follow the server's language, or else your Discord language.",
+        )));
+    };
     Ok(Reply::text(locale.pick(
         "Từ giờ mình nói tiếng Việt với bạn nhé.",
         "I will speak English with you from now on.",

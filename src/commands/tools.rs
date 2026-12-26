@@ -2,6 +2,7 @@
 
 use himeko_core::lottery;
 use himeko_core::policy::Feature;
+use himeko_core::settings::Locale;
 use himeko_core::textutil;
 use jiff::Timestamp;
 use jiff::civil::DateTime;
@@ -49,8 +50,8 @@ const ITEMS: Opt = Opt::new(
 const ZONE: Opt = Opt::new(
     "zone",
     Kind::Text(60),
-    "Ví dụ: Asia/Ho_Chi_Minh; để trống để bỏ",
-    "Such as Asia/Ho_Chi_Minh; leave empty to remove",
+    "Ví dụ: Asia/Ho_Chi_Minh; auto để về mặc định; để trống để xem",
+    "Such as Asia/Ho_Chi_Minh; auto for the default; empty to look it up",
 )
 .suggest(zones);
 
@@ -224,8 +225,8 @@ fn zone(call: &Call, name: &str) -> Result<TimeZone, Failure> {
             call.say("Không có múi giờ", "There is no time zone"),
             name.trim().replace('`', "'"),
             call.say(
-                "Dùng tên IANA như Asia/Ho_Chi_Minh.",
-                "Use IANA names such as Asia/Ho_Chi_Minh."
+                "Viết như `Asia/Tokyo`, `Europe/London` hoặc `UTC+7`.",
+                "Write it like `Asia/Tokyo`, `Europe/London` or `UTC+7`."
             )
         ))
     })
@@ -248,7 +249,16 @@ fn table(call: &Call, at: Timestamp, names: &[String]) -> Result<String, Failure
         let time = at.to_zoned_datetime(zone(call, name)?);
         lines.push(format!(
             "**{name}**: {}",
-            time.strftime("%H:%M %a %d/%m/%Y (UTC%:z)")
+            match call.locale {
+                Locale::En => time.strftime("%H:%M %a %d/%m/%Y (UTC%:z)").to_string(),
+                Locale::Vi => format!(
+                    "{} {} {}",
+                    time.strftime("%H:%M"),
+                    ["CN", "T2", "T3", "T4", "T5", "T6", "T7"]
+                        [time.weekday().to_sunday_zero_offset().unsigned_abs() as usize % 7],
+                    time.strftime("%d/%m/%Y (UTC%:z)")
+                ),
+            }
         ));
     }
     Ok(lines.join("\n"))
@@ -275,8 +285,8 @@ async fn time_convert(call: &Call) -> Answer {
     let text = call.text("time").unwrap_or_default().trim().to_owned();
     let local = parse(&text, today).ok_or_else(|| {
         Failure::refuse(call.say(
-            "Mình không hiểu thời gian đó. Viết như 20:00 hoặc 2026-12-31 20:00.",
-            "I do not understand that time. Write 20:00 or 2026-12-31 20:00.",
+            "Mình không hiểu thời gian đó. Viết như `20:00`, `9pm` hoặc `31/12 20:00`.",
+            "I do not understand that time. Write `20:00`, `9pm` or `2026-12-31 20:00`.",
         ))
     })?;
     // Around a change of summer time some local times happen twice or never.
@@ -307,40 +317,71 @@ fn parse(text: &str, today: jiff::civil::Date) -> Option<DateTime> {
         .or_else(|| DateTime::strptime("%Y-%m-%d %H:%M", text).ok())
         .or_else(|| DateTime::strptime("%d/%m/%Y %H:%M", text).ok())
         .or_else(|| {
-            let (hour, minute) = text.split_once([':', 'h'])?;
-            let minute = if minute.is_empty() {
-                0
-            } else {
-                minute.parse().ok()?
-            };
-            Some(
-                today.to_datetime(
-                    jiff::civil::Time::new(hour.trim().parse().ok()?, minute, 0, 0).ok()?,
-                ),
-            )
+            let (day, time) = text.split_once(' ')?;
+            let (day, month) = day.split_once('/')?;
+            let day = jiff::civil::Date::new(today.year(), month.parse().ok()?, day.parse().ok()?);
+            Some(day.ok()?.to_datetime(clock(time)?))
         })
+        .or_else(|| Some(today.to_datetime(clock(text)?)))
+}
+
+/// `20:00`, `20h`, `20h30`, `9pm` or `9:30 am`.
+fn clock(text: &str) -> Option<jiff::civil::Time> {
+    let text = text.trim().to_lowercase();
+    let half = |sign| text.strip_suffix(sign).map(str::trim_end);
+    let (time, later) = match (half("am"), half("pm")) {
+        (Some(time), _) => (time, Some(0)),
+        (_, Some(time)) => (time, Some(12)),
+        _ => (text.as_str(), None),
+    };
+    let (hour, minute) = match time.split_once([':', 'h']) {
+        Some((hour, minute)) => (hour, minute),
+        // A bare number is a time only with "am" or "pm".
+        None => (time, later.map(|_| "")?),
+    };
+    let mut hour: i8 = hour.trim().parse().ok()?;
+    let minute = match minute.trim() {
+        "" => 0,
+        minute => minute.parse().ok()?,
+    };
+    if let Some(later) = later {
+        if !(1..=12).contains(&hour) {
+            return None;
+        }
+        hour = hour % 12 + later;
+    }
+    jiff::civil::Time::new(hour, minute, 0, 0).ok()
 }
 
 async fn time_zone(call: &Call) -> Answer {
-    let name = chosen_zone(call)?;
-    call.app
-        .change_user(call.actor.user, move |user| user.timezone = name)
-        .await?;
+    // Only looking must not change anything.
+    if let Some(name) = chosen_zone(call)? {
+        call.app
+            .change_user(call.actor.user, move |user| user.timezone = name)
+            .await?;
+    }
     Ok(Reply::text(format!(
-        "{} **{}**",
+        "{} **{}**. {}",
         call.say("Múi giờ của bạn:", "Your time zone:"),
-        own_zone(call).await?
+        own_zone(call).await?,
+        call.say(
+            "Đổi: `/time zone zone:Asia/Tokyo`.",
+            "Change it: `/time zone zone:Asia/Tokyo`."
+        )
     )))
 }
 
 async fn time_server(call: &Call) -> Answer {
-    let name = chosen_zone(call)?;
-    let settings = call
-        .app
-        .change_server(call.server()?.get(), move |settings| {
-            settings.timezone = name
-        })
-        .await?;
+    let settings = match chosen_zone(call)? {
+        Some(name) => {
+            call.app
+                .change_server(call.server()?.get(), move |settings| {
+                    settings.timezone = name
+                })
+                .await?
+        }
+        None => call.settings().await?,
+    };
     Ok(Reply::text(format!(
         "{} **{}**",
         call.say("Múi giờ của máy chủ:", "The server's time zone:"),
@@ -348,22 +389,33 @@ async fn time_server(call: &Call) -> Answer {
     )))
 }
 
-fn chosen_zone(call: &Call) -> Result<Option<String>, Failure> {
+/// Nothing if none was given, and an inner nothing for the default.
+fn chosen_zone(call: &Call) -> Result<Option<Option<String>>, Failure> {
     let name = call
         .text("zone")
         .map(str::trim)
         .filter(|name| !name.is_empty());
-    if let Some(name) = name {
-        zone(call, name)?;
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    if name.eq_ignore_ascii_case("auto") {
+        return Ok(Some(None));
     }
-    Ok(name.map(str::to_owned))
+    let zone = zone(call, name)?;
+    // `Tokyo` is kept as `Asia/Tokyo`.
+    let name = zone.iana_name().unwrap_or(name);
+    Ok(Some(Some(name.to_owned())))
 }
 
 fn refused(call: &Call, error: &lottery::Refused) -> Failure {
-    Failure::refuse(format!(
-        "{} ({error})",
-        call.say("Không chọn được", "That is not possible")
-    ))
+    use lottery::Refused;
+    Failure::refuse(match (error, call.locale) {
+        (Refused::Empty, Locale::Vi) => "Chưa có gì để chọn.".to_owned(),
+        (Refused::TooMany(most), Locale::Vi) => format!("Chỉ chọn được tối đa {most}."),
+        (Refused::Reversed, Locale::Vi) => "Số đầu phải nhỏ hơn hoặc bằng số cuối.".to_owned(),
+        (Refused::Weight, Locale::Vi) => "Tỉ lệ phải là số nguyên dương.".to_owned(),
+        (error, Locale::En) => format!("That is not possible: {error}."),
+    })
 }
 
 async fn number(call: &Call) -> Answer {
@@ -484,13 +536,14 @@ async fn convert(call: &Call) -> Answer {
             Ok(Reply::text("").file("result.txt", text))
         }
         Some(Ok(text)) => Ok(Reply::text(format!("```\n{text}\n```"))),
-        Some(Err(why)) => Err(Failure::refuse(format!(
-            "{} ({why})",
-            call.say(
-                "Văn bản này không đổi được",
-                "This text cannot be converted"
-            )
-        ))),
+        Some(Err(why)) => Err(Failure::refuse(match call.locale {
+            Locale::En => format!("This text cannot be converted: {why}."),
+            Locale::Vi => match call.text("operation") {
+                Some("base64_decode") => "Văn bản này không phải Base64 hợp lệ.".to_owned(),
+                Some("url_decode") => "Văn bản này không phải mã URL hợp lệ.".to_owned(),
+                _ => format!("Văn bản này không phải JSON hợp lệ (`{why}`)."),
+            },
+        })),
         None => Err(Failure::refuse(
             call.say("Không có thao tác đó.", "There is no such operation."),
         )),
