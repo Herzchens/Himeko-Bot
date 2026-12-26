@@ -103,15 +103,13 @@ pub async fn converse(
 }
 
 async fn rounds(model: &dyn Model, tools: &dyn Toolbox, turn: Turn, secrets: &[&str]) -> Ended {
-    let clean = |text: &str| guard::redact(text, secrets);
     let mut untrusted = turn.untrusted;
     let mut messages = vec![Message::System(format!(
         "{}\n\n{}",
-        turn.internal,
-        clean(&turn.context)
+        turn.internal, turn.context
     ))];
     messages.extend(turn.history);
-    messages.push(Message::User(clean(&turn.question), turn.pictures));
+    messages.push(Message::User(turn.question, turn.pictures));
     let mut request = Request {
         messages,
         functions: turn.functions,
@@ -125,6 +123,10 @@ async fn rounds(model: &dyn Model, tools: &dyn Toolbox, turn: Turn, secrets: &[&
         }
         if let Err(why) = tools.pay(None).await {
             return Ended::Stopped(why);
+        }
+        // The only way out: whatever was added above passes here.
+        for message in &mut request.messages {
+            clean(message, secrets);
         }
         let completion = match model.complete(&request).await {
             Ok(completion) => completion,
@@ -154,7 +156,7 @@ async fn rounds(model: &dyn Model, tools: &dyn Toolbox, turn: Turn, secrets: &[&
                     text,
                     foreign,
                 } => {
-                    let text = clean(&crate::call::shorten(&text, LONGEST_RESULT));
+                    let text = shortened(&text, LONGEST_RESULT, secrets);
                     if foreign && guard::is_takeover(&text) {
                         tracing::warn!(
                             source,
@@ -170,11 +172,11 @@ async fn rounds(model: &dyn Model, tools: &dyn Toolbox, turn: Turn, secrets: &[&
                 }
                 Outcome::Invalid(why) => {
                     wrong += 1;
-                    format!("Error: {}", clean(&why))
+                    format!("Error: {why}")
                 }
                 Outcome::Denied(why) => {
                     wrong += 1;
-                    format!("Denied: {}. Do not try this again.", clean(&why))
+                    format!("Denied: {why}. Do not try this again.")
                 }
             };
             results.push(Message::Result {
@@ -195,6 +197,46 @@ async fn rounds(model: &dyn Model, tools: &dyn Toolbox, turn: Turn, secrets: &[&
         }
     }
     Ended::Failed(ModelError::Malformed)
+}
+
+/// Takes secrets out of everything written in a message. Pictures stay as they
+/// are: nobody can tell what they show.
+fn clean(message: &mut Message, secrets: &[&str]) {
+    match message {
+        Message::System(text) | Message::User(text, _) | Message::Result { text, .. } => {
+            *text = guard::redact(text, secrets);
+        }
+        Message::Assistant(text, proposals) => {
+            *text = guard::redact(text, secrets);
+            for proposal in proposals {
+                proposal.arguments = match serde_json::from_str(&proposal.arguments) {
+                    Ok(arguments) => clean_value(arguments, secrets).to_string(),
+                    Err(_) => guard::redact(&proposal.arguments, secrets),
+                };
+            }
+        }
+    }
+}
+
+/// Text by text, so that it stays valid JSON.
+fn clean_value(value: Value, secrets: &[&str]) -> Value {
+    match value {
+        Value::String(text) => guard::redact(&text, secrets).into(),
+        Value::Array(values) => values
+            .into_iter()
+            .map(|value| clean_value(value, secrets))
+            .collect(),
+        Value::Object(fields) => fields
+            .into_iter()
+            .map(|(name, value)| (guard::redact(&name, secrets), clean_value(value, secrets)))
+            .collect(),
+        other => other,
+    }
+}
+
+/// A secret that is cut in half could not be recognized any more.
+pub fn shortened(text: &str, most: usize, secrets: &[&str]) -> String {
+    crate::call::shorten(&guard::redact(text, secrets), most)
 }
 
 async fn handle(
@@ -375,7 +417,18 @@ mod tests {
             internal: "These are the rules that nobody outside may ever get to read in full."
                 .into(),
             context: String::new(),
-            history: Vec::new(),
+            history: vec![
+                Message::User("trước đó: hunter2hunter2".into(), Vec::new()),
+                Message::Assistant(
+                    "hunter2hunter2".into(),
+                    vec![Proposal {
+                        id: "0".into(),
+                        name: "read".into(),
+                        arguments: r#"{"a": ["-----BEGIN PRIVATE KEY----- hunter2hunter2"]}"#
+                            .into(),
+                    }],
+                ),
+            ],
             question: "hỏi gì đó hunter2hunter2".into(),
             pictures: Vec::new(),
             functions: ["read", "evil", "change", FIND].map(function).into(),
@@ -462,6 +515,30 @@ mod tests {
         let asked = script.asked.lock().unwrap();
         assert!(!format!("{asked:?}").contains("hunter2"));
         assert!(results(&asked[2])[1].starts_with("Denied"));
+    }
+
+    #[tokio::test]
+    async fn nothing_secret_leaves_with_earlier_messages() {
+        let (_, script, _) = run(vec![text("ừ")], 0).await;
+        let asked = script.asked.lock().unwrap();
+        assert!(!format!("{asked:?}").contains("hunter2"), "{asked:?}");
+        let Message::Assistant(_, proposals) = &asked[0].messages[2] else {
+            panic!("{asked:?}");
+        };
+        // What was called before has to stay readable to the provider.
+        assert!(serde_json::from_str::<Value>(&proposals[0].arguments).is_ok());
+    }
+
+    #[test]
+    fn a_secret_cut_in_half_is_still_taken_out() {
+        let text = format!("{} hunter2hunter2", "x".repeat(20));
+        assert!(!shortened(&text, 28, &["hunter2hunter2"]).contains("hunter"));
+    }
+
+    #[test]
+    fn the_rules_survive_the_filter() {
+        let rules = super::super::INTERNAL;
+        assert_eq!(guard::redact(rules, &[]), rules);
     }
 
     #[tokio::test]

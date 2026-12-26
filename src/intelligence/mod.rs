@@ -263,13 +263,19 @@ impl Intelligence {
             let exchange = Exchange {
                 user,
                 name: call.user.display_name().to_owned(),
-                question: shorten(&ask.question, 600),
+                question: harness::shortened(&ask.question, 600, &secrets),
                 answer: shorten(&text, 1000),
                 at: now(),
             };
             self.memory.remember(audience, exchange);
         }
         let mut reply = compose(text, shown);
+        if !ask.unasked && guard::redact(&ask.question, &secrets) != ask.question {
+            reply.content.push_str(call.say(
+                "\n-# Mình đã bỏ phần trông giống mật khẩu hoặc khóa bí mật trước khi gửi cho AI. Nếu đó là thật, bạn nên đổi nó.",
+                "\n-# I took out what looked like a password or a secret key before asking the AI. If it was real, please change it.",
+            ));
+        }
         if !own.informed {
             call.app
                 .change_user(user, |user| user.informed = true)

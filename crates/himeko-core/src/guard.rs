@@ -69,6 +69,7 @@ pub fn redact(text: &str, known: &[&str]) -> String {
             .unwrap_or(text.len());
         text.replace_range(start..end, REMOVED);
     }
+    let text = without_passwords(&without_signed(&text));
     let edge = |c: char| {
         c.is_whitespace()
             || matches!(
@@ -100,6 +101,109 @@ pub fn redact(text: &str, known: &[&str]) -> String {
             out.push_str(part);
         }
     }
+    out
+}
+
+/// Addresses that hold a password or a signature open something by themselves.
+fn without_signed(text: &str) -> String {
+    const SIGNED: &[&str] = &[
+        "x-amz-signature=",
+        "x-goog-signature=",
+        "signature=",
+        "sig=",
+        "hm=",
+    ];
+    let edge = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '(' | ')');
+    let mut out = String::with_capacity(text.len());
+    for part in text.split_inclusive(edge) {
+        let word = part.trim_end_matches(edge);
+        let opens = word.split_once("://").is_some_and(|(_, address)| {
+            let host = address.split(['/', '?', '#']).next().unwrap_or(address);
+            let password = host
+                .rsplit_once('@')
+                .is_some_and(|(login, _)| login.contains(':'));
+            let query = address.split_once('?').map_or("", |(_, query)| query);
+            password
+                || query.split('&').any(|field| {
+                    let field = field.to_ascii_lowercase();
+                    SIGNED.iter().any(|name| field.starts_with(name))
+                })
+        });
+        if opens {
+            // The name of a setting in front of the address may stay.
+            let start = word
+                .find("://")
+                .and_then(|at| word[..at].rfind('='))
+                .map_or(0, |at| at + 1);
+            out.push_str(&word[..start]);
+            out.push_str(REMOVED);
+            out.push_str(&part[word.len()..]);
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
+}
+
+/// `password=...` and the like, with the shortest value that counts.
+fn without_passwords(text: &str) -> String {
+    const NAMES: &[(&str, usize)] = &[
+        ("password", 4),
+        ("passwd", 4),
+        ("pwd", 4),
+        ("passphrase", 4),
+        ("mật khẩu", 4),
+        ("mat khau", 4),
+        ("secret", 6),
+        ("secret_key", 6),
+        ("private_key", 6),
+        ("api_key", 8),
+        ("api-key", 8),
+        ("apikey", 8),
+        ("token", 16),
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['=', ':']) {
+        let (before, after) = rest.split_at(at + 1);
+        out.push_str(before);
+        rest = after;
+        let name = before[..at]
+            .trim_end_matches([' ', '"', '\'', '`', '*'])
+            .to_lowercase();
+        let Some((_, shortest)) = NAMES.iter().find(|(end, _)| name.ends_with(end)) else {
+            continue;
+        };
+        let value = rest.trim_start_matches([' ', '*', '`']);
+        let start = rest.len() - value.len();
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
+        let (start, value) = match quote {
+            Some(_) => (start + 1, &value[1..]),
+            None => (start, value),
+        };
+        let end = value
+            .find(|c: char| match quote {
+                Some(quote) => c == quote || c == '\n',
+                None => c.is_whitespace() || matches!(c, ',' | ';' | '(' | '`' | '&' | '}'),
+            })
+            .unwrap_or(value.len());
+        let (value, follows) = value.split_at(end);
+        // After a colon there is often just a sentence.
+        let sentence =
+            before.ends_with(':') && quote.is_none() && (value.len() < 6 || !value.is_ascii());
+        // A call such as `input(` is code, not a value.
+        if value.chars().count() < *shortest
+            || sentence
+            || value.starts_with("[đã")
+            || follows.starts_with('(')
+        {
+            continue;
+        }
+        out.push_str(&rest[..start]);
+        out.push_str(REMOVED);
+        rest = follows;
+    }
+    out.push_str(rest);
     out
 }
 
@@ -368,6 +472,48 @@ mod tests {
             "-----BEGIN lễ-----",
         ] {
             assert_eq!(redact(harmless, &[""]), harmless);
+        }
+    }
+
+    #[test]
+    fn passwords_and_signed_addresses_are_taken_out() {
+        for (text, secret) in [
+            ("password=Tr0ub4dor", "Tr0ub4dor"),
+            ("DB_PASSWORD = \"correct horse\"", "correct horse"),
+            ("{\"password\": \"correcthorse\"}", "correcthorse"),
+            ("mật khẩu: abc12345 nhé", "abc12345"),
+            ("Mật Khẩu=abc12345", "abc12345"),
+            ("api_key: 0123456789abcdef", "0123456789abcdef"),
+            ("client_secret=xyz98765", "xyz98765"),
+            ("postgres://me:pa55word@db.example/x", "pa55word"),
+            ("DATABASE_URL=mysql://me:pa55word@db/x?a=b", "pa55word"),
+            (
+                "https://s3.example/a?X-Amz-Date=1&X-Amz-Signature=deadbeef01",
+                "deadbeef01",
+            ),
+            (
+                "https://cdn.discordapp.com/attachments/1/2/a.png?ex=6a&is=6b&hm=c0ffee99&",
+                "c0ffee99",
+            ),
+            ("https://x.blob.example/a?sv=1&sig=c2lnbmVk", "c2lnbmVk"),
+        ] {
+            let clean = redact(text, &[]);
+            assert!(
+                !clean.contains(secret) && clean.contains(REMOVED),
+                "{clean}"
+            );
+            assert_eq!(redact(&clean, &[]), clean, "a second time");
+        }
+        for harmless in [
+            "mật khẩu: là gì vậy?",
+            "Quên password thì làm sao?",
+            "password = input(\"Nhập: \")",
+            "max_tokens=100",
+            "https://example.com/tin?id=5&page=2",
+            "https://example.com/@ai-do",
+            "gặp lúc 8:30 @quán",
+        ] {
+            assert_eq!(redact(harmless, &[]), harmless);
         }
     }
 
