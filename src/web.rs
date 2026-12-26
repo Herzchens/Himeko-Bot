@@ -184,6 +184,9 @@ fn embedded(address: Ipv6Addr) -> Option<std::net::Ipv4Addr> {
 pub fn visible(html: &str) -> String {
     let mut out = String::new();
     let mut rest = html;
+    // Made once, or a page full of tags would take minutes.
+    let lower = html.to_ascii_lowercase();
+    let mut comments = true;
     while let Some(start) = rest.find('<') {
         out.push_str(&rest[..start]);
         let tag = &rest[start..];
@@ -197,12 +200,12 @@ pub fn visible(html: &str) -> String {
             .find(|hidden| *hidden == name);
         let end = match hidden {
             // Everything up to the end of the element.
-            Some(hidden) => find_end(tag, hidden),
-            None if name.starts_with("!") => tag
-                .find("-->")
-                .map(|at| at + 3)
-                .filter(|_| tag.starts_with("<!--"))
-                .or_else(|| tag.find('>').map(|at| at + 1)),
+            Some(hidden) => find_end(&lower[html.len() - tag.len()..], hidden),
+            None if comments && tag.starts_with("<!--") => {
+                let end = tag.find("-->").map(|at| at + 3);
+                comments = end.is_some();
+                end.or_else(|| tag.find('>').map(|at| at + 1))
+            }
             None => tag.find('>').map(|at| at + 1),
         };
         let block = [
@@ -226,9 +229,10 @@ pub fn visible(html: &str) -> String {
     lines.join("\n").trim().to_owned()
 }
 
+/// `tag` is in lower case.
 fn find_end(tag: &str, name: &str) -> Option<usize> {
     let close = format!("</{name}");
-    let at = tag.to_ascii_lowercase().find(&close)?;
+    let at = tag.find(&close)?;
     tag[at..].find('>').map(|end| at + end + 1)
 }
 
@@ -361,5 +365,22 @@ mod tests {
         assert_eq!(visible(html), "Nội quy\n\nMột & hai\n\nA <b> ố R&D");
         assert_eq!(visible("không có thẻ <"), "không có thẻ");
         assert_eq!(visible("<script>dang dở"), "");
+    }
+
+    #[test]
+    fn hostile_pages_are_read_in_time() {
+        let started = std::time::Instant::now();
+        for part in [
+            "<!--a>",
+            "<svg></svg>",
+            "<!--",
+            "<svg>",
+            "<a",
+            "<!--a-->",
+            "<style></style",
+        ] {
+            visible(&part.repeat(1_000_000 / part.len()));
+        }
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
 }
