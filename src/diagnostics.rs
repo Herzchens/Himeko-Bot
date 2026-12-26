@@ -43,10 +43,7 @@ pub async fn report(app: &App, shard: ShardId) -> Result<String, himeko_store::E
         app.dictionary.get().len()
     );
     let speech = &app.speech;
-    let wait = speech.health.percentiles().map_or_else(
-        || "n/a".to_owned(),
-        |(middle, high)| format!("P50 {middle} ms, P95 {high} ms"),
-    );
+    let wait = waits(&speech.health);
     let load = std::sync::atomic::Ordering::Relaxed;
     let _ = writeln!(
         text,
@@ -62,15 +59,45 @@ pub async fn report(app: &App, shard: ShardId) -> Result<String, himeko_store::E
     let ai = &config.intelligence;
     let _ = writeln!(
         text,
-        "Intelligence: {} · {} · {}/{} requests today",
+        "Intelligence: {} · {} · {}/{} requests, {} units today · {} answered, {} failed · answer {}",
         if ai.enabled { "on" } else { "off" },
         ai.model,
         usage.requests,
-        ai.daily_total
+        ai.daily_total,
+        usage.units,
+        app.intelligence.health.played.load(load),
+        app.intelligence.health.failed.load(load),
+        waits(&app.intelligence.health),
+    );
+    if let Some((at, error)) = app.intelligence.last_error() {
+        let _ = writeln!(text, "Last AI error <t:{at}:R>: {error}");
+    }
+    let (working, failing) = app.bulletin.health();
+    let times = app
+        .store
+        .delivery_times(crate::app::now() - 7 * 86_400)
+        .await?;
+    let _ = writeln!(
+        text,
+        "Bulletin: {} · {working} source(s) ok, failing: {} · {}",
+        if config.bulletin.enabled { "on" } else { "off" },
+        if failing.is_empty() {
+            "none".to_owned()
+        } else {
+            crate::call::shorten(&failing.join(", "), 300)
+        },
+        crate::bulletin::delivery::latency(&times),
     );
     let log = crate::logging::state();
     let _ = write!(text, "Log webhook: {} sent, {} dropped", log.0, log.1);
     Ok(text)
+}
+
+fn waits(health: &crate::speech::session::Health) -> String {
+    health.percentiles().map_or_else(
+        || "n/a".to_owned(),
+        |(middle, high)| format!("P50 {middle} ms, P95 {high} ms"),
+    )
 }
 
 /// Memory, threads and processor time of this process, as far as Linux tells.

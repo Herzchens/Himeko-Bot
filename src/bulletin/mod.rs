@@ -95,6 +95,18 @@ impl Desk {
             .cloned()
     }
 
+    /// How many sources answered last time, and which did not.
+    pub fn health(&self) -> (usize, Vec<&'static str>) {
+        let states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut failing: Vec<_> = states
+            .iter()
+            .filter(|(_, state)| state.failures > 0)
+            .map(|(name, _)| *name)
+            .collect();
+        failing.sort_unstable();
+        (states.len() - failing.len(), failing)
+    }
+
     fn set(&self, source: &'static str, state: State) {
         self.states
             .lock()

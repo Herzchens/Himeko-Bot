@@ -196,8 +196,8 @@ async fn view(call: &Call) -> Answer {
         call.say("Lượt hỏi AI hôm nay:", "AI questions today:"),
         usage.requests,
         call.say(
-            "Nội dung tin nhắn không được lưu lại. Mình còn giữ lượt bầu chọn, đăng ký tin game, quyền sử dụng và lịch sử phạt spam giọng nói nếu có. `/privacy delete` xóa cài đặt, số lượt dùng, lượt bầu và đăng ký cá nhân; quyền và lịch sử phạt vẫn ở lại.",
-            "Messages are not stored. I also keep your votes, game news subscriptions, access rules and speech penalties, if there are any. `/privacy delete` removes settings, usage, votes and personal subscriptions; access rules and penalties stay.",
+            "Nội dung tin nhắn không được lưu lại. Trong bộ nhớ tạm, mình nhớ vài câu bạn vừa nói với mình (`/forget` để quên ngay) và kênh bạn vừa nhắn trong 10 phút để gửi tin game. Mình còn giữ lượt bầu chọn, đăng ký tin game, quyền sử dụng và lịch sử phạt spam giọng nói nếu có. `/privacy delete` xóa cài đặt, số lượt dùng, lượt bầu và đăng ký cá nhân; quyền và lịch sử phạt vẫn ở lại.",
+            "Messages are not stored. For a short while, in memory only, I remember what you just told me (`/forget` ends that) and, for 10 minutes, the channel you last wrote in, to send you game news there. I also keep your votes, game news subscriptions, access rules and speech penalties, if there are any. `/privacy delete` removes settings, usage, votes and personal subscriptions; access rules and penalties stay.",
         ),
     )))
 }

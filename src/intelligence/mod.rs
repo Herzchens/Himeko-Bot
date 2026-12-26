@@ -30,7 +30,7 @@ use crate::app::{App, Snapshot, now};
 use crate::call::{Arg, Args, Call, Failure, Reply, shorten};
 use crate::config::Config;
 use crate::registry::{self, Effect, Kind, Place, Spec};
-use crate::speech::session::Future_;
+use crate::speech::session::{Future_, Health};
 
 /// The model never gets these, whatever is configured and whoever asks: they
 /// control who may do what, or show how the bot is set up.
@@ -74,6 +74,7 @@ pub struct Intelligence {
     /// Checking and paying are one step.
     paying: tokio::sync::Mutex<()>,
     last_error: Mutex<Option<(i64, String)>>,
+    pub health: Health,
 }
 
 /// What to ask the model.
@@ -121,6 +122,7 @@ impl Intelligence {
             busy: Mutex::default(),
             paying: tokio::sync::Mutex::new(()),
             last_error: Mutex::default(),
+            health: Health::default(),
         }
     }
 
@@ -224,6 +226,7 @@ impl Intelligence {
             key,
             untrusted,
         };
+        let started = std::time::Instant::now();
         let ended = harness::converse(
             self.model.as_ref(),
             &hands,
@@ -237,16 +240,20 @@ impl Intelligence {
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         let text = match ended {
-            Ended::Answer(text) => text,
-            Ended::Stopped(_) | Ended::Failed(_) | Ended::TooLong if ask.unasked => {
-                return Ok(None);
+            Ended::Answer(text) => {
+                let waited = started.elapsed().as_millis();
+                self.health.heard(u64::try_from(waited).unwrap_or(u64::MAX));
+                text
             }
+            Ended::Stopped(_) if ask.unasked => return Ok(None),
             Ended::Stopped(why) => return Err(Failure::Refused(why)),
-            Ended::Failed(error) => return Err(self.failed(call, &error)),
-            Ended::TooLong => {
-                return Err(
-                    self.failed(call, &ModelError::Network("the turn took too long".into()))
-                );
+            Ended::Failed(_) | Ended::TooLong => {
+                let error = match ended {
+                    Ended::Failed(error) => error,
+                    _ => ModelError::Network("the turn took too long".into()),
+                };
+                let failure = self.failed(call, &error);
+                return if ask.unasked { Ok(None) } else { Err(failure) };
             }
         };
         if ask.unasked && (text.is_empty() || text.to_lowercase().contains(SILENT)) {
@@ -277,6 +284,9 @@ impl Intelligence {
 
     fn failed(&self, call: &Call, error: &ModelError) -> Failure {
         tracing::warn!(%error, "no answer from the model");
+        self.health
+            .failed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut last) = self.last_error.lock() {
             *last = Some((now(), error.to_string()));
         }

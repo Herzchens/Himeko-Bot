@@ -93,14 +93,14 @@ struct State {
 
 #[derive(Default)]
 pub struct Health {
-    /// From the message to its first sound, in milliseconds.
+    /// From the message to its first sound or answer, in milliseconds.
     pub waits: Mutex<VecDeque<u64>>,
     pub played: std::sync::atomic::AtomicU64,
     pub failed: std::sync::atomic::AtomicU64,
 }
 
 impl Health {
-    fn heard(&self, wait: u64) {
+    pub(crate) fn heard(&self, wait: u64) {
         self.played
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
