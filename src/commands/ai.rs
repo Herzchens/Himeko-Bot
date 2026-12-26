@@ -8,6 +8,7 @@ use super::run;
 use super::voice::{EVERYWHERE, USER, set_ban};
 use crate::app::now;
 use crate::call::{Answer, Call, Failure, Reply, shorten};
+use crate::intelligence::terms::Accepted;
 use crate::intelligence::{Ask, gather, may_read, pictures};
 use crate::registry::{Choice, Kind, Opt, Spec};
 
@@ -579,6 +580,16 @@ async fn about(call: &Call, task: &'static str) -> Answer {
     let message: Box<Message> = call
         .message("message")
         .ok_or_else(|| Failure::Internal("a menu without its message".into()))?;
+    let author = message.author.id.get();
+    if !message.author.bot
+        && author != call.actor.user
+        && !Accepted::shares(&*call.app.user(author).await?)
+    {
+        return Err(Failure::refuse(call.say(
+            "Người viết tin này chưa đồng ý điều khoản trò chuyện nên mình không xem được.",
+            "The author of this message has not accepted the terms, so I cannot look at it.",
+        )));
+    }
     let mut text = message.content.clone();
     for embed in &message.embeds {
         for part in [&embed.title, &embed.description].into_iter().flatten() {
@@ -691,8 +702,8 @@ async fn summarize(call: &Call) -> Answer {
         count += found.messages;
         let partial = if found.partial {
             call.say(
-                " (không đầy đủ: kênh quá dài hoặc có người không muốn được đưa vào)",
-                " (not complete: too long, or somebody opted out)",
+                " (không đầy đủ: kênh quá dài hoặc có người chưa đồng ý điều khoản)",
+                " (not complete: too long, or somebody has not accepted the terms)",
             )
         } else {
             ""

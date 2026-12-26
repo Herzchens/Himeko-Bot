@@ -416,7 +416,9 @@ impl Intelligence {
         let last = exchanges.len().saturating_sub(1);
         for (at, exchange) in exchanges.into_iter().enumerate() {
             // Some people do not want to be part of other people's questions.
-            if exchange.user != call.actor.user && call.app.user(exchange.user).await?.private {
+            if exchange.user != call.actor.user
+                && !Accepted::shares(&*call.app.user(exchange.user).await?)
+            {
                 continue;
             }
             // Remembering is not worth losing everybody who may answer.
@@ -659,6 +661,7 @@ impl Intelligence {
         let reason = participation::reason(settings.conversation.participation, &signals);
         let heard = self.memory.overheard(channel, at);
         if signals.open_channel
+            && Accepted::by(&own).is_some()
             && settings.conversation.participation != himeko_core::settings::Participation::Explicit
         {
             let heard = Overheard {
@@ -693,9 +696,17 @@ impl Intelligence {
                 let _typing = (!unasked).then(|| message.channel_id.start_typing(&context.http));
                 let mut about = Vec::new();
                 if let Some(other) = reply_to.filter(|other| other.author.id != me) {
+                    let author = other.author.id.get();
+                    let shared = other.author.bot
+                        || author == call.actor.user
+                        || Accepted::shares(&*app.user(author).await?);
                     about.push((
                         format!("message by {}", other.author.display_name()),
-                        shorten(&other.content, 3000),
+                        if shared {
+                            shorten(&other.content, 3000)
+                        } else {
+                            "(You cannot see it: its author has not accepted the terms.)".into()
+                        },
                     ));
                 }
                 if reason != Reason::Addressed {
@@ -1043,7 +1054,7 @@ pub async fn gather(
                 continue;
             }
             let author = message.author.id.get();
-            if author != reader && app.user(author).await?.private {
+            if author != reader && !Accepted::shares(&*app.user(author).await?) {
                 partial = true;
                 continue;
             }

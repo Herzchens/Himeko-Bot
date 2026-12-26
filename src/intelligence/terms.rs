@@ -20,6 +20,12 @@ impl Accepted {
         (user.terms == VERSION).then_some(Self(()))
     }
 
+    /// Whether what somebody wrote may go along with the question of another
+    /// person: they accepted the terms and do not hide.
+    pub fn shares(user: &UserSettings) -> bool {
+        Self::by(user).is_some() && !user.private
+    }
+
     #[cfg(test)]
     pub const fn for_tests() -> Self {
         Self(())
@@ -161,6 +167,23 @@ pub async fn press(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_words_of_people_who_agreed_go_along() {
+        let user = |terms, private| UserSettings {
+            terms,
+            private,
+            ..UserSettings::default()
+        };
+        assert!(Accepted::shares(&user(VERSION, false)));
+        for other in [
+            user(0, false),
+            user(VERSION - 1, false),
+            user(VERSION, true),
+        ] {
+            assert!(!Accepted::shares(&other));
+        }
+    }
 
     #[test]
     fn only_the_present_terms_count() {
