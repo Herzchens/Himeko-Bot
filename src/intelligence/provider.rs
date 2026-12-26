@@ -388,6 +388,19 @@ fn without_markup(text: &str) -> String {
             .map_or("", |(_, after)| after);
     }
     out.push_str(rest);
+    // `<function=name>...</function>` and marks such as `<|im_end|>`.
+    while let Some(start) = out.find("<function=") {
+        let end = out[start..]
+            .find("</function>")
+            .map_or(out.len(), |at| start + at + "</function>".len());
+        out.replace_range(start..end, "");
+    }
+    while let Some(start) = out.find("<|") {
+        let Some(length) = out[start..].find("|>").filter(|length| *length <= 32) else {
+            break;
+        };
+        out.replace_range(start..start + length + 2, "");
+    }
     out.trim().to_owned()
 }
 

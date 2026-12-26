@@ -268,13 +268,19 @@ impl Store {
     }
 
     /// Everything stored about one person. Penalties, permission rules and what
-    /// they created for others are the community's records, not theirs.
-    pub async fn forget_user(&self, user: u64) -> Result<usize> {
+    /// they created for others are the community's records, not theirs. How much
+    /// they used on the present `day` stays until it is over, because it belongs
+    /// to everybody's limit.
+    pub async fn forget_user(&self, user: u64, day: i64) -> Result<usize> {
         self.write(move |tx| {
             let mut removed = 0;
-            for table in ["user_settings", "usage", "entry", "memory", "conversation"] {
+            for table in ["user_settings", "entry", "memory", "conversation"] {
                 removed += tx.execute(&format!("DELETE FROM {table} WHERE user = ?1"), [user])?;
             }
+            removed += tx.execute(
+                "DELETE FROM usage WHERE user = ?1 AND day < ?2",
+                params![user, day],
+            )?;
             for table in ["outbox", "subscription"] {
                 removed += tx.execute(
                     &format!("DELETE FROM {table} WHERE user = ?1 AND server = 0"),
@@ -374,7 +380,7 @@ mod tests {
                 }
             )]
         );
-        store.forget_user(1).await.unwrap();
+        store.forget_user(1, 1_000_000).await.unwrap();
         assert_eq!(store.sanctions().await.unwrap().len(), 1);
         assert!(store.pardon(1).await.unwrap() && !store.pardon(1).await.unwrap());
     }
@@ -395,7 +401,7 @@ mod tests {
         // The first one is too old by now.
         store.keep_conversation(said(3, 40), 15).await.unwrap();
         assert_eq!(store.forget_conversations(1).await.unwrap(), 1);
-        assert_eq!(store.forget_user(2).await.unwrap(), 1);
+        assert_eq!(store.forget_user(2, 1_000_000).await.unwrap(), 1);
         assert_eq!(store.forget_conversations(3).await.unwrap(), 1);
     }
 
@@ -418,7 +424,7 @@ mod tests {
         assert!(store.forget_memory(1, own[0].id).await.unwrap());
         assert_eq!(store.forget_memories(1).await.unwrap(), 1);
         assert_eq!(store.memories(2).await.unwrap().len(), 1);
-        store.forget_user(2).await.unwrap();
+        store.forget_user(2, 1_000_000).await.unwrap();
         assert!(store.memories(2).await.unwrap().is_empty());
     }
 
@@ -476,5 +482,21 @@ mod tests {
         assert_eq!(store.prefixes().await.unwrap().len(), 1);
         assert_eq!(store.forget_server(0).await.unwrap(), 0);
         assert_eq!(store.words().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn deleting_everything_does_not_refill_the_day() {
+        let store = Store::in_memory().await.unwrap();
+        let one = Usage {
+            requests: 1,
+            units: 0,
+        };
+        for day in [99, 100] {
+            store.spend(day, 1, one).await.unwrap();
+        }
+        store.forget_user(1, 100).await.unwrap();
+        assert_eq!(store.usage(99, 1).await.unwrap(), Usage::default());
+        assert_eq!(store.usage(100, 1).await.unwrap(), one);
+        assert_eq!(store.usage_of_all(100).await.unwrap(), one);
     }
 }

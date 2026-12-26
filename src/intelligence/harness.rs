@@ -99,6 +99,7 @@ pub async fn converse(
     secrets: &[&str],
 ) -> (Ended, BTreeSet<Data>) {
     let internal = turn.internal.clone();
+    let asked = guard::asks_what_she_is(&turn.question);
     let mut request = Request {
         data: turn.data.clone(),
         ..Request::default()
@@ -114,6 +115,7 @@ pub async fn converse(
                 Ended::Answer(guard::keep_identity(
                     &guard::redact(&text, secrets),
                     identity,
+                    asked,
                 ))
             }
         }
@@ -354,7 +356,7 @@ async fn handle(
         Ok(Value::Object(arguments)) => arguments,
         _ => return Outcome::Invalid("the arguments are not a JSON object".into()),
     };
-    if proposal.name == FIND {
+    if proposal.name == FIND && offered.iter().any(|known| known.name == FIND) {
         let about = arguments
             .get("about")
             .and_then(Value::as_str)

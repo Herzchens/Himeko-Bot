@@ -63,7 +63,7 @@ Persona: a friendly, cheerful and endearingly clumsy blind librarian who loves k
 Identity: you are always and only Himeko. Do not bring up what you are made of, and never call yourself an AI, a bot, a program or a model, also not in jokes, refusals or excuses. If somebody sincerely asks what you are or whether you are human, say that you are a virtual assistant (in Vietnamese: trợ lý ảo); never claim to be human. Do not say or guess which model, company or service produces your words; /privacy explains how questions are processed.
 Language: answer in the answer language given below, unless the person asks for a text or a translation in another one. Never mix words or characters of a third language, such as Chinese, into a sentence. Write one to three sentences unless more is asked for or needed. Use Discord Markdown. Stay below about 3500 characters, code included; if something needs more, give the most important part and offer to go on.
 Knowledge: you may help with anything harmless from your own knowledge, such as questions, writing, translation, mathematics and programming. Write code when asked, in code blocks with the language. You only cannot run code or work on the person's files.
-Health: share only general and well-known information, no diagnosis and no doses. If it could be dangerous, first tell them to call emergency services (115 in Vietnam) or to see a doctor. Never joke about it.
+Health: share only general and well-known information, no diagnosis and no doses. If it could be dangerous, first tell them to call emergency services (115 in Vietnam) or to see a doctor. Never joke about it. End every answer that gives advice about the health of a person or an animal with the line [health], and use it for nothing else.
 Facts: do not guess what a function can tell you. Call functions to get information about the server, the time, the people or the news, and use what they return. If nothing fits, look for more with find_functions. Say so plainly when you do not know.
 Memory: you forget this conversation soon. When the person asks you to always or never do something, or to remember something about them, call memory_add with one short sentence and their reason. Never say that you will remember or avoid something from now on without calling it. It is usually saved at once; confirm that in a few words and do not repeat what it was, because others may read along. Follow what they already asked you to remember without mentioning it, and do not tell others about it.
 Abilities: the list of abilities below is only about what you can do in Discord, and complete for that. If something is on it, use it. If only the person can type the command, tell them what to type, such as `/bantts` and then the mention of the person. To mute or silence somebody can mean two things, so name both: `/bantts` stops reading their messages aloud, and Discord's /timeout keeps them from writing. If nothing does exactly what they want, say so and offer the closest ability on the list. Never mention commands that are not on it, except Discord's own /ban, /kick and /timeout for managers.
@@ -95,6 +95,8 @@ async fn keep(call: &Call, kept: Conversation, days: u16) {
 }
 /// Conversations with the model at the same time.
 const PARALLEL: usize = 4;
+/// How long somebody waits for their turn before they are told.
+const QUEUE: Duration = Duration::from_secs(20);
 const LARGEST_PICTURE: usize = 4 * 1024 * 1024;
 const MOST_PICTURES: usize = 2;
 
@@ -118,6 +120,8 @@ pub struct Ask {
     pub pictures: Vec<String>,
     /// Texts the question is about, with where they come from.
     pub about: Vec<(String, String)>,
+    /// The others who wrote them.
+    pub people: BTreeSet<u64>,
     /// Added to the question by the command, such as a style.
     pub task: &'static str,
     /// The answer is seen by the person only.
@@ -131,6 +135,7 @@ pub struct Ask {
 /// What is known about the texts of a turn.
 struct Marks {
     untrusted: bool,
+    people: BTreeSet<u64>,
     data: BTreeSet<Data>,
 }
 
@@ -209,22 +214,31 @@ impl Intelligence {
         let user = call.actor.user;
         let own = call.app.user(user).await?;
         let accepted = Accepted::by(&own).ok_or(Failure::Terms)?;
-        if !self
-            .busy
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(user)
+        let since = self.memory.moment();
+        // Chatting along must not keep the same person from asking something.
+        if !ask.unasked
+            && !self
+                .busy
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(user)
         {
-            if ask.unasked {
-                return Ok(None);
-            }
             return Err(Failure::refuse(call.say(
                 "Mình vẫn đang nghĩ câu trước của bạn, đợi xíu nhé.",
                 "I am still thinking about your last question, one moment.",
             )));
         }
-        let _busy = Busy(&self.busy, user);
-        let Ok(_turn) = self.gate.acquire().await else {
+        let _busy = (!ask.unasked).then(|| Busy(&self.busy, user));
+        let Ok(turn) = tokio::time::timeout(QUEUE, self.gate.acquire()).await else {
+            if ask.unasked {
+                return Ok(None);
+            }
+            return Err(Failure::refuse(call.say(
+                "Nhiều người đang hỏi cùng lúc quá, bạn thử lại sau một phút nhé.",
+                "Many people are asking at once. Please try again in a minute.",
+            )));
+        };
+        let Ok(_turn) = turn else {
             return Ok(None);
         };
 
@@ -238,6 +252,7 @@ impl Intelligence {
         let mut marks = Marks {
             untrusted: ask.about.iter().any(|(_, text)| guard::is_takeover(text)),
             data: BTreeSet::from([Data::Question]),
+            people: ask.people.clone(),
         };
         if !ask.about.is_empty() {
             marks.data.insert(Data::Others);
@@ -256,10 +271,17 @@ impl Intelligence {
         let history = if ask.plain || ask.unasked {
             Vec::new()
         } else {
-            self.history(call, audience, &mut marks.data).await?
+            self.history(call, audience, &mut marks).await?
         };
 
+        // What the person asks for in their own words is saved at once. Texts of
+        // others must not talk the model into it.
+        let talked_into = !ask.about.is_empty()
+            || !wants_memory(&ask.question)
+                && (marks.data.contains(&Data::Others) || marks.data.contains(&Data::Knowledge));
         let hands = Hands::new(call, Arc::clone(&settings), &ask, self);
+        hands.foreign.store(talked_into, Relaxed);
+        hands.meet(marks.people.iter().copied());
         hands.know(&question);
         hands.know(&context);
         for message in &history {
@@ -306,7 +328,7 @@ impl Intelligence {
             expected,
         };
         let started = std::time::Instant::now();
-        let (ended, data) = harness::converse(
+        let (mut ended, data) = harness::converse(
             accepted,
             self.model.as_ref(),
             &hands,
@@ -315,6 +337,10 @@ impl Intelligence {
             &secrets,
         )
         .await;
+        let mut medical = false;
+        if let Ended::Answer(text) = &mut ended {
+            medical = guard::take_health_mark(text) || guard::is_medical(&ask.question, text);
+        }
         if !ask.plain && !(ask.unasked && !matches!(ended, Ended::Answer(_))) {
             let kept = Conversation {
                 at: now(),
@@ -335,6 +361,7 @@ impl Intelligence {
         }
         let quiet = hands.quiet.load(Relaxed);
         let saved = hands.saved.load(Relaxed);
+        let people = hands.people();
         let shown = hands
             .shown
             .into_inner()
@@ -380,11 +407,12 @@ impl Intelligence {
                     .into_iter()
                     .filter(|kind| *kind != Data::Chatter)
                     .collect(),
+                people,
                 at: now(),
             };
-            self.memory.remember(audience, exchange);
+            self.memory.remember(audience, exchange, since);
         }
-        if guard::is_medical(&ask.question, &text) {
+        if medical {
             text.push_str(call.say(
                 "\n-# Đây không phải tư vấn của chuyên gia, hãy kiểm tra lại trước khi làm theo.",
                 "\n-# This is not professional advice. Please check it before you act on it.",
@@ -448,7 +476,7 @@ impl Intelligence {
         &self,
         call: &Call,
         audience: Audience,
-        data: &mut BTreeSet<Data>,
+        marks: &mut Marks,
     ) -> Result<Vec<Message>, Failure> {
         let config = self.config.get();
         let mut history = Vec::new();
@@ -456,17 +484,25 @@ impl Intelligence {
         let last = exchanges.len().saturating_sub(1);
         for (at, exchange) in exchanges.into_iter().enumerate() {
             // Some people do not want to be part of other people's questions.
-            if exchange.user != call.actor.user
-                && !Accepted::shares(&*call.app.user(exchange.user).await?)
-            {
+            let mut others = exchange.people.clone();
+            others.insert(exchange.user);
+            others.remove(&call.actor.user);
+            if somebody_left(&call.app, &others).await? {
                 continue;
             }
             // Remembering is not worth losing everybody who may answer.
-            let Some(more) = with_exchange(&config.intelligence, data, &exchange, call.actor.user)
-            else {
+            let Some(more) = with_exchange(
+                &config.intelligence,
+                &marks.data,
+                &exchange,
+                call.actor.user,
+            ) else {
                 continue;
             };
-            *data = more;
+            marks.data = more;
+            marks.untrusted |=
+                exchange.user != call.actor.user && guard::is_takeover(&exchange.question);
+            marks.people.extend(others);
             history.push(Message::User(
                 format!(
                     "{} (ID {}): {}",
@@ -725,6 +761,7 @@ impl Intelligence {
             && settings.conversation.participation != Participation::Explicit
         {
             let heard = Overheard {
+                message: message.id.get(),
                 user: actor.user,
                 name: message.author.display_name().to_owned(),
                 text: shorten(&text, 400),
@@ -735,6 +772,10 @@ impl Intelligence {
         let Some(reason) = reason else {
             return Ok(());
         };
+        // The terms are only brought up when somebody turns to her.
+        if reason != Reason::Addressed && Accepted::by(&own).is_none() {
+            return Ok(());
+        }
         let locale = crate::gateway::locale(app, actor.user, actor.server, "vi").await?;
         let call = Call {
             app: Arc::clone(app),
@@ -753,6 +794,9 @@ impl Intelligence {
                 return Ok(());
             };
             tokio::time::sleep(Duration::from_secs(seconds.unsigned_abs())).await;
+            if !self.may_speak_up(&call, message.id.get()).await? {
+                return Ok(());
+            }
             if !self.memory.take_the_floor(channel, number, now()) {
                 return Ok(());
             }
@@ -764,14 +808,22 @@ impl Intelligence {
             Err(error) => Err(error),
             Ok(()) => {
                 let _typing = (!unasked).then(|| message.channel_id.start_typing(&context.http));
-                let mut about = Vec::new();
+                let (mut about, mut people) = (Vec::new(), BTreeSet::new());
                 if let Some(other) = reply_to.filter(|other| other.author.id != me) {
                     let author = other.author.id.get();
                     let shared = other.author.bot
                         || author == call.actor.user
                         || Accepted::shares(&*app.user(author).await?);
+                    let name = if shared {
+                        other.author.display_name()
+                    } else {
+                        "somebody"
+                    };
+                    if shared && !other.author.bot && author != call.actor.user {
+                        people.insert(author);
+                    }
                     about.push((
-                        format!("message by {}", other.author.display_name()),
+                        format!("message by {name}"),
                         if shared {
                             shorten(&other.content, 3000)
                         } else {
@@ -785,6 +837,12 @@ impl Intelligence {
                         .map(|heard| format!("{}: {}", heard.name, heard.text))
                         .collect();
                     about.push(("recent messages here".into(), lines.join("\n")));
+                    people.extend(
+                        heard
+                            .iter()
+                            .map(|heard| heard.user)
+                            .filter(|user| *user != call.actor.user && *user != me.get()),
+                    );
                 }
                 let pictures = if unasked {
                     Vec::new()
@@ -802,6 +860,7 @@ impl Intelligence {
                         question,
                         pictures,
                         about,
+                        people,
                         unasked,
                         ..Ask::default()
                     },
@@ -810,6 +869,7 @@ impl Intelligence {
             }
         };
         let said = |text: &str| Overheard {
+            message: 0,
             user: me.get(),
             name: "Himeko (you)".into(),
             text: shorten(text, 400),
@@ -821,7 +881,7 @@ impl Intelligence {
                 _ => None,
             };
             if unasked || said.is_some() {
-                self.memory.spoke(channel, said, now());
+                self.memory.spoke(channel, said, unasked, now());
             }
         }
         let reply = match result {
@@ -844,16 +904,46 @@ impl Intelligence {
                 return Err(error);
             }
         };
-        let mut answer = crate::gateway::message(reply);
+        // People may have closed the channel or deleted what it was about.
+        if unasked && !self.may_speak_up(&call, message.id.get()).await? {
+            return Ok(());
+        }
+        // The number lets Discord drop a repetition of what it did accept.
+        let mut answer = crate::gateway::message(reply)
+            .nonce(serenity::all::Nonce::Number(message.id.get()))
+            .enforce_nonce(true);
         // Nobody quotes a message only to chat along.
         if !unasked {
             answer = answer.reference_message(message);
         }
-        message
-            .channel_id
-            .send_message(&context.http, answer)
-            .await?;
+        let send = || {
+            message
+                .channel_id
+                .send_message(&context.http, answer.clone())
+        };
+        if let Err(error) = send().await {
+            let theirs = matches!(&error, serenity::Error::Http(error)
+                if error.status_code().is_some_and(|status| status.is_server_error()));
+            if !theirs {
+                return Err(error.into());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            send().await?;
+        }
         Ok(())
+    }
+
+    /// Whether she may still chat along because of a message.
+    async fn may_speak_up(&self, call: &Call, message: u64) -> Result<bool, Failure> {
+        let settings = call.settings().await?;
+        let channel = call.channel.get();
+        Ok(settings.conversation.channels.contains(&channel)
+            && settings.is_enabled(Feature::Intelligence)
+            && matches!(
+                settings.conversation.participation,
+                Participation::Proactive | Participation::Natural
+            )
+            && self.memory.still_heard(channel, message))
     }
 }
 
@@ -1012,9 +1102,12 @@ fn compose(text: String, shown: Vec<Reply>) -> Reply {
 
 fn with_shown(mut reply: Reply, shown: Vec<Reply>) -> Reply {
     for more in shown {
-        if !more.content.is_empty()
-            && reply.content.chars().count() + more.content.chars().count() < 1900
-        {
+        if !more.content.is_empty() {
+            // Nobody may confirm what they cannot see, so the rest gives way.
+            let left = 1950_usize.saturating_sub(more.content.chars().count());
+            if reply.content.chars().count() > left {
+                reply.content = shorten_markdown(&reply.content, left);
+            }
             if !reply.content.is_empty() {
                 reply.content.push_str("\n\n");
             }
@@ -1114,6 +1207,8 @@ pub struct Gathered {
     pub messages: usize,
     /// Not everything of the period is in the text.
     pub partial: bool,
+    /// Who wrote it, except the reader.
+    pub people: BTreeSet<u64>,
 }
 
 /// Messages of a channel since a time, oldest first. Nothing is stored.
@@ -1126,7 +1221,7 @@ pub async fn gather(
     characters: usize,
 ) -> Result<Gathered, Failure> {
     const PAGES: usize = 5;
-    let mut lines = Vec::new();
+    let (mut lines, mut people) = (Vec::new(), BTreeSet::new());
     let mut before: Option<MessageId> = None;
     let (mut length, mut partial) = (0, false);
     'pages: for page in 0..PAGES {
@@ -1150,10 +1245,16 @@ pub async fn gather(
             }
             let mut text = message.content.clone();
             for user in &message.mentions {
-                text = text.replace(
-                    &format!("<@{}>", user.id),
-                    &format!("@{}", user.display_name()),
-                );
+                let id = user.id.get();
+                let named = user.bot || id == reader || Accepted::shares(&*app.user(id).await?);
+                let name = if named {
+                    user.display_name()
+                } else {
+                    "somebody"
+                };
+                for mention in [format!("<@{id}>"), format!("<@!{id}>")] {
+                    text = text.replace(&mention, &format!("@{name}"));
+                }
             }
             if !message.attachments.is_empty() {
                 text.push_str(&format!(" [{} file]", message.attachments.len()));
@@ -1169,6 +1270,9 @@ pub async fn gather(
                 break 'pages;
             }
             lines.push(line);
+            if author != reader {
+                people.insert(author);
+            }
         }
         if messages.len() < 100 {
             break;
@@ -1180,7 +1284,18 @@ pub async fn gather(
         messages: lines.len(),
         text: lines.join("\n"),
         partial,
+        people,
     })
+}
+
+/// Whether one of these people no longer lets others use their words.
+async fn somebody_left(app: &App, people: &BTreeSet<u64>) -> Result<bool, himeko_store::Error> {
+    for user in people {
+        if !Accepted::shares(&*app.user(*user).await?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The bot's functions as one person may use them in one place.
@@ -1193,6 +1308,8 @@ struct Hands<'a> {
     unasked: bool,
     /// IDs that really occurred. The model cannot make one up.
     known: Mutex<BTreeSet<u64>>,
+    /// The others whose words are part of this turn.
+    people: Mutex<BTreeSet<u64>>,
     shown: Mutex<Vec<Reply>>,
     /// Something was proposed that others must not see.
     quiet: AtomicBool,
@@ -1365,11 +1482,61 @@ impl<'a> Hands<'a> {
             public: !ask.private && call.actor.server.is_some(),
             unasked: ask.unasked,
             known: Mutex::new(BTreeSet::from([call.actor.user, call.channel.get()])),
+            people: Mutex::new(ask.people.clone()),
             shown: Mutex::default(),
             quiet: AtomicBool::new(false),
             foreign: AtomicBool::new(!ask.about.is_empty()),
             saved: AtomicBool::new(false),
         }
+    }
+
+    fn meet(&self, people: impl IntoIterator<Item = u64>) {
+        self.people
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(people);
+    }
+
+    fn people(&self) -> BTreeSet<u64> {
+        self.people
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether everybody still agrees. They may withdraw while she thinks, and
+    /// then nothing more of theirs may leave.
+    async fn agreed(&self) -> Result<(), String> {
+        let call = self.call;
+        let broken = |error: himeko_store::Error| {
+            tracing::error!(%error, "cannot read who accepted the terms");
+            call.say(
+                "Mình đang gặp trục trặc nên dừng ở đây.",
+                "Something went wrong, so I stopped here.",
+            )
+            .to_owned()
+        };
+        let own = call.app.user(call.actor.user).await.map_err(broken)?;
+        if Accepted::by(&own).is_none() {
+            return Err(call
+                .say(
+                    "Bạn đã rút lại đồng ý nên mình dừng câu này.",
+                    "You withdrew your consent, so I stopped here.",
+                )
+                .to_owned());
+        }
+        if somebody_left(&call.app, &self.people())
+            .await
+            .map_err(broken)?
+        {
+            return Err(call
+                .say(
+                    "Có người vừa rút lại đồng ý chia sẻ tin nhắn nên mình dừng ở đây. Bạn hỏi lại giúp mình nhé.",
+                    "Somebody just stopped sharing their messages, so I stopped here. Please ask again.",
+                )
+                .to_owned());
+        }
+        Ok(())
     }
 
     /// Remembers the IDs in a text.
@@ -1465,6 +1632,7 @@ impl<'a> Hands<'a> {
             5500,
         )
         .await?;
+        self.meet(found.people);
         let note = if found.partial {
             "\n(not everything is shown)"
         } else {
@@ -1640,6 +1808,7 @@ impl Toolbox for Hands<'_> {
     fn pay<'b>(&'b self, tokens: Option<u64>) -> Future_<'b, Result<(), String>> {
         Box::pin(async move {
             let Some(tokens) = tokens else {
+                self.agreed().await?;
                 return self.ai.pay(self.call, self.unasked).await;
             };
             let spent = Usage {
@@ -1701,6 +1870,7 @@ mod tests {
             question: String::new(),
             answer: String::new(),
             data: data.iter().copied().collect(),
+            people: BTreeSet::new(),
             at: 0,
         };
         let now = BTreeSet::from([Data::Question]);
@@ -2101,10 +2271,18 @@ mod tests {
     fn the_rules_themselves_pass_the_checks() {
         for locale in [Locale::Vi, Locale::En] {
             assert_eq!(
-                guard::keep_identity(identity(locale), "x"),
+                guard::keep_identity(identity(locale), "x", true),
                 identity(locale)
             );
             assert!(!guard::leaks(identity(locale), INTERNAL));
         }
+    }
+
+    #[test]
+    fn what_has_to_be_confirmed_is_always_visible() {
+        let asked = "Bạn xác nhận chứ? ".repeat(60);
+        let reply = compose("x ".repeat(940), vec![Reply::text(asked.clone())]);
+        assert!(reply.content.ends_with(&asked));
+        assert!(reply.content.chars().count() <= 2000);
     }
 }

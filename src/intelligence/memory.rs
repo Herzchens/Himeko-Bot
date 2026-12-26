@@ -22,11 +22,15 @@ pub struct Exchange {
     pub answer: String,
     /// What the answer may be based on.
     pub data: BTreeSet<Data>,
+    /// The others whose words it may be based on.
+    pub people: BTreeSet<u64>,
     pub at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Overheard {
+    /// Discord's number of the message, or 0 for what she said.
+    pub message: u64,
     pub user: u64,
     pub name: String,
     pub text: String,
@@ -58,12 +62,51 @@ struct Place {
     touched: i64,
 }
 
+/// When something had to be forgotten, so that an answer which was already on
+/// its way does not bring it back.
 #[derive(Default)]
-pub struct Memory(Mutex<HashMap<Audience, Place>>);
+struct Forgotten {
+    latest: u64,
+    /// Everything from before this counts as forgotten.
+    floor: u64,
+    users: HashMap<u64, u64>,
+    places: HashMap<Audience, u64>,
+}
+
+impl Forgotten {
+    const LIMIT: usize = 10_000;
+
+    fn next(&mut self) -> u64 {
+        self.latest += 1;
+        if self.users.len() + self.places.len() >= Self::LIMIT {
+            self.users.clear();
+            self.places.clear();
+            self.floor = self.latest;
+        }
+        self.latest
+    }
+}
+
+#[derive(Default)]
+pub struct Memory {
+    places: Mutex<HashMap<Audience, Place>>,
+    forgotten: Mutex<Forgotten>,
+}
 
 impl Memory {
     fn places(&self) -> MutexGuard<'_, HashMap<Audience, Place>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.places.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn forgotten(&self) -> MutexGuard<'_, Forgotten> {
+        self.forgotten
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The present moment, for `remember`.
+    pub fn moment(&self) -> u64 {
+        self.forgotten().latest
     }
 
     fn with<T>(&self, audience: Audience, now: i64, act: impl FnOnce(&mut Place) -> T) -> T {
@@ -88,7 +131,22 @@ impl Memory {
         act(place)
     }
 
-    pub fn remember(&self, audience: Audience, exchange: Exchange) {
+    /// `since` is the moment at which the question was asked. Whatever was to be
+    /// forgotten in the meantime stays forgotten.
+    pub fn remember(&self, audience: Audience, exchange: Exchange, since: u64) {
+        // Held until it is stored, so that nothing is forgotten in between.
+        let forgotten = self.forgotten();
+        let later = |at: Option<&u64>| at.is_some_and(|at| *at > since);
+        if forgotten.floor > since
+            || later(forgotten.places.get(&audience))
+            || later(forgotten.users.get(&exchange.user))
+            || exchange
+                .people
+                .iter()
+                .any(|user| later(forgotten.users.get(user)))
+        {
+            return;
+        }
         self.with(audience, exchange.at, |place| {
             if place.exchanges.len() >= EXCHANGES {
                 place.exchanges.pop_front();
@@ -135,9 +193,14 @@ impl Memory {
     }
 
     /// What came of it, or of an answer in a channel where she may speak up.
-    pub fn spoke(&self, channel: u64, said: Option<Overheard>, now: i64) {
+    pub fn spoke(&self, channel: u64, said: Option<Overheard>, unasked: bool, now: i64) {
         self.with(Audience::Channel(channel), now, |place| {
-            place.speaking = None;
+            if unasked {
+                place.speaking = None;
+            } else {
+                // Who waited for a pause sees that she has just said something.
+                place.waiting = None;
+            }
             place.interjected = Some(now);
             place.messages_since = 0;
             match said {
@@ -151,6 +214,20 @@ impl Memory {
                 None => place.silences = place.silences.saturating_add(1),
             }
         });
+    }
+
+    /// Somebody deleted their message.
+    pub fn unhear(&self, channel: u64, message: u64) {
+        if let Some(place) = self.places().get_mut(&Audience::Channel(channel)) {
+            place.overheard.retain(|heard| heard.message != message);
+        }
+    }
+
+    /// Whether a message was neither deleted nor forgotten.
+    pub fn still_heard(&self, channel: u64, message: u64) -> bool {
+        self.places()
+            .get(&Audience::Channel(channel))
+            .is_some_and(|place| place.overheard.iter().any(|heard| heard.message == message))
     }
 
     pub fn overheard(&self, channel: u64, now: i64) -> Vec<Overheard> {
@@ -181,17 +258,25 @@ impl Memory {
 
     /// Everything one person said, everywhere.
     pub fn forget_user(&self, user: u64) {
+        let mut forgotten = self.forgotten();
+        let now = forgotten.next();
+        forgotten.users.insert(user, now);
         let mut places = self.places();
         places.retain(
             |audience, _| !matches!(audience, Audience::Person(_, owner) if *owner == user),
         );
         for place in places.values_mut() {
-            place.exchanges.retain(|exchange| exchange.user != user);
+            place
+                .exchanges
+                .retain(|exchange| exchange.user != user && !exchange.people.contains(&user));
             place.overheard.retain(|heard| heard.user != user);
         }
     }
 
     pub fn forget(&self, audience: Audience) {
+        let mut forgotten = self.forgotten();
+        let now = forgotten.next();
+        forgotten.places.insert(audience, now);
         self.places().remove(&audience);
     }
 }
@@ -207,6 +292,7 @@ mod tests {
             question: question.into(),
             answer: "ừ".into(),
             data: BTreeSet::new(),
+            people: BTreeSet::new(),
             at,
         }
     }
@@ -214,7 +300,7 @@ mod tests {
     #[test]
     fn audiences_never_mix() {
         let memory = Memory::default();
-        memory.remember(Audience::Person(5, 1), exchange(1, "bí mật", 0));
+        memory.remember(Audience::Person(5, 1), exchange(1, "bí mật", 0), 0);
         for other in [
             Audience::Channel(5),
             Audience::Person(5, 2),
@@ -229,7 +315,7 @@ mod tests {
     fn memory_is_short_and_bounded() {
         let memory = Memory::default();
         for at in 0..20 {
-            memory.remember(Audience::Channel(1), exchange(1, &at.to_string(), at));
+            memory.remember(Audience::Channel(1), exchange(1, &at.to_string(), at), 0);
         }
         let kept = memory.recall(Audience::Channel(1), 20);
         assert_eq!((kept.len(), kept[0].question.as_str()), (EXCHANGES, "12"));
@@ -239,7 +325,7 @@ mod tests {
                 .is_empty()
         );
         for channel in 0..2000 {
-            memory.remember(Audience::Channel(channel), exchange(1, "x", 0));
+            memory.remember(Audience::Channel(channel), exchange(1, "x", 0), 0);
         }
         assert!(memory.places().len() <= PLACES);
     }
@@ -247,12 +333,13 @@ mod tests {
     #[test]
     fn somebody_can_be_forgotten() {
         let memory = Memory::default();
-        memory.remember(Audience::Channel(1), exchange(1, "a", 0));
-        memory.remember(Audience::Channel(1), exchange(2, "b", 0));
-        memory.remember(Audience::Person(1, 1), exchange(1, "c", 0));
+        memory.remember(Audience::Channel(1), exchange(1, "a", 0), 0);
+        memory.remember(Audience::Channel(1), exchange(2, "b", 0), 0);
+        memory.remember(Audience::Person(1, 1), exchange(1, "c", 0), 0);
         memory.overhear(
             1,
             Overheard {
+                message: 7,
                 user: 1,
                 name: "A".into(),
                 text: "d".into(),
@@ -273,11 +360,12 @@ mod tests {
     #[test]
     fn the_time_since_the_last_words_is_known() {
         let memory = Memory::default();
-        memory.remember(Audience::Channel(1), exchange(1, "a", 10));
-        memory.spoke(1, None, 20);
+        memory.remember(Audience::Channel(1), exchange(1, "a", 10), 0);
+        memory.spoke(1, None, true, 20);
         memory.overhear(
             1,
             Overheard {
+                message: 7,
                 user: 2,
                 name: "B".into(),
                 text: "x".into(),
@@ -295,6 +383,7 @@ mod tests {
             memory.overhear(
                 1,
                 Overheard {
+                    message: 7,
                     user: 2,
                     name: "B".into(),
                     text: "x".into(),
@@ -307,9 +396,9 @@ mod tests {
         assert!(memory.take_the_floor(1, second, 6));
         let third = hear(7);
         assert!(!memory.take_the_floor(1, third, 11), "she is speaking");
-        memory.spoke(1, None, 12);
+        memory.spoke(1, None, true, 12);
         assert!(memory.take_the_floor(1, third, 13));
-        memory.spoke(1, None, 14);
+        memory.spoke(1, None, true, 14);
         assert!(!memory.take_the_floor(1, third, 15), "nothing new");
         // People who never stop do not keep her out.
         let fourth = hear(20);
@@ -318,5 +407,57 @@ mod tests {
         // An attempt that got lost does not either.
         let last = hear(41);
         assert!(memory.take_the_floor(1, last, 40 + ATTEMPT));
+    }
+
+    #[test]
+    fn an_answer_on_its_way_does_not_undo_forgetting() {
+        let memory = Memory::default();
+        let since = memory.moment();
+        memory.forget_user(1);
+        let mut about_one = exchange(2, "b", 0);
+        about_one.people.insert(1);
+        memory.remember(Audience::Channel(1), exchange(1, "a", 0), since);
+        memory.remember(Audience::Channel(1), about_one.clone(), since);
+        assert!(memory.recall(Audience::Channel(1), 0).is_empty());
+        memory.remember(Audience::Channel(1), exchange(3, "c", 0), since);
+        memory.remember(Audience::Channel(1), about_one, memory.moment());
+        assert_eq!(memory.recall(Audience::Channel(1), 0).len(), 2);
+        // What quotes them goes with them.
+        memory.forget_user(1);
+        assert_eq!(memory.recall(Audience::Channel(1), 0).len(), 1);
+        let since = memory.moment();
+        memory.forget(Audience::Channel(1));
+        memory.remember(Audience::Channel(1), exchange(3, "c", 0), since);
+        assert!(memory.recall(Audience::Channel(1), 0).is_empty());
+    }
+
+    #[test]
+    fn an_answer_is_a_pause_but_not_the_end_of_her_own_turn() {
+        let memory = Memory::default();
+        let hear = |message, at| {
+            memory.overhear(
+                1,
+                Overheard {
+                    message,
+                    user: 2,
+                    name: "B".into(),
+                    text: "x".into(),
+                    at,
+                },
+            )
+        };
+        let first = hear(1, 0);
+        memory.spoke(1, None, false, 2);
+        assert!(!memory.take_the_floor(1, first, 4), "she just answered");
+        let second = hear(2, 5);
+        assert!(memory.take_the_floor(1, second, 9));
+        let third = hear(3, 10);
+        memory.spoke(1, None, false, 11);
+        assert!(!memory.take_the_floor(1, third, 14));
+        let fourth = hear(4, 15);
+        assert!(!memory.take_the_floor(1, fourth, 19), "she still speaks");
+        assert!(memory.still_heard(1, 4));
+        memory.unhear(1, 4);
+        assert!(!memory.still_heard(1, 4) && memory.still_heard(1, 3));
     }
 }

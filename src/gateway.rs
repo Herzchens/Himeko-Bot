@@ -11,8 +11,8 @@ use serenity::all::{
     ComponentInteractionDataKind, Context, CreateAutocompleteResponse, CreateInteractionResponse,
     CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage,
     EditInteractionResponse, EventHandler, GatewayIntents, Guild, GuildId, Interaction, Member,
-    Message, MessageFlags, Permissions, Ready, ResolvedOption, ResolvedTarget, ResolvedValue,
-    ResumedEvent, RoleId, User, UserId, VoiceState,
+    Message, MessageFlags, MessageId, Permissions, Ready, ResolvedOption, ResolvedTarget,
+    ResolvedValue, ResumedEvent, RoleId, User, UserId, VoiceState,
 };
 use serenity::async_trait;
 use serenity::http::Http;
@@ -73,6 +73,30 @@ impl EventHandler for Handler {
         }
         if let Err(error) = answered {
             tracing::warn!(%error, "cannot answer a message");
+        }
+    }
+
+    async fn message_delete(
+        &self,
+        _: Context,
+        channel: ChannelId,
+        message: MessageId,
+        _: Option<GuildId>,
+    ) {
+        let memory = &self.app.intelligence.memory;
+        memory.unhear(channel.get(), message.get());
+    }
+
+    async fn message_delete_bulk(
+        &self,
+        _: Context,
+        channel: ChannelId,
+        messages: Vec<MessageId>,
+        _: Option<GuildId>,
+    ) {
+        for message in messages {
+            let memory = &self.app.intelligence.memory;
+            memory.unhear(channel.get(), message.get());
         }
     }
 

@@ -245,14 +245,18 @@ async fn hide(call: &Call) -> Answer {
 }
 
 async fn delete(call: &Call) -> Answer {
-    let removed = call.app.store.forget_user(call.actor.user).await?;
+    let removed = call
+        .app
+        .store
+        .forget_user(call.actor.user, crate::app::now() / 86_400)
+        .await?;
     call.app.forget_user(call.actor.user).await;
     call.app.intelligence.memory.forget_user(call.actor.user);
     Ok(Reply::text(format!(
         "{} ({removed})",
         call.say(
-            "Mình đã xóa dữ liệu của bạn.",
-            "Your data has been deleted."
+            "Mình đã xóa dữ liệu của bạn. Riêng số lượt hỏi hôm nay được giữ tới hết ngày.",
+            "Your data has been deleted. Only the number of today's questions stays until the day is over."
         )
     )))
 }

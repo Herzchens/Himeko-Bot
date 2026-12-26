@@ -1,5 +1,7 @@
 //! Conversation, explanations, summaries and what the server teaches Himeko.
 
+use std::collections::BTreeSet;
+
 use himeko_core::policy::Feature;
 use himeko_core::settings::Participation;
 use serenity::all::{ChannelId, Message};
@@ -614,6 +616,10 @@ async fn about(call: &Call, task: &'static str) -> Answer {
         Ask {
             task,
             about: vec![(source, shorten(&text, 8000))],
+            people: BTreeSet::from([author])
+                .into_iter()
+                .filter(|author| !message.author.bot && *author != call.actor.user)
+                .collect(),
             pictures,
             private: true,
             plain: true,
@@ -677,6 +683,7 @@ async fn summarize(call: &Call) -> Answer {
     channels.dedup();
     let hours = call.integer("hours");
     let (mut about, mut notes, mut count) = (Vec::new(), Vec::new(), 0);
+    let mut people = BTreeSet::new();
     for channel in &channels {
         if !may_read(&call.context, server, *channel, call.user_id()).await {
             return Err(Failure::refuse(format!(
@@ -704,6 +711,7 @@ async fn summarize(call: &Call) -> Answer {
         )
         .await?;
         count += found.messages;
+        people.extend(found.people);
         let partial = if found.partial {
             call.say(
                 " (không đầy đủ: kênh quá dài hoặc có người chưa đồng ý điều khoản)",
@@ -734,6 +742,7 @@ async fn summarize(call: &Call) -> Answer {
             task: SUMMARY,
             question: focus,
             about,
+            people,
             private: true,
             plain: true,
             long: true,

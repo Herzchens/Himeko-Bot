@@ -1,5 +1,8 @@
 //! What people agree to before anything of theirs goes to an AI service.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use himeko_core::settings::{Locale, UserSettings};
 use serenity::all::{ButtonStyle, CreateActionRow, CreateButton, CreateEmbed};
 
@@ -119,6 +122,7 @@ pub async fn press(
     let Some(click) = read(custom_id) else {
         return Ok(None);
     };
+    let mut accepted = false;
     let text = match click {
         Click::Outdated => {
             return Ok(Some(Pressed {
@@ -127,7 +131,15 @@ pub async fn press(
             }));
         }
         Click::Accept => {
-            app.change_user(user, |user| user.terms = VERSION).await?;
+            // Of two clicks at once only the first counts.
+            let first = Arc::new(AtomicBool::new(false));
+            let changed = Arc::clone(&first);
+            app.change_user(user, move |user| {
+                changed.store(user.terms != VERSION, Relaxed);
+                user.terms = VERSION;
+            })
+            .await?;
+            accepted = first.load(Relaxed);
             if waiting {
                 locale.pick(
                     "Cảm ơn bạn! Để mình trả lời câu lúc nãy nhé.",
@@ -160,7 +172,7 @@ pub async fn press(
     };
     Ok(Some(Pressed {
         reply: Reply::text(text).private(),
-        accepted: click == Click::Accept,
+        accepted,
     }))
 }
 

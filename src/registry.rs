@@ -309,13 +309,28 @@ pub fn ask(spec: &'static Spec, call: &Call) -> Reply {
         call.locale.pick(spec.vi, spec.en),
         described(call),
     );
+    // Whoever confirms has to see all of it.
+    let long: Vec<String> = call
+        .args
+        .iter()
+        .filter_map(|(name, arg)| match arg {
+            Arg::Text(value) if value.chars().count() > SHOWN => Some(format!("{name}:\n{value}")),
+            _ => None,
+        })
+        .collect();
     let mut reply = Reply::text(text).row(CreateActionRow::Buttons(vec![
         button("yes", call.say("Xác nhận", "Confirm"), ButtonStyle::Danger),
         button("no", call.say("Hủy", "Cancel"), ButtonStyle::Secondary),
     ]));
     reply.private = spec.private;
+    if !long.is_empty() {
+        reply = reply.file("full.txt", long.join("\n\n"));
+    }
     reply
 }
+
+/// The longest text that a confirmation shows directly.
+const SHOWN: usize = 300;
 
 /// Says in public only that there is something to confirm. What it is shows up
 /// for whoever asked once they click.
@@ -343,7 +358,10 @@ fn described(call: &Call) -> String {
     for (name, arg) in &call.args {
         let value = match arg {
             Arg::Text(value) => {
-                format!("`{}`", crate::call::shorten(&value.replace('`', "'"), 300))
+                format!(
+                    "`{}`",
+                    crate::call::shorten(&value.replace('`', "'"), SHOWN)
+                )
             }
             Arg::Integer(value) => value.to_string(),
             Arg::Boolean(value) => value.to_string(),
