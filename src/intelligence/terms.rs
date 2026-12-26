@@ -47,7 +47,10 @@ pub fn show(locale: Locale) -> Reply {
     };
     let mut reply = Reply::embed(
         CreateEmbed::new()
-            .title(locale.pick("Điều khoản dùng AI", "Terms for using AI"))
+            .title(locale.pick(
+                "Điều khoản khi trò chuyện với Himeko",
+                "Terms for talking with Himeko",
+            ))
             .description(text),
     );
     reply.rows = vec![CreateActionRow::Buttons(vec![
