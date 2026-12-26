@@ -33,7 +33,8 @@ pub trait Output: Send + Sync + 'static {
 
 /// A sound that is being heard. Dropping it stops it.
 pub trait Playing: Send {
-    fn ended(&mut self) -> Future_<'_, ()>;
+    /// Fails if the sound could not be played.
+    fn ended(&mut self) -> Future_<'_, Result<(), String>>;
     fn pause(&self, paused: bool);
 }
 
@@ -390,11 +391,21 @@ impl Session {
         let mut heard = false;
         // A name that cannot be said is no reason to lose the message.
         if named && let Some(Some(Ok(pcm))) = self.unless_over(item.id, sound.name.recv()).await {
-            heard = self.play(item, pcm, output, heard).await;
+            heard = match self.play(item, pcm, output, heard).await {
+                Ok(heard) => heard,
+                Err(error) => {
+                    tracing::warn!(%error, "a name cannot be played");
+                    false
+                }
+            };
         }
         while let Some(Some(result)) = self.unless_over(item.id, sound.pieces.recv()).await {
+            let result = match result {
+                Ok(pcm) => self.play(item, pcm, output, heard).await,
+                Err(error) => Err(error.to_string()),
+            };
             match result {
-                Ok(pcm) => heard |= self.play(item, pcm, output, heard).await,
+                Ok(played) => heard |= played,
                 Err(error) => {
                     self.health
                         .failed
@@ -421,36 +432,38 @@ impl Session {
         }
     }
 
-    async fn play(&self, item: &Item, pcm: Pcm, output: &dyn Output, heard: bool) -> bool {
+    /// Returns whether it was heard.
+    async fn play(
+        &self,
+        item: &Item,
+        pcm: Pcm,
+        output: &dyn Output,
+        heard: bool,
+    ) -> Result<bool, String> {
         if self.is_over(item.id) {
-            return false;
+            return Ok(false);
         }
-        let mut playing = match output.play(pcm).await {
-            Ok(playing) => playing,
-            Err(error) => {
-                tracing::warn!(%error, "cannot play in the voice channel");
-                return false;
-            }
-        };
-        if !heard {
-            let wait = item.said.written.elapsed().as_millis();
-            self.health.heard(u64::try_from(wait).unwrap_or(u64::MAX));
-        }
+        let mut playing = output.play(pcm).await?;
+        let wait = item.said.written.elapsed().as_millis();
         let mut paused = false;
-        loop {
-            if self.is_over(item.id) {
-                return true;
-            }
+        while !self.is_over(item.id) {
             let wanted = self.state().paused;
             if wanted != paused {
                 playing.pause(wanted);
                 paused = wanted;
             }
             tokio::select! {
-                () = playing.ended() => return true,
+                result = playing.ended() => {
+                    result?;
+                    break;
+                }
                 () = self.changed.notified() => {}
             }
         }
+        if !heard {
+            self.health.heard(u64::try_from(wait).unwrap_or(u64::MAX));
+        }
+        Ok(true)
     }
 }
 
@@ -502,21 +515,27 @@ mod tests {
     struct Speaker {
         heard: Mutex<Vec<f32>>,
         playing: Arc<AtomicUsize>,
+        refuses: std::sync::atomic::AtomicBool,
     }
 
     struct Sounding {
         ends: tokio::time::Instant,
         paused: Mutex<Option<tokio::time::Instant>>,
+        refused: bool,
         _count: Running,
     }
 
     impl Playing for Sounding {
-        fn ended(&mut self) -> Future_<'_, ()> {
+        fn ended(&mut self) -> Future_<'_, Result<(), String>> {
             Box::pin(async {
+                if self.refused {
+                    return Err("refused".to_owned());
+                }
                 if self.paused.lock().unwrap().is_some() {
                     return std::future::pending().await;
                 }
                 tokio::time::sleep_until(self.ends).await;
+                Ok(())
             })
         }
 
@@ -533,6 +552,7 @@ mod tests {
                 Ok(Box::new(Sounding {
                     ends: tokio::time::Instant::now() + Duration::from_millis(100),
                     paused: Mutex::default(),
+                    refused: self.refuses.load(SeqCst),
                     _count: Running(Arc::clone(&self.playing)),
                 }) as Box<dyn Playing>)
             })
@@ -616,6 +636,21 @@ mod tests {
         room.session.say(third).unwrap();
         room.session.say(second).unwrap();
         assert_eq!(room.heard(3000).await, ["a", "b", "c"].map(sum));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sound_that_cannot_be_played_does_not_count_as_heard() {
+        let room = room(Attribution::Disabled);
+        room.speaker.refuses.store(true, SeqCst);
+        room.session.say(said(1, &["a", "b"])).unwrap();
+        room.heard(1000).await;
+        assert_eq!(room.health.played.load(SeqCst), 0);
+        assert_eq!(room.health.failed.load(SeqCst), 1);
+        assert!(room.health.waits.lock().unwrap().is_empty());
+        room.speaker.refuses.store(false, SeqCst);
+        room.session.say(said(1, &["c"])).unwrap();
+        room.heard(1000).await;
+        assert_eq!(room.health.played.load(SeqCst), 1);
     }
 
     /// Message 1457000000000000000 was written at this time.

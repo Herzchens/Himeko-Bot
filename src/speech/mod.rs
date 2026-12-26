@@ -33,8 +33,11 @@ mod measurements {
     struct Sound(tokio::time::Instant);
 
     impl Playing for Sound {
-        fn ended(&mut self) -> Future_<'_, ()> {
-            Box::pin(tokio::time::sleep_until(self.0))
+        fn ended(&mut self) -> Future_<'_, Result<(), String>> {
+            Box::pin(async {
+                tokio::time::sleep_until(self.0).await;
+                Ok(())
+            })
         }
         fn pause(&self, _: bool) {}
     }

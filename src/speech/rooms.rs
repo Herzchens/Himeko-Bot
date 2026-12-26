@@ -19,7 +19,7 @@ use serenity::async_trait;
 use songbird::events::context_data::DisconnectReason;
 use songbird::input::RawAdapter;
 use songbird::model::CloseCode;
-use songbird::tracks::{Track, TrackHandle};
+use songbird::tracks::{PlayMode, Track, TrackHandle};
 use songbird::{CoreEvent, Event, EventContext, EventHandler, TrackEvent};
 use tokio::sync::oneshot;
 
@@ -76,7 +76,7 @@ struct Channel(Arc<tokio::sync::Mutex<songbird::Call>>);
 
 struct Sounding {
     handle: TrackHandle,
-    ended: Option<oneshot::Receiver<()>>,
+    ended: Option<oneshot::Receiver<Result<(), String>>>,
 }
 
 impl Drop for Sounding {
@@ -87,12 +87,15 @@ impl Drop for Sounding {
 }
 
 impl Playing for Sounding {
-    fn ended(&mut self) -> Future_<'_, ()> {
+    fn ended(&mut self) -> Future_<'_, Result<(), String>> {
         Box::pin(async {
-            if let Some(ended) = &mut self.ended {
-                let _ = ended.await;
-                self.ended = None;
-            }
+            let Some(ended) = &mut self.ended else {
+                return Ok(());
+            };
+            // Nothing is told if the whole connection goes away.
+            let result = ended.await.unwrap_or(Ok(()));
+            self.ended = None;
+            result
         })
     }
 
@@ -105,13 +108,21 @@ impl Playing for Sounding {
     }
 }
 
-struct Tell(Mutex<Option<oneshot::Sender<()>>>);
+struct Tell(Mutex<Option<oneshot::Sender<Result<(), String>>>>);
 
 #[async_trait]
 impl EventHandler for Tell {
-    async fn act(&self, _: &EventContext<'_>) -> Option<Event> {
+    async fn act(&self, context: &EventContext<'_>) -> Option<Event> {
+        // Songbird also reports an end for what failed, and does so first.
+        let result = match context {
+            EventContext::Track([(state, _), ..]) => match &state.playing {
+                PlayMode::Errored(error) => Err(error.to_string()),
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        };
         if let Some(tell) = lock(&self.0).take() {
-            let _ = tell.send(());
+            let _ = tell.send(result);
         }
         Some(Event::Cancel)
     }
@@ -800,4 +811,16 @@ pub fn listeners(guild: &Guild, channel: u64) -> Vec<UserId> {
         })
         .map(|state| state.user_id)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    /// gTTS answers at 24 kHz. Without this feature Songbird refuses anything
+    /// but 48 kHz, and only once it is connected to a voice channel.
+    #[test]
+    fn songbird_plays_the_sample_rates_of_the_providers() {
+        let manifest = include_str!("../../Cargo.toml");
+        let songbird = manifest.split("\nsongbird = ").nth(1).unwrap();
+        assert!(songbird.split(']').next().unwrap().contains("\"resample\""));
+    }
 }
