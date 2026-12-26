@@ -174,7 +174,8 @@ This list is made from the command table by a test. Options in `[ ]` may be left
 | `/speech limit characters` | Longest message in characters, 0 for no limit | Server |
 | `/speech voice voice` | This server's default voice | Server |
 | `/speech commands announce` | Announce commands instead of skipping them | Server |
-| `/speech rejoin enabled` | Return after a lost connection | Server |
+| `/247 [enabled]` | Keep Himeko in the voice channel even when it is empty | Server |
+| `/speech rejoin enabled` | Return after a lost connection or a restart | Server |
 | `/banai user [everywhere]` | Ban somebody from AI | Server |
 | `/unbanai user [everywhere]` | Lift an AI ban | Server |
 | `/conversation mode mode` | When Himeko speaks up | Server |

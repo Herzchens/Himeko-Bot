@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::{Error, Result};
 
 /// Only ever appended to: a released step is never edited.
-pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 
 /// Server 0 stands for the bot owner's own, global scope.
 const V1: &str = "
@@ -148,6 +148,16 @@ CREATE TABLE memory (
     reason TEXT,
     at INTEGER NOT NULL,
     UNIQUE (user, body)
+) STRICT;
+";
+
+/// The voice channels Himeko is in, so that she returns after a restart.
+const V4: &str = "
+CREATE TABLE room (
+    server INTEGER PRIMARY KEY,
+    channel INTEGER NOT NULL,
+    owner INTEGER NOT NULL,
+    text INTEGER NOT NULL
 ) STRICT;
 ";
 

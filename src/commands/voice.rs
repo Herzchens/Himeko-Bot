@@ -1,5 +1,7 @@
 //! Speech: joining, controlling the queue, and how messages are read.
 
+use std::sync::Arc;
+
 use std::time::Instant;
 
 use himeko_core::policy::{Effect, Feature, Rule, Scope, Subject, Target};
@@ -320,9 +322,21 @@ pub const COMMANDS: &[Spec] = &[
     )
     .options(&[Opt::new("announce", Kind::Boolean, "Đọc?", "Announce?").required()]),
     setting(
+        "247",
+        "Treo Himeko trong kênh thoại cả khi không còn ai",
+        "Keep Himeko in the voice channel even when it is empty",
+        run!(always),
+    )
+    .options(&[Opt::new(
+        "enabled",
+        Kind::Boolean,
+        "Bỏ trống để đổi qua lại",
+        "Leave empty to switch",
+    )]),
+    setting(
         "speech rejoin",
-        "Tự vào lại khi mất kết nối",
-        "Return after a lost connection",
+        "Tự vào lại khi mất kết nối hoặc khởi động lại",
+        "Return after a lost connection or a restart",
         run!(rejoin),
     )
     .options(&[Opt::new("enabled", Kind::Boolean, "Bật?", "On?").required()]),
@@ -458,7 +472,7 @@ async fn leave(call: &Call) -> Answer {
             "Only whoever called me, a server manager or the bot owner can send me away.",
         )));
     }
-    speech.leave(&call.context, server).await;
+    speech.leave(&call.app, &call.context, server).await;
     Ok(Reply::text(call.say(
         "Mình đi nhé, hẹn gặp lại.",
         "Goodbye, see you soon.",
@@ -1051,6 +1065,45 @@ async fn announce(call: &Call) -> Answer {
         })
         .await?;
     Ok(saved(call))
+}
+
+async fn always(call: &Call) -> Answer {
+    let (server, wanted) = (call.server()?, call.boolean("enabled"));
+    let settings = call
+        .app
+        .change_server(server.get(), move |settings| {
+            settings.speech.always = wanted.unwrap_or(!settings.speech.always);
+        })
+        .await?;
+    let room = call.app.speech.room(server.get());
+    if !settings.speech.always {
+        // She may have been alone for long already.
+        let (app, context) = (Arc::clone(&call.app), call.context.clone());
+        tokio::spawn(async move { app.speech.look_around(&app, &context, server).await });
+        return Ok(Reply::text(call.say(
+            "24/7: **tắt**. Mình sẽ tự rời khi kênh thoại không còn ai trong một phút.",
+            "24/7: **off**. I leave once the voice channel has been empty for a minute.",
+        )));
+    }
+    let mut text = call
+        .say(
+            "24/7: **bật**. Mình ở lại cả khi không còn ai, và tự vào lại sau khi khởi động lại.",
+            "24/7: **on**. I stay even when nobody is left, and return after a restart.",
+        )
+        .to_owned();
+    text.push(' ');
+    match room {
+        Some(room) => text.push_str(&format!(
+            "{} <#{}>.",
+            call.say("Mình đang ở", "I am in"),
+            room.channel
+        )),
+        None => text.push_str(call.say(
+            "Giờ bạn gọi mình vào kênh bằng `/join` nhé.",
+            "Now call me into a channel with `/join`.",
+        )),
+    }
+    Ok(Reply::text(text))
 }
 
 async fn rejoin(call: &Call) -> Answer {

@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use himeko_core::flood::{Limits, Verdict, Watch};
 use himeko_core::policy::{Feature, Level, Request};
 use himeko_core::sanction::Record;
-use himeko_core::settings::{Attribution, Input, Locale, ServerSettings};
+use himeko_core::settings::{Attribution, Input, Locale, ServerSettings, SpeechSettings};
 use himeko_core::text::filter::{self, Attachment, Source};
 use himeko_core::text::language::Router;
 use himeko_core::{prefix, text};
+use himeko_store::Place;
 use serenity::all::{
     ChannelId, Context, CreateAllowedMentions, CreateMessage, Guild, GuildId, Message, UserId,
 };
@@ -47,6 +48,8 @@ pub struct Room {
     pub channel: u64,
     /// Where it was called from; news about the session go there.
     pub text: u64,
+    /// Since when nobody is there.
+    deserted: Option<Instant>,
 }
 
 pub struct Speech {
@@ -234,16 +237,21 @@ fn own_channel(context: &Context, server: GuildId) -> Option<ChannelId> {
 const BACKOFF: [u64; 5] = [1, 3, 10, 30, 60];
 
 async fn rejoin(app: Arc<App>, context: Context, server: GuildId, session: Arc<Session>) {
-    let wanted = app
-        .server(server.get())
-        .await
-        .is_ok_and(|settings| settings.speech.rejoin);
+    let (wanted, always) = match app.server(server.get()).await {
+        Ok(settings) => (
+            settings.speech.rejoin || settings.speech.always,
+            settings.speech.always,
+        ),
+        Err(_) => (false, false),
+    };
     let still = |app: &App| {
         app.speech
             .room(server.get())
             .filter(|room| Arc::ptr_eq(&room.session, &session))
     };
-    for wait in BACKOFF {
+    // Whoever wants her to stay does not want her to give up either.
+    let later = std::iter::repeat(300).take_while(|_| always);
+    for wait in BACKOFF.into_iter().chain(later) {
         if !wanted {
             break;
         }
@@ -252,16 +260,20 @@ async fn rejoin(app: Arc<App>, context: Context, server: GuildId, session: Arc<S
         let (Some(room), Some(songbird)) = (still(&app), songbird::get(&context).await) else {
             return;
         };
-        match songbird.join(server, ChannelId::new(room.channel)).await {
-            Ok(_) => {
+        let joining = songbird.join(server, ChannelId::new(room.channel));
+        match tokio::time::timeout(JOINING, joining).await {
+            Ok(Ok(_)) => {
                 tracing::info!(%server, "voice connection restored");
                 return;
             }
-            Err(error) => tracing::warn!(%server, %error, "cannot return to the voice channel yet"),
+            Err(_) => tracing::warn!(%server, "the voice server does not answer yet"),
+            Ok(Err(error)) => {
+                tracing::warn!(%server, %error, "cannot return to the voice channel yet")
+            }
         }
     }
     if let Some(room) = still(&app) {
-        app.speech.leave(&context, server).await;
+        app.speech.leave(&app, &context, server).await;
         let locale = app
             .server(server.get())
             .await
@@ -292,6 +304,14 @@ async fn tell(context: &Context, channel: u64, text: &str) {
 const MOST_LEARNED: usize = 30;
 /// Songbird tries several times, each up to ten seconds.
 const JOINING: Duration = Duration::from_secs(20);
+
+/// How long a channel may be empty before she leaves it.
+const DESERTED: Duration = Duration::from_secs(60);
+
+/// Whether she returns to a voice channel after a restart.
+fn returns(speech: &SpeechSettings, enabled: bool, people: usize) -> bool {
+    enabled && (speech.always || speech.rejoin && people > 0)
+}
 
 /// Why Himeko did not get into a channel.
 #[derive(Debug, thiserror::Error)]
@@ -460,14 +480,27 @@ impl Speech {
             owner,
             channel: channel.get(),
             text,
+            deserted: None,
         };
+        let place = Place {
+            channel: channel.get(),
+            owner,
+            text,
+        };
+        if let Err(error) = app.store.keep_place(server.get(), place).await {
+            tracing::warn!(%server, %error, "cannot remember the voice channel");
+        }
         lock(&self.rooms).insert(server.get(), room);
         tracing::info!(%server, %channel, "joined a voice channel");
         Ok(())
     }
 
-    /// Whether there was a session.
-    pub async fn leave(&self, context: &Context, server: GuildId) -> bool {
+    /// Leaves for good: she does not return after a restart either. Tells
+    /// whether there was a session.
+    pub async fn leave(&self, app: &App, context: &Context, server: GuildId) -> bool {
+        if let Err(error) = app.store.forget_place(server.get()).await {
+            tracing::warn!(%server, %error, "cannot forget the voice channel");
+        }
         let room = lock(&self.rooms).remove(&server.get());
         if let Some(room) = &room {
             room.session.close();
@@ -479,6 +512,105 @@ impl Speech {
             tracing::warn!(%error, "cannot leave cleanly");
         }
         room.is_some()
+    }
+
+    /// After a restart: back to where she was, if somebody is there or she is
+    /// to stay anyway.
+    pub async fn come_back(&self, app: &Arc<App>, context: &Context, server: GuildId) {
+        for wait in std::iter::once(0).chain(BACKOFF) {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let _moving = self.moving(server.get()).lock_owned().await;
+            if self.room(server.get()).is_some() {
+                return;
+            }
+            let (place, settings) =
+                match tokio::try_join!(app.store.place(server.get()), app.server(server.get())) {
+                    Ok(found) => found,
+                    Err(error) => {
+                        tracing::error!(%server, %error, "cannot read where to return to");
+                        return;
+                    }
+                };
+            let Some(place) = place else {
+                break;
+            };
+            let wanted = context.cache.guild(server).is_some_and(|guild| {
+                guild.channels.contains_key(&place.channel.into())
+                    && returns(
+                        &settings.speech,
+                        settings.is_enabled(Feature::Speech),
+                        listeners(&guild, place.channel).len(),
+                    )
+            });
+            if !wanted {
+                if let Err(error) = app.store.forget_place(server.get()).await {
+                    tracing::warn!(%server, %error, "cannot forget the voice channel");
+                }
+                break;
+            }
+            let channel = ChannelId::new(place.channel);
+            match self
+                .join(app, context, server, channel, place.owner, place.text)
+                .await
+            {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(%server, %error, "cannot return to the voice channel yet");
+                }
+            }
+        }
+        self.leave_behind(context, server).await;
+    }
+
+    /// Somebody came, went or moved. Without anybody left, she leaves after a
+    /// while unless she is to stay.
+    pub async fn look_around(&self, app: &App, context: &Context, server: GuildId) {
+        let empty = |room: &Room| {
+            context
+                .cache
+                .guild(server)
+                .is_some_and(|guild| listeners(&guild, room.channel).is_empty())
+        };
+        let Some(room) = self.room(server.get()) else {
+            return;
+        };
+        let since = {
+            let now_empty = empty(&room);
+            let mut rooms = lock(&self.rooms);
+            let Some(room) = rooms.get_mut(&server.get()) else {
+                return;
+            };
+            if !now_empty {
+                room.deserted = None;
+                return;
+            }
+            if room.deserted.is_some() {
+                // Somebody else is waiting already.
+                return;
+            }
+            *room.deserted.insert(Instant::now())
+        };
+        tokio::time::sleep(DESERTED).await;
+        let _moving = self.moving(server.get()).lock_owned().await;
+        let Some(room) = self.room(server.get()) else {
+            return;
+        };
+        if room.deserted != Some(since) || !empty(&room) {
+            return;
+        }
+        let always = app
+            .server(server.get())
+            .await
+            .is_ok_and(|settings| settings.speech.always);
+        if always {
+            // Looked at again when she no longer has to stay.
+            if let Some(room) = lock(&self.rooms).get_mut(&server.get()) {
+                room.deserted = None;
+            }
+            return;
+        }
+        self.leave(app, context, server).await;
+        tracing::info!(%server, "left an empty voice channel");
     }
 
     /// After a restart Discord may still show Himeko in a channel in which
@@ -506,11 +638,33 @@ impl Speech {
     }
 
     /// Somebody moved Himeko, or took it out of the channel.
-    pub async fn moved(&self, context: &Context, server: GuildId, channel: Option<ChannelId>) {
+    pub async fn moved(
+        &self,
+        app: &App,
+        context: &Context,
+        server: GuildId,
+        channel: Option<ChannelId>,
+    ) {
         match channel {
             Some(channel) => {
-                if let Some(room) = lock(&self.rooms).get_mut(&server.get()) {
+                let place = {
+                    let mut rooms = lock(&self.rooms);
+                    let Some(room) = rooms.get_mut(&server.get()) else {
+                        return;
+                    };
+                    if room.channel == channel.get() {
+                        return;
+                    }
                     room.channel = channel.get();
+                    room.deserted = None;
+                    Place {
+                        channel: room.channel,
+                        owner: room.owner,
+                        text: room.text,
+                    }
+                };
+                if let Err(error) = app.store.keep_place(server.get(), place).await {
+                    tracing::warn!(%server, %error, "cannot remember the voice channel");
                 }
             }
             None => {
@@ -519,7 +673,7 @@ impl Speech {
                 let Ok(_moving) = self.moving(server.get()).try_lock_owned() else {
                     return;
                 };
-                if self.leave(context, server).await {
+                if self.leave(app, context, server).await {
                     tracing::info!(%server, "was taken out of the voice channel");
                 }
             }
@@ -943,6 +1097,22 @@ pub fn listeners(guild: &Guild, channel: u64) -> Vec<UserId> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn she_returns_to_people_and_to_where_she_has_to_stay() {
+        let speech = |rejoin, always| SpeechSettings {
+            rejoin,
+            always,
+            ..SpeechSettings::default()
+        };
+        assert!(returns(&speech(true, false), true, 1));
+        assert!(!returns(&speech(true, false), true, 0), "nobody is there");
+        assert!(!returns(&speech(false, false), true, 1), "not wanted");
+        assert!(returns(&speech(false, true), true, 0), "all day long");
+        assert!(!returns(&speech(true, true), false, 5), "switched off");
+    }
+
     /// gTTS answers at 24 kHz. Without this feature Songbird refuses anything
     /// but 48 kHz, and only once it is connected to a voice channel.
     #[test]

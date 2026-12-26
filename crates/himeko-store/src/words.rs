@@ -6,6 +6,14 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::{Result, Store};
 
+/// A voice channel, who called Himeko in, and the text channel it was from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    pub channel: u64,
+    pub owner: u64,
+    pub text: u64,
+}
+
 impl Store {
     /// Takes over words and rules, once for each source. Existing words stay.
     pub async fn import(
@@ -106,6 +114,44 @@ impl Store {
         .await
     }
 
+    /// Where Himeko is in a server, until `forget_place`.
+    pub async fn keep_place(&self, server: u64, place: Place) -> Result<()> {
+        self.write(move |tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO room VALUES (?1, ?2, ?3, ?4)",
+                params![server, place.channel, place.owner, place.text],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn place(&self, server: u64) -> Result<Option<Place>> {
+        self.call(move |connection| {
+            let found = connection.query_row(
+                "SELECT channel, owner, text FROM room WHERE server = ?1",
+                [server],
+                |row| {
+                    Ok(Place {
+                        channel: row.get(0)?,
+                        owner: row.get(1)?,
+                        text: row.get(2)?,
+                    })
+                },
+            );
+            Ok(found.optional()?)
+        })
+        .await
+    }
+
+    pub async fn forget_place(&self, server: u64) -> Result<()> {
+        self.write(move |tx| {
+            tx.execute("DELETE FROM room WHERE server = ?1", [server])?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Name, address it came from and text.
     pub async fn knowledge(&self, server: u64) -> Result<Vec<(String, Option<String>, String)>> {
         self.call(move |connection| {
@@ -194,5 +240,23 @@ mod tests {
         );
         assert!(store.knowledge(2).await.unwrap().is_empty());
         assert!(!store.remove_knowledge(2, "luật".into()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_place_is_kept_for_one_server() {
+        let store = Store::in_memory().await.unwrap();
+        let place = |channel| Place {
+            channel,
+            owner: 5,
+            text: 6,
+        };
+        store.keep_place(1, place(10)).await.unwrap();
+        store.keep_place(1, place(11)).await.unwrap();
+        store.keep_place(2, place(20)).await.unwrap();
+        store.forget_place(2).await.unwrap();
+        assert_eq!(store.place(1).await.unwrap(), Some(place(11)));
+        assert_eq!(store.place(2).await.unwrap(), None);
+        store.forget_server(1).await.unwrap();
+        assert_eq!(store.place(1).await.unwrap(), None);
     }
 }

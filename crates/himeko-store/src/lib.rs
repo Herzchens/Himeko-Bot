@@ -21,6 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 pub use activity::{Activity, Kind, NewActivity};
 pub use bulletin::{ANY, Delivery, Due, Found, Known, News, Subscription, Times};
 pub use people::{Conversation, Memory, Usage};
+pub use words::Place;
 
 const QUEUE: usize = 64;
 

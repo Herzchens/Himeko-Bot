@@ -130,7 +130,8 @@ impl EventHandler for Handler {
     }
 
     async fn guild_create(&self, context: Context, guild: Guild, _: Option<bool>) {
-        self.app.speech.leave_behind(&context, guild.id).await;
+        let speech = &self.app.speech;
+        speech.come_back(&self.app, &context, guild.id).await;
     }
 
     async fn voice_state_update(&self, context: Context, _: Option<VoiceState>, new: VoiceState) {
@@ -138,8 +139,12 @@ impl EventHandler for Handler {
         if let Some(server) = new.guild_id.filter(|_| new.user_id == me) {
             self.app
                 .speech
-                .moved(&context, server, new.channel_id)
+                .moved(&self.app, &context, server, new.channel_id)
                 .await;
+        }
+        if let Some(server) = new.guild_id {
+            let speech = &self.app.speech;
+            speech.look_around(&self.app, &context, server).await;
         }
     }
 

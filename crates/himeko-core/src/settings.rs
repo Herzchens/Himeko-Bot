@@ -176,6 +176,8 @@ pub struct SpeechSettings {
     /// Says that somebody used a command instead of skipping it silently.
     pub announce_commands: bool,
     pub rejoin: bool,
+    /// Stays in a voice channel without anybody in it.
+    pub always: bool,
 }
 
 impl Default for SpeechSettings {
@@ -189,6 +191,7 @@ impl Default for SpeechSettings {
             gender: None,
             announce_commands: false,
             rejoin: true,
+            always: false,
         }
     }
 }
