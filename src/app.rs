@@ -105,6 +105,7 @@ pub struct App {
     /// Wakes whoever closes boards when their times change.
     pub boards: tokio::sync::Notify,
     pub settling: tokio::sync::Mutex<()>,
+    pub clicks: crate::boards::Clicks,
     pub web: reqwest::Client,
     pub started: Instant,
     /// Changes of rules, words and configuration happen one after another.
@@ -147,6 +148,7 @@ impl App {
             confirmations: Confirmations::default(),
             boards: tokio::sync::Notify::new(),
             settling: tokio::sync::Mutex::new(()),
+            clicks: crate::boards::Clicks::default(),
             web,
             started: Instant::now(),
             changing: tokio::sync::Mutex::new(()),

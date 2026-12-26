@@ -292,6 +292,60 @@ struct From<'a> {
     client: &'a str,
 }
 
+/// What a click changes.
+enum Shown {
+    /// The message with the button.
+    Instead(Reply),
+    /// Nothing there, but there is something to say.
+    Below(Reply),
+    Nothing,
+}
+
+/// The same after Discord has or has not been told to wait.
+struct Timed {
+    shown: Shown,
+    waits: bool,
+}
+
+/// Tells Discord in time that a click was noticed, whatever takes so long.
+async fn in_time<T>(
+    http: &Http,
+    click: &ComponentInteraction,
+    work: impl Future<Output = (Shown, T)>,
+) -> serenity::Result<(Timed, T)> {
+    let mut work = std::pin::pin!(work);
+    tokio::select! {
+        (shown, more) = &mut work => Ok((Timed { shown, waits: false }, more)),
+        () = tokio::time::sleep(PATIENCE) => {
+            click.create_response(http, CreateInteractionResponse::Acknowledge).await?;
+            let (shown, more) = work.await;
+            Ok((Timed { shown, waits: true }, more))
+        }
+    }
+}
+
+impl Timed {
+    async fn reply(self, http: &Http, click: &ComponentInteraction) -> serenity::Result<()> {
+        match (self.shown, self.waits) {
+            (Shown::Instead(reply), true) => click.edit_response(http, edit(reply)).await.map(drop),
+            (Shown::Below(reply), true) => {
+                click.create_followup(http, follow(reply)).await.map(drop)
+            }
+            (Shown::Nothing, true) => Ok(()),
+            (shown, false) => {
+                let response = match shown {
+                    Shown::Instead(reply) => {
+                        CreateInteractionResponse::UpdateMessage(update(reply))
+                    }
+                    Shown::Below(reply) => first(reply),
+                    Shown::Nothing => CreateInteractionResponse::Acknowledge,
+                };
+                click.create_response(http, response).await
+            }
+        }
+    }
+}
+
 impl Handler {
     /// A bot's reply shows which prefix it listens to.
     async fn learn_prefix(&self, context: &Context, message: &Message) {
@@ -366,30 +420,25 @@ impl Handler {
             channel: command.channel_id,
             client: &command.locale,
         };
-        let call = self.call(context, from, args, false).await;
-        let (spec, call) = match (registry::find(&path), call) {
-            (Some(spec), Ok(call)) => (spec, call),
-            (None, _) => {
-                let gone =
-                    fallback.pick("Lệnh này không còn nữa.", "This command no longer exists.");
-                return command
-                    .create_response(&http, first(Reply::text(gone).private()))
-                    .await;
-            }
-            (_, Err(error)) => {
-                let reply = failed(&path, error, fallback);
-                return command.create_response(&http, first(reply)).await;
-            }
+        let Some(spec) = registry::find(&path) else {
+            let gone = fallback.pick("Lệnh này không còn nữa.", "This command no longer exists.");
+            return command
+                .create_response(&http, first(Reply::text(gone).private()))
+                .await;
         };
-        let locale = call.locale;
-        let mut running = std::pin::pin!(answer(spec, &call));
+        let hidden = is_hidden(spec, &args);
+        let mut running = std::pin::pin!(async {
+            match self.call(context, from, args, false).await {
+                Ok(call) => (answer(spec, &call).await, call.locale),
+                Err(error) => (failed(&path, error, fallback), fallback),
+            }
+        });
         let reply = tokio::select! {
-            reply = &mut running => reply,
+            (reply, _) = &mut running => reply,
             () = tokio::time::sleep(PATIENCE) => {
-                let hidden = is_hidden(spec, &call.args);
                 let waiting = CreateInteractionResponseMessage::new().ephemeral(hidden);
                 command.create_response(&http, CreateInteractionResponse::Defer(waiting)).await?;
-                let reply = running.await;
+                let (reply, locale) = running.await;
                 if reply.content.is_empty() && reply.embeds.is_empty() && reply.files.is_empty() {
                     let done = locale.pick("Xong.", "Done.");
                     return command.edit_response(&http, EditInteractionResponse::new().content(done)).await.map(drop);
@@ -442,47 +491,52 @@ impl Handler {
     /// A click on a poll, a match or the like.
     async fn press(&self, context: &Context, click: &ComponentInteraction) -> serenity::Result<()> {
         let http = &context.http;
+        if click.data.custom_id.starts_with("terms:") {
+            return self.press_terms(context, click).await;
+        }
+        let (shown, burst) = in_time(http, click, self.pressed(click)).await?;
+        shown.reply(http, click).await?;
+        if burst {
+            boards::catch_up(&self.app, context, &click.data.custom_id).await;
+        }
+        Ok(())
+    }
+
+    /// What a click leads to, and whether it was on a board.
+    async fn pressed(&self, click: &ComponentInteraction) -> (Shown, bool) {
         let actor = actor(&click.user, click.guild_id, click.member.as_ref());
-        let fallback = Locale::choose(None, None, &click.locale);
         let locale = locale(&self.app, actor.user, actor.server, &click.locale)
             .await
-            .unwrap_or(fallback);
+            .unwrap_or_else(|_| Locale::choose(None, None, &click.locale));
         let values = match &click.data.kind {
             ComponentInteractionDataKind::StringSelect { values } => values.clone(),
             _ => Vec::new(),
         };
         let id = &click.data.custom_id;
-        if id.starts_with("terms:") {
-            return self.press_terms(context, click, actor, locale).await;
-        }
         match crate::intelligence::notice::press(&self.app, actor.user, locale, id).await {
             Ok(None) => {}
-            Ok(Some(reply)) => {
-                let response = CreateInteractionResponse::UpdateMessage(update(reply));
-                return click.create_response(http, response).await;
-            }
-            Err(error) => {
-                let reply = first(failed(id, error, locale));
-                return click.create_response(http, reply).await;
-            }
+            Ok(Some(reply)) => return (Shown::Instead(reply), false),
+            Err(error) => return (Shown::Below(failed(id, error, locale)), false),
         }
         match crate::bulletin::delivery::press(&self.app, &actor, locale, id).await {
             Ok(None) => {}
-            Ok(Some(reply)) => return click.create_response(http, first(reply)).await,
-            Err(error) => {
-                let reply = first(failed(id, error, locale));
-                return click.create_response(http, reply).await;
-            }
+            Ok(Some(reply)) => return (Shown::Below(reply), false),
+            Err(error) => return (Shown::Below(failed(id, error, locale)), false),
         }
-        let response = match boards::press(&self.app, &actor, locale, id, values).await {
-            Ok(None) => return Ok(()),
-            Ok(Some(Pressed::Shows(reply))) => {
-                CreateInteractionResponse::UpdateMessage(update(reply))
+        match boards::press(&self.app, &actor, locale, id, values).await {
+            Ok(Some(Pressed::Shows(reply))) => (Shown::Instead(reply), true),
+            Ok(Some(Pressed::Same)) => (Shown::Nothing, false),
+            Ok(Some(Pressed::Refused(why))) => (Shown::Below(Reply::text(why).private()), false),
+            // Of an older version, for example.
+            Ok(None) => {
+                let gone = locale.pick(
+                    "Nút này không còn dùng được nữa.",
+                    "This button no longer works.",
+                );
+                (Shown::Below(Reply::text(gone).private()), false)
             }
-            Ok(Some(Pressed::Refused(why))) => first(Reply::text(why).private()),
-            Err(error) => first(failed(id, error, locale)),
-        };
-        click.create_response(http, response).await
+            Err(error) => (Shown::Below(failed(id, error, locale)), false),
+        }
     }
 
     /// Changes the message with the terms if it is theirs, and answers the
@@ -491,41 +545,38 @@ impl Handler {
         &self,
         context: &Context,
         click: &ComponentInteraction,
-        actor: Actor,
-        locale: Locale,
     ) -> serenity::Result<()> {
-        let id = &click.data.custom_id;
-        let question = asked_by(context, click).await;
-        let pressed = crate::intelligence::terms::press(
-            &self.app,
-            actor.user,
-            locale,
-            id,
-            question.is_some(),
-        );
-        let pressed = match pressed.await {
-            Ok(None) => return Ok(()),
-            Ok(Some(pressed)) => pressed,
-            Err(error) => {
-                let reply = first(failed(id, error, locale));
-                return click.create_response(&context.http, reply).await;
-            }
+        let actor = actor(&click.user, click.guild_id, click.member.as_ref());
+        let work = async {
+            let locale = locale(&self.app, actor.user, actor.server, &click.locale)
+                .await
+                .unwrap_or_else(|_| Locale::choose(None, None, &click.locale));
+            let id = &click.data.custom_id;
+            let question = asked_by(context, click).await;
+            let waiting = question.is_some();
+            let terms = crate::intelligence::terms::press;
+            let pressed = match terms(&self.app, actor.user, locale, id, waiting).await {
+                Ok(None) => return (Shown::Nothing, None),
+                Ok(Some(pressed)) => pressed,
+                Err(error) => return (Shown::Below(failed(id, error, locale)), None),
+            };
+            let hidden = click
+                .message
+                .flags
+                .is_some_and(|flags| flags.contains(MessageFlags::EPHEMERAL));
+            let shown = if hidden || waiting {
+                let mut reply = pressed.reply;
+                reply.private = hidden;
+                Shown::Instead(reply)
+            } else {
+                // Somebody else's: the buttons stay for whoever asked.
+                Shown::Below(pressed.reply)
+            };
+            (shown, question.filter(|_| pressed.accepted))
         };
-        let hidden = click
-            .message
-            .flags
-            .is_some_and(|flags| flags.contains(MessageFlags::EPHEMERAL));
-        let response = if hidden || question.is_some() {
-            let mut reply = pressed.reply;
-            reply.private = hidden;
-            CreateInteractionResponse::UpdateMessage(update(reply))
-        } else {
-            // Somebody else's: the buttons stay for whoever asked.
-            first(pressed.reply)
-        };
-        click.create_response(&context.http, response).await?;
-        if pressed.accepted
-            && let Some(question) = question
+        let (shown, question) = in_time(&context.http, click, work).await?;
+        shown.reply(&context.http, click).await?;
+        if let Some(question) = question
             && let Err(error) = self
                 .app
                 .intelligence
@@ -565,6 +616,12 @@ impl Handler {
                 );
                 return click
                     .create_response(&http, first(Reply::text(text).private()))
+                    .await;
+            }
+            // The second half of a double click. The first one is at work.
+            Err(Refused::Used) => {
+                return click
+                    .create_response(&http, CreateInteractionResponse::Acknowledge)
                     .await;
             }
             Err(Refused::Gone) => {

@@ -24,13 +24,15 @@ pub struct Pending {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// Unknown, used already, or too old.
+    /// Unknown or too old.
     Gone,
+    /// Only for a short time after it worked.
+    Used,
     NotYours,
 }
 
 #[derive(Default)]
-pub struct Confirmations(Mutex<HashMap<u128, Pending>>);
+pub struct Confirmations(Mutex<HashMap<u128, Pending>>, Mutex<HashMap<u128, Instant>>);
 
 impl Confirmations {
     pub fn ask(
@@ -88,14 +90,24 @@ impl Confirmations {
         now: Instant,
     ) -> Result<Pending, Refused> {
         let mut waiting = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let pending = waiting.get(&key).ok_or(Refused::Gone)?;
+        let mut used = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        used.retain(|_, at| now.duration_since(*at) < LIFETIME);
+        let Some(pending) = waiting.get(&key) else {
+            return Err(if used.contains_key(&key) {
+                Refused::Used
+            } else {
+                Refused::Gone
+            });
+        };
         if (pending.user, pending.server, pending.channel) != (user, server, channel) {
             return Err(Refused::NotYours);
         }
-        waiting
+        let pending = waiting
             .remove(&key)
             .filter(|pending| now.duration_since(pending.made) < LIFETIME)
-            .ok_or(Refused::Gone)
+            .ok_or(Refused::Gone)?;
+        used.insert(key, now);
+        Ok(pending)
     }
 }
 
@@ -122,7 +134,8 @@ mod tests {
             waiting.take(key, 1, Some(9), 5).unwrap().path,
             "server leave"
         );
-        assert_eq!(waiting.take(key, 1, Some(9), 5).err(), Some(Refused::Gone));
+        // A double click, not one that came too late.
+        assert_eq!(waiting.take(key, 1, Some(9), 5).err(), Some(Refused::Used));
         assert_eq!(
             waiting.take(key ^ 1, 1, Some(9), 5).err(),
             Some(Refused::Gone)

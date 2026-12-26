@@ -8,9 +8,9 @@
 pub mod community;
 pub mod matches;
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use himeko_core::policy::{Actor, Feature, Level, Request};
 use himeko_core::settings::Locale;
@@ -277,7 +277,7 @@ async fn show<B: Board>(app: &App, context: &Context, board: &Activity<B>) {
 /// First the result is stored, then it is told, and only then is the board
 /// closed. A crash in between repeats the telling, never the decision.
 async fn settle<B: Board>(
-    app: &App,
+    app: &Arc<App>,
     context: &Context,
     id: u64,
 ) -> Result<(), himeko_store::Error> {
@@ -308,6 +308,12 @@ async fn settle<B: Board>(
         Ok(())
     })
     .await?;
+    // A click just before may still arrive and show it as open.
+    app.clicks.pressed(id);
+    let (app, context) = (Arc::clone(app), context.clone());
+    tokio::spawn(async move {
+        catch_up(&app, &context, &format!("{}:{id}", B::KIND.name())).await;
+    });
     Ok(())
 }
 
@@ -328,7 +334,7 @@ pub async fn watch(app: Arc<App>, context: Context) {
     }
 }
 
-async fn close_due(app: &App, context: &Context) -> Result<u64, himeko_store::Error> {
+async fn close_due(app: &Arc<App>, context: &Context) -> Result<u64, himeko_store::Error> {
     let mut soonest = 1;
     for (id, kind) in app.store.due_activities(now()).await? {
         let settled = match kind {
@@ -356,6 +362,87 @@ pub enum Pressed {
     /// Replaces the message that was clicked.
     Shows(Reply),
     Refused(String),
+    /// The second half of a double click.
+    Same,
+}
+
+/// Clicks a short while ago.
+#[derive(Default)]
+pub struct Clicks {
+    /// Who pressed what.
+    last: Mutex<HashMap<(u64, String), Instant>>,
+    /// The boards that were pressed, and how often.
+    boards: Mutex<HashMap<u64, u32>>,
+}
+
+impl Clicks {
+    /// Most buttons take back what they did before, so a double click would do
+    /// nothing at all.
+    fn is_double(&self, user: u64, button: &str, now: Instant) -> bool {
+        const DOUBLE: Duration = Duration::from_millis(700);
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        last.retain(|_, at| now.duration_since(*at) < DOUBLE);
+        let double = last.contains_key(&(user, button.to_owned()));
+        if !double {
+            last.insert((user, button.to_owned()), now);
+        }
+        double
+    }
+
+    fn pressed(&self, board: u64) -> u32 {
+        let mut boards = self.boards.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = boards.entry(board).or_default();
+        *count += 1;
+        *count
+    }
+
+    /// How often a board was pressed, if nobody pressed it after `count`.
+    fn is_last(&self, board: u64, count: u32) -> bool {
+        let mut boards = self.boards.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = boards.get(&board) == Some(&count);
+        if last {
+            boards.remove(&board);
+        }
+        last
+    }
+}
+
+/// Clicks at the same time all show what they saw, and Discord may take them in
+/// any order. After the last one the board is shown once more as it is.
+pub async fn catch_up(app: &App, context: &Context, custom_id: &str) {
+    let mut parts = custom_id.split(':');
+    let (Some(kind), Some(Ok(id))) = (parts.next(), parts.next().map(str::parse)) else {
+        return;
+    };
+    let count = app.clicks.pressed(id);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    if app.clicks.is_last(id, count) && count > 1 {
+        show_again(app, context, kind, id).await;
+    }
+}
+
+async fn show_again(app: &App, context: &Context, kind: &str, id: u64) {
+    async fn again<B: Board>(app: &App, context: &Context, id: u64) {
+        match app.store.activity::<B>(B::KIND, id).await {
+            Ok(Some(board)) => show(app, context, &board).await,
+            Ok(None) => {}
+            Err(error) => tracing::warn!(id, %error, "cannot read a board again"),
+        }
+    }
+    macro_rules! dispatch {
+        ($($board:ty),+) => {
+            $(if kind == <$board as Board>::KIND.name() {
+                return again::<$board>(app, context, id).await;
+            })+
+        };
+    }
+    dispatch!(
+        community::Poll,
+        community::Vote,
+        community::Suggestion,
+        community::Giveaway,
+        matches::Match
+    );
 }
 
 /// A click on a board. `None` if the button belongs to something else.
@@ -375,6 +462,9 @@ pub async fn press(
     let Some(id) = id else {
         return Ok(None);
     };
+    if values.is_empty() && app.clicks.is_double(actor.user, custom_id, Instant::now()) {
+        return Ok(Some(Pressed::Same));
+    }
     macro_rules! dispatch {
         ($($board:ty),+) => {
             $(if kind == <$board as Board>::KIND.name() {
@@ -540,5 +630,19 @@ mod tests {
             manager: false,
             owner: false,
         }
+    }
+
+    #[test]
+    fn a_double_click_counts_once_and_the_last_click_is_known() {
+        let (clicks, start) = (Clicks::default(), Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(!clicks.is_double(1, "poll:1:0", at(0)));
+        assert!(clicks.is_double(1, "poll:1:0", at(200)));
+        assert!(!clicks.is_double(1, "poll:1:1", at(200)));
+        assert!(!clicks.is_double(2, "poll:1:0", at(200)));
+        assert!(!clicks.is_double(1, "poll:1:0", at(1000)), "meant so");
+        let (first, second) = (clicks.pressed(1), clicks.pressed(1));
+        assert!(!clicks.is_last(1, first) && clicks.is_last(1, second));
+        assert_eq!(clicks.pressed(1), 1);
     }
 }
