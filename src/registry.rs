@@ -670,6 +670,59 @@ mod tests {
     }
     /// Run with `HIMEKO_WRITE_DOCS=1` to write the list again.
     #[test]
+    fn texts_only_name_commands_that_exist() {
+        fn sources(folder: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, found);
+                } else if path.extension().is_some_and(|end| end == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let names: BTreeSet<&str> = all().map(|spec| spec.path).collect();
+        let groups: BTreeSet<&str> = names
+            .iter()
+            .filter_map(|name| name.split_once(' '))
+            .map(|(group, _)| group)
+            .collect();
+        let mut files = Vec::new();
+        sources(
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")),
+            &mut files,
+        );
+        let mut seen = 0;
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for part in text.split("`/").skip(1) {
+                let Some((command, _)) = part.split_once('`') else {
+                    continue;
+                };
+                let mut words = command.split(' ');
+                let first = words.next().unwrap_or_default();
+                let plain = |word: &str| {
+                    !word.is_empty() && word.chars().all(|sign| sign.is_ascii_alphanumeric())
+                };
+                if !plain(first) {
+                    continue;
+                }
+                seen += 1;
+                let second = words.next().filter(|word| plain(word));
+                let known = match second {
+                    Some(second) => {
+                        names.contains(format!("{first} {second}").as_str())
+                            || names.contains(first)
+                    }
+                    None => names.contains(first) || groups.contains(first),
+                };
+                assert!(known, "{}: `/{command}`", file.display());
+            }
+        }
+        assert!(seen > 50, "{seen}");
+    }
+
+    #[test]
     fn the_list_of_commands_is_up_to_date() {
         use std::fmt::Write as _;
 

@@ -358,9 +358,15 @@ fn wrong(call: &Call, error: &Invalid) -> String {
 
 fn place(call: &Call, setting: Setting) -> &'static str {
     match setting {
-        Setting::Welcome => call.say("lời chào (`/welcome`)", "welcome (`/welcome`)"),
-        Setting::Goodbye => call.say("lời tạm biệt (`/goodbye`)", "goodbye (`/goodbye`)"),
-        Setting::Rules => call.say("kênh nội quy", "rules channel"),
+        Setting::Welcome => call.say("lời chào (`/greeting set`)", "welcome (`/greeting set`)"),
+        Setting::Goodbye => call.say(
+            "lời tạm biệt (`/greeting set`)",
+            "goodbye (`/greeting set`)",
+        ),
+        Setting::Rules => call.say(
+            "kênh nội quy (`/onboarding rules`)",
+            "rules channel (`/onboarding rules`)",
+        ),
         Setting::Suggestions => call.say(
             "kênh góp ý (`/suggestion channel`)",
             "suggestions (`/suggestion channel`)",
@@ -373,7 +379,10 @@ fn place(call: &Call, setting: Setting) -> &'static str {
             "kênh trò chuyện (`/conversation open`)",
             "conversation channels (`/conversation open`)",
         ),
-        Setting::Guide => call.say("hướng dẫn người mới", "guide for newcomers"),
+        Setting::Guide => call.say(
+            "hướng dẫn người mới (`/onboarding channel`)",
+            "guide for newcomers (`/onboarding channel`)",
+        ),
     }
 }
 
