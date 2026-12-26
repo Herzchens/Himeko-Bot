@@ -152,7 +152,8 @@ fn code(rest: &str) -> Option<usize> {
     let ticks = if rest.starts_with("``") { "``" } else { "`" };
     let body = &rest[ticks.len()..];
     let end = body.find(ticks)?;
-    (end > 0 && !body[..end].contains('\n')).then_some(end + 2 * ticks.len())
+    // One line break is still code for Discord, an empty line is not.
+    (end > 0 && !body[..end].contains("\n\n")).then_some(end + 2 * ticks.len())
 }
 
 fn link(rest: &str, previous: Option<char>) -> Option<usize> {

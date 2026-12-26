@@ -7,6 +7,7 @@
 //! rewrites words, and only where the text around them is Vietnamese.
 
 use lingua::{Language as Lingua, LanguageDetector, LanguageDetectorBuilder};
+use unicode_normalization::UnicodeNormalization;
 use unicode_script::{Script, UnicodeScript};
 
 use super::dictionary::{Dictionary, Part};
@@ -102,8 +103,10 @@ impl std::fmt::Debug for Router {
 impl Router {
     /// Splits `text` by language, expanding abbreviations on the way.
     pub fn route(&self, text: &str, dictionary: &Dictionary) -> Vec<Segment> {
+        // Letters may arrive apart from their marks, for example from macOS.
+        let text: String = text.nfc().collect();
         let mut segments = Vec::<Segment>::new();
-        for part in dictionary.parts(text) {
+        for part in dictionary.parts(&text) {
             match part {
                 Part::Text(text) => self.island(text, dictionary, &mut segments),
                 Part::Fixed(value) => {
@@ -589,7 +592,8 @@ mod tests {
         check("2026", &[(Vietnamese, "2026")]);
         check(
             "tiê\u{0301}ng Viê\u{0323}t",
-            &[(Vietnamese, "tiê\u{0301}ng Viê\u{0323}t")],
+            // The same letters, composed.
+            &[(Vietnamese, "tiếng Việt")],
         );
     }
 
@@ -610,5 +614,19 @@ mod tests {
             .collect();
         let strip = |s: &str| s.split_whitespace().collect::<String>();
         assert_eq!(strip(&joined), strip(text));
+    }
+
+    #[test]
+    fn decomposed_letters_read_like_composed_ones() {
+        let router = Router::default();
+        let (dictionary, _) = Dictionary::new([("bít", "biết")]);
+        for text in ["tôi", "công ty", "lên game", "bít hông", "がんばって"] {
+            let apart: String = text.nfd().collect();
+            assert_eq!(
+                router.route(&apart, &dictionary),
+                router.route(text, &dictionary),
+                "{text}"
+            );
+        }
     }
 }

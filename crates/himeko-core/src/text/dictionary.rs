@@ -1,6 +1,7 @@
 //! The owner's abbreviations.
 
 use std::collections::HashMap;
+use unicode_normalization::UnicodeNormalization;
 
 /// A piece of the text after symbols and phrases have been looked up.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,7 +146,8 @@ impl Dictionary {
 
 /// How a key is stored: case and outer or doubled spaces do not matter.
 pub fn normal_key(key: &str) -> String {
-    super::squeeze(key).to_lowercase()
+    let key: String = key.nfc().collect();
+    super::squeeze(&key).to_lowercase()
 }
 
 fn is_word(c: char) -> bool {
