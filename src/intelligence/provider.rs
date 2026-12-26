@@ -57,6 +57,8 @@ pub struct Completion {
     pub text: String,
     pub proposals: Vec<Proposal>,
     pub tokens: u64,
+    /// The end is missing, because it became too long.
+    pub cut: bool,
 }
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -79,6 +81,8 @@ pub enum ModelError {
     Status(u16),
     #[error("the service cannot be reached: {0}")]
     Network(String),
+    #[error("the filter of the service blocked it")]
+    Blocked,
     #[error("the answer cannot be understood")]
     Malformed,
 }
@@ -103,7 +107,7 @@ pub trait Model: Send + Sync {
     }
 }
 
-const TIMEOUT: Duration = Duration::from_secs(25);
+const TIMEOUT: Duration = Duration::from_secs(40);
 const LONGEST_ANSWER: usize = 1024 * 1024;
 
 const CLOUDFLARE: &str = "https://api.cloudflare.com/client/v4/accounts";
@@ -296,6 +300,8 @@ struct Answer {
 
 #[derive(Deserialize)]
 struct ChoiceBody {
+    #[serde(default)]
+    finish_reason: Option<String>,
     message: MessageBody,
 }
 
@@ -328,12 +334,12 @@ struct Used {
 
 fn read(bytes: &[u8]) -> Result<Completion, ModelError> {
     let answer: Answer = serde_json::from_slice(bytes).map_err(|_| ModelError::Malformed)?;
-    let message = answer
+    let choice = answer
         .choices
         .into_iter()
         .next()
-        .ok_or(ModelError::Malformed)?
-        .message;
+        .ok_or(ModelError::Malformed)?;
+    let (message, reason) = (choice.message, choice.finish_reason.unwrap_or_default());
     let proposals = message
         .tool_calls
         .unwrap_or_default()
@@ -353,13 +359,36 @@ fn read(bytes: &[u8]) -> Result<Completion, ModelError> {
                 other => other.to_string(),
             },
         })
-        .collect();
-    let text = without_thoughts(&message.content.unwrap_or_default());
+        .collect::<Vec<_>>();
+    let text = without_markup(&without_thoughts(&message.content.unwrap_or_default()));
+    if reason == "content_filter" || proposals.is_empty() && is_filter_notice(&text) {
+        return Err(ModelError::Blocked);
+    }
     Ok(Completion {
         text,
         proposals,
         tokens: answer.usage.total_tokens,
+        cut: reason == "length",
     })
+}
+
+/// Vireonix answers with this instead of an error.
+fn is_filter_notice(text: &str) -> bool {
+    text.len() < 120 && text.to_lowercase().contains("due to internal guardrails")
+}
+
+/// Some models write calls into the text when no function is offered any more.
+fn without_markup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, call)) = rest.split_once("<tool_call>") {
+        out.push_str(before);
+        rest = call
+            .split_once("</tool_call>")
+            .map_or("", |(_, after)| after);
+    }
+    out.push_str(rest);
+    out.trim().to_owned()
 }
 
 /// Some models show their thinking in front of the answer.
@@ -415,6 +444,37 @@ mod tests {
             super::read(br#"{"choices":[{"message":{"content":null}}]}"#).unwrap(),
             Completion::default()
         );
+    }
+
+    #[test]
+    fn filters_and_missing_ends_are_noticed() {
+        let answer = |text: &str, reason: &str| {
+            read(
+                json!({"choices": [{"message": {"content": text}, "finish_reason": reason}]})
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        let notice = "Unable to answer question due to internal guardrails";
+        assert_eq!(answer(notice, "stop"), Err(ModelError::Blocked));
+        assert_eq!(answer("", "content_filter"), Err(ModelError::Blocked));
+        assert!(answer("int main() {", "length").unwrap().cut);
+        assert!(!answer("xong", "stop").unwrap().cut);
+    }
+
+    #[test]
+    fn calls_written_as_text_are_not_shown() {
+        for (text, left) in [
+            (
+                "<tool_call>\n<function=time_now>\n</function>\n</tool_call>",
+                "",
+            ),
+            ("Để mình xem. <tool_call>{}</tool_call>", "Để mình xem."),
+            ("a <tool_call>x</tool_call> b <tool_call>y", "a  b"),
+            ("bình thường", "bình thường"),
+        ] {
+            assert_eq!(without_markup(text), left);
+        }
     }
 
     #[test]

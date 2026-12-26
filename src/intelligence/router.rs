@@ -16,10 +16,12 @@ use crate::speech::session::Future_;
 /// Services asked for one completion, one after another.
 const ATTEMPTS: usize = 3;
 /// No further attempt is started after this.
-const LAST_START: Duration = Duration::from_secs(40);
+const LAST_START: Duration = Duration::from_secs(30);
 /// How long half of a bad impression lasts, in seconds.
 const FORGIVING: f64 = 600.0;
 const DAY: i64 = 86_400;
+/// Longer pauses are told as "not today".
+const LONGEST_WAIT: i64 = 3600;
 
 /// Sends one request to one service, replaceable in tests.
 pub trait Backend: Send + Sync {
@@ -163,11 +165,19 @@ impl<B: Backend> Router<B> {
                     .get(&(name.clone(), model.id.clone()))
                     .copied()
                     .unwrap_or_default();
-                if left <= 0.0
-                    || account.is_some_and(|account| account.paused > now)
-                    || seen.paused > now
-                {
-                    why_not = ModelError::Exhausted;
+                let paused = account.map_or(0, |account| account.paused).max(seen.paused);
+                if left <= 0.0 || paused > now {
+                    // Whoever is back first decides how long to wait.
+                    let wait = if left <= 0.0 { DAY } else { paused - now };
+                    let wait = match why_not {
+                        ModelError::Limited(known) => wait.min(known),
+                        _ => wait,
+                    };
+                    why_not = if wait > LONGEST_WAIT && !matches!(why_not, ModelError::Limited(_)) {
+                        ModelError::Exhausted
+                    } else {
+                        ModelError::Limited(wait)
+                    };
                     continue;
                 }
                 // Somebody new counts as average, and is so tried in time.
@@ -229,8 +239,12 @@ impl<B: Backend> Router<B> {
         let key = (route.name.to_owned(), route.model.id.clone());
         let seen = state.impressions.entry(key).or_default();
         seen.paused = seen.paused.max(model_paused);
-        // A used-up allowance says nothing about how well somebody works.
-        if !matches!(result, Err(ModelError::Exhausted | ModelError::Limited(_))) {
+        // A used-up allowance or a refused question says nothing about how well
+        // somebody works.
+        if !matches!(
+            result,
+            Err(ModelError::Exhausted | ModelError::Limited(_) | ModelError::Blocked)
+        ) {
             seen.learn(now, result.is_ok(), result.is_ok().then_some(milliseconds));
         }
     }
@@ -521,6 +535,21 @@ mod tests {
         // A new configuration is a new beginning.
         router.config.set((*config).clone());
         assert_eq!(order(&router, &question, NOW).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_short_pause_is_not_called_the_end_of_the_day() {
+        let router = router(THREE);
+        let config = router.config.get();
+        let seen = request(&[Data::Direct]);
+        let fair = router.routes(&config, &seen, NOW).unwrap().remove(0);
+        router.learn(&config, &fair, &Err(ModelError::Limited(60)), 1.0, NOW);
+        assert_eq!(
+            order(&router, &seen, NOW + 10),
+            Err(ModelError::Limited(50))
+        );
+        router.learn(&config, &fair, &Err(ModelError::Exhausted), 1.0, NOW);
+        assert_eq!(order(&router, &seen, NOW + 10), Err(ModelError::Exhausted));
     }
 
     #[test]

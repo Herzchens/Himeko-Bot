@@ -212,6 +212,16 @@ impl Reply {
 pub type Answer = Result<Reply, Failure>;
 
 /// Cuts at a character, marked, for places where Discord sets the limit.
+/// Like [`shorten`], but ends a code block that is cut.
+pub fn shorten_markdown(text: &str, limit: usize) -> String {
+    let short = shorten(text, limit.saturating_sub(4));
+    if short.matches("```").count() % 2 == 1 {
+        short + "\n```"
+    } else {
+        short
+    }
+}
+
 pub fn shorten(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_owned();
