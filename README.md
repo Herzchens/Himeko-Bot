@@ -291,4 +291,4 @@ Himeko is an actively developed personal project. Configuration and provider con
 
 ## License
 
-[GPL-3.0](./LICENSE)
+[AGPL-3.0-only](./LICENSE)

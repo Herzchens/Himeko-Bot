@@ -3,7 +3,7 @@ name         = "himeko-bot"
 version      = "0.1.0"
 edition      = "2021"
 rust-version = "1.88"
-license      = "GPL-3.0"
+license      = "AGPL-3.0-only"
 description  = "A personal Discord TTS bot for Vietnamese text-to-speech - Himeko Bot"
 
 [dependencies]
