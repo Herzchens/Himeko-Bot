@@ -79,6 +79,9 @@ pub struct App {
     pub speech: Speech,
     pub intelligence: Intelligence,
     pub confirmations: Confirmations,
+    /// Wakes whoever closes boards when their times change.
+    pub boards: tokio::sync::Notify,
+    pub settling: tokio::sync::Mutex<()>,
     pub web: reqwest::Client,
     pub started: Instant,
     /// Changes of rules, words and configuration happen one after another.
@@ -118,6 +121,8 @@ impl App {
             dictionary: Snapshot::new(dictionary),
             store,
             confirmations: Confirmations::default(),
+            boards: tokio::sync::Notify::new(),
+            settling: tokio::sync::Mutex::new(()),
             web,
             started: Instant::now(),
             changing: tokio::sync::Mutex::new(()),

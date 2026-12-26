@@ -1,6 +1,7 @@
 //! Himeko, a Discord community assistance and accessibility bot.
 
 pub mod app;
+pub mod boards;
 pub mod call;
 pub mod cli;
 pub mod commands;

@@ -3,6 +3,8 @@
 mod access;
 mod ai;
 mod basic;
+mod community;
+mod gaming;
 mod operate;
 pub mod reception;
 mod server;
@@ -22,12 +24,20 @@ pub const ALL: &[&[Spec]] = &[
     ai::COMMANDS,
     reception::COMMANDS,
     tools::COMMANDS,
+    community::COMMANDS,
+    gaming::COMMANDS,
 ];
 
 /// Vietnamese and English description of a group of subcommands.
 pub fn group(root: &str) -> (&'static str, &'static str) {
     match root {
         "access" => ("Ai được dùng tính năng nào", "Who may use which feature"),
+        "giveaway" => ("Giveaway", "Giveaways"),
+        "maps" => ("Map của các game", "Maps of games"),
+        "match" => ("Tổ chức trận đấu", "Organize matches"),
+        "poll" => ("Bình chọn", "Polls"),
+        "suggestion" => ("Quản lý góp ý", "Handle suggestions"),
+        "vote" => ("Biểu quyết", "Votes"),
         "greeting" => ("Lời chào và tạm biệt", "Welcome and goodbye"),
         "onboarding" => ("Hướng dẫn người mới", "The newcomers' guide"),
         "random" => ("Chọn ngẫu nhiên", "Random choices"),

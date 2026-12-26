@@ -1,21 +1,24 @@
 //! The connection to Discord: events in, answers out.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use himeko_core::policy::Actor;
 use himeko_core::settings::Locale;
 use serenity::all::{
-    ChannelId, Client, Command, CommandInteraction, ComponentInteraction, Context,
-    CreateAutocompleteResponse, CreateInteractionResponse, CreateInteractionResponseFollowup,
-    CreateInteractionResponseMessage, CreateMessage, EditInteractionResponse, EventHandler,
-    GatewayIntents, GuildId, Interaction, Member, Message, MessageFlags, Permissions, Ready,
-    ResolvedOption, ResolvedTarget, ResolvedValue, ResumedEvent, User, VoiceState,
+    ChannelId, Client, Command, CommandInteraction, ComponentInteraction,
+    ComponentInteractionDataKind, Context, CreateAutocompleteResponse, CreateInteractionResponse,
+    CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage,
+    EditInteractionResponse, EventHandler, GatewayIntents, GuildId, Http, Interaction, Member,
+    Message, MessageFlags, Permissions, Ready, ResolvedOption, ResolvedTarget, ResolvedValue,
+    ResumedEvent, User, VoiceState,
 };
 use serenity::async_trait;
 use songbird::SerenityInit as _;
 
 use crate::app::App;
+use crate::boards::{self, Pressed};
 use crate::call::{Answer, Arg, Args, Call, Failure, Reply};
 use crate::commands::reception::greet;
 use crate::confirm::Refused;
@@ -26,11 +29,16 @@ const PATIENCE: Duration = Duration::from_millis(1500);
 
 struct Handler {
     app: Arc<App>,
+    /// Work that needs the connection starts with the first one.
+    working: AtomicBool,
 }
 
 #[async_trait]
 impl EventHandler for Handler {
     async fn ready(&self, context: Context, ready: Ready) {
+        if !self.working.swap(true, Ordering::Relaxed) {
+            tokio::spawn(boards::watch(Arc::clone(&self.app), context.clone()));
+        }
         match Command::set_global_commands(&context.http, registry::for_discord()).await {
             Ok(commands) => {
                 tracing::info!(
@@ -330,11 +338,34 @@ impl Handler {
             .await
     }
 
+    /// A click on a poll, a match or the like.
+    async fn press(&self, http: &Http, click: &ComponentInteraction) -> serenity::Result<()> {
+        let actor = actor(&click.user, click.guild_id, click.member.as_ref());
+        let fallback = Locale::choose(None, None, &click.locale);
+        let locale = locale(&self.app, actor.user, actor.server, &click.locale)
+            .await
+            .unwrap_or(fallback);
+        let values = match &click.data.kind {
+            ComponentInteractionDataKind::StringSelect { values } => values.clone(),
+            _ => Vec::new(),
+        };
+        let id = &click.data.custom_id;
+        let response = match boards::press(&self.app, &actor, locale, id, values).await {
+            Ok(None) => return Ok(()),
+            Ok(Some(Pressed::Shows(reply))) => {
+                CreateInteractionResponse::UpdateMessage(update(reply))
+            }
+            Ok(Some(Pressed::Refused(why))) => first(Reply::text(why).private()),
+            Err(error) => first(failed(id, error, locale)),
+        };
+        click.create_response(http, response).await
+    }
+
     async fn click(&self, context: Context, click: &ComponentInteraction) -> serenity::Result<()> {
         let http = Arc::clone(&context.http);
         let mut parts = click.data.custom_id.splitn(3, ':');
         if parts.next() != Some("confirm") {
-            return Ok(());
+            return self.press(&http, click).await;
         }
         let action = parts.next().unwrap_or_default();
         let key = parts
@@ -538,6 +569,7 @@ pub async fn run(app: Arc<App>) -> serenity::Result<()> {
         .cache_settings(cache)
         .event_handler(Handler {
             app: Arc::clone(&app),
+            working: AtomicBool::new(false),
         })
         .register_songbird_with(Arc::clone(&songbird))
         .await?;

@@ -1,10 +1,11 @@
 //! Choosing maps: at random, or by bans and picks for a series.
 
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 
 use crate::lottery::{self, Refused};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Series {
     Bo1,
     Bo3,
@@ -21,7 +22,7 @@ impl Series {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     Ban,
     Pick,
@@ -55,7 +56,7 @@ pub enum VetoError {
 }
 
 /// Two teams take turns. The last map left decides.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Veto {
     left: Vec<String>,
     steps: Vec<Action>,

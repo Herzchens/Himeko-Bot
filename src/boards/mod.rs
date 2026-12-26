@@ -1,0 +1,531 @@
+//! Messages with buttons that many people use: polls, votes, suggestions,
+//! giveaways and matches.
+//!
+//! Each kind says what a click changes and how it looks. Clicks are decided one
+//! after another inside the database, so two at once cannot both take the last
+//! seat, and everything survives a restart.
+
+pub mod community;
+pub mod matches;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use himeko_core::policy::{Actor, Feature, Level, Request};
+use himeko_core::settings::Locale;
+use himeko_store::{Activity, Kind, NewActivity};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serenity::all::{
+    ButtonStyle, ChannelId, Context, CreateActionRow, CreateButton, EditMessage, MessageId,
+};
+
+use crate::app::{App, now};
+use crate::call::{Answer, Call, Failure, Reply};
+
+/// Vietnamese and English.
+pub type Said = (&'static str, &'static str);
+
+pub struct Presser {
+    pub user: u64,
+    pub roles: BTreeSet<u64>,
+    /// May direct what somebody else started.
+    pub manager: bool,
+}
+
+impl Presser {
+    pub fn new(app: &App, actor: &Actor) -> Self {
+        Self {
+            user: actor.user,
+            roles: actor.roles.iter().copied().collect(),
+            manager: actor.manages_server || app.policy.get().is_owner(actor.user),
+        }
+    }
+}
+
+pub trait Board: Serialize + DeserializeOwned + Send + Sync + Sized + 'static {
+    const KIND: Kind;
+    const FEATURE: Feature;
+
+    /// Changes the board, or says why not.
+    fn press(
+        board: &mut Activity<Self>,
+        by: &Presser,
+        action: &str,
+        values: &[String],
+    ) -> Result<(), Said>;
+
+    /// Decides the result. May run again after a crash and has to keep what
+    /// was decided before.
+    fn finish(board: &mut Activity<Self>);
+
+    fn render(board: &Activity<Self>, locale: Locale) -> Reply;
+
+    /// A new message about the result.
+    fn announce(_: &Activity<Self>, _: Locale) -> Option<Reply> {
+        None
+    }
+}
+
+pub const CLOSED: Said = ("Mục này đã kết thúc.", "This has ended.");
+pub const NOT_YOURS: Said = (
+    "Chỉ người tạo hoặc quản lý mới làm được.",
+    "Only whoever started this or a manager can do that.",
+);
+const GONE: Said = ("Mục này không còn nữa.", "This no longer exists.");
+const NOT_ELIGIBLE: Said = (
+    "Bạn không thuộc nhóm được tham gia.",
+    "You are not in the group that can take part.",
+);
+
+pub fn directs<T>(board: &Activity<T>, by: &Presser) -> bool {
+    by.manager || board.creator == by.user
+}
+
+pub fn eligible(role: Option<u64>, by: &Presser) -> Result<(), Said> {
+    if role.is_none_or(|role| by.roles.contains(&role)) {
+        Ok(())
+    } else {
+        Err(NOT_ELIGIBLE)
+    }
+}
+
+fn is_over<T>(board: &Activity<T>, now: i64) -> bool {
+    !board.open || board.closes.is_some_and(|closes| closes <= now)
+}
+
+/// `poll:12:3`
+pub fn button(kind: Kind, id: u64, action: &str, label: &str, style: ButtonStyle) -> CreateButton {
+    CreateButton::new(format!("{}:{id}:{action}", kind.name()))
+        .label(crate::call::shorten(label, 80))
+        .style(style)
+}
+
+pub fn rows(buttons: Vec<CreateButton>) -> Vec<CreateActionRow> {
+    let mut buttons = buttons.into_iter().peekable();
+    let mut rows = Vec::new();
+    while buttons.peek().is_some() {
+        rows.push(CreateActionRow::Buttons(buttons.by_ref().take(5).collect()));
+    }
+    rows
+}
+
+/// Puts a new board into the channel.
+pub async fn start<B: Board>(
+    call: &Call,
+    channel: ChannelId,
+    body: B,
+    closes: Option<i64>,
+) -> Result<(u64, MessageId), Failure> {
+    let server = call.server()?.get();
+    if call.app.store.open_activities(server, B::KIND).await? >= 50 {
+        return Err(Failure::refuse(call.say(
+            "Máy chủ đang có quá nhiều mục loại này chưa kết thúc.",
+            "This server has too many of these open already.",
+        )));
+    }
+    let new = NewActivity {
+        kind: B::KIND,
+        server,
+        channel: channel.get(),
+        creator: call.actor.user,
+        closes,
+    };
+    let id = call.app.store.start_activity(new, &body).await?;
+    let locale = call.settings().await?.locale.unwrap_or(call.locale);
+    let board = call
+        .app
+        .store
+        .activity::<B>(id)
+        .await?
+        .ok_or_else(|| Failure::Internal("a new board is gone".into()))?;
+    match channel
+        .send_message(
+            &call.context.http,
+            crate::gateway::message(B::render(&board, locale)),
+        )
+        .await
+    {
+        Ok(message) => {
+            let message = message.id;
+            change::<B, _>(&call.app, id, move |board| {
+                board.message = Some(message.get());
+                Ok(())
+            })
+            .await?
+            .map_err(|(vi, en)| Failure::refuse(call.say(vi, en)))?;
+            call.app.boards.notify_one();
+            Ok((id, message))
+        }
+        Err(error) => {
+            let _ = change::<B, _>(&call.app, id, |board| {
+                board.open = false;
+                Ok(())
+            })
+            .await?;
+            Err(error.into())
+        }
+    }
+}
+
+/// The usual answer after starting one.
+pub async fn started<B: Board>(call: &Call, body: B, closes: Option<i64>) -> Answer {
+    let (id, _) = start(call, call.channel, body, closes).await?;
+    Ok(Reply::text(format!(
+        "{} **#{id}**",
+        call.say("Đã tạo", "Created")
+    )))
+}
+
+async fn change<B: Board, F>(
+    app: &App,
+    id: u64,
+    act: F,
+) -> Result<Result<Activity<B>, Said>, himeko_store::Error>
+where
+    F: FnOnce(&mut Activity<B>) -> Result<(), Said> + Send + 'static,
+{
+    let changed = app
+        .store
+        .change_activity::<B, (), Said>(id, move |board| {
+            // Numbers are shared between the kinds.
+            if board.kind != B::KIND {
+                return Err(GONE);
+            }
+            act(board)
+        })
+        .await;
+    match changed {
+        Ok(Some(Ok(((), board)))) => Ok(Ok(board)),
+        Ok(Some(Err(why))) => Ok(Err(why)),
+        Ok(None) => Ok(Err(GONE)),
+        Err(error) => Err(error),
+    }
+}
+
+/// A command changes a board that is shown elsewhere.
+pub async fn direct<B: Board, F>(call: &Call, id: i64, act: F) -> Result<Activity<B>, Failure>
+where
+    F: FnOnce(&mut Activity<B>, &Presser) -> Result<(), Said> + Send + 'static,
+{
+    let (server, by) = (call.server()?.get(), Presser::new(&call.app, &call.actor));
+    let id = u64::try_from(id).unwrap_or_default();
+    let changed = change::<B, _>(&call.app, id, move |board| {
+        // Another server's board does not exist here.
+        if board.server != server {
+            return Err(GONE);
+        }
+        act(board, &by)
+    })
+    .await?;
+    let board = changed.map_err(|(vi, en)| Failure::refuse(call.say(vi, en)))?;
+    show(&call.app, &call.context, &board).await;
+    call.app.boards.notify_one();
+    Ok(board)
+}
+
+/// Ends a board now. The result is shown as if its time had come.
+pub async fn close<B: Board>(call: &Call, id: i64) -> Answer {
+    let board = direct::<B, _>(call, id, |board, by| {
+        if !directs(board, by) {
+            return Err(NOT_YOURS);
+        }
+        if !board.open {
+            return Err(CLOSED);
+        }
+        board.closes = Some(now());
+        Ok(())
+    })
+    .await?;
+    settle::<B>(&call.app, &call.context, board.id).await?;
+    Ok(Reply::text(call.say("Đã kết thúc.", "Ended.")))
+}
+
+async fn locale_of<B>(app: &App, board: &Activity<B>) -> Locale {
+    app.server(board.server)
+        .await
+        .ok()
+        .and_then(|settings| settings.locale)
+        .unwrap_or_default()
+}
+
+/// Brings the message up to date.
+async fn show<B: Board>(app: &App, context: &Context, board: &Activity<B>) {
+    let Some(message) = board.message else {
+        return;
+    };
+    let reply = B::render(board, locale_of(app, board).await);
+    let edit = EditMessage::new()
+        .content(reply.content.clone())
+        .allowed_mentions(reply.allowed())
+        .embeds(reply.embeds)
+        .components(reply.rows);
+    if let Err(error) = ChannelId::new(board.channel)
+        .edit_message(&context.http, MessageId::new(message), edit)
+        .await
+    {
+        tracing::info!(id = board.id, %error, "cannot update a board; its message may be gone");
+    }
+}
+
+/// First the result is stored, then it is told, and only then is the board
+/// closed. A crash in between repeats the telling, never the decision.
+async fn settle<B: Board>(
+    app: &App,
+    context: &Context,
+    id: u64,
+) -> Result<(), himeko_store::Error> {
+    // A command and the clock may both want to close it: one of them tells.
+    let _alone = app.settling.lock().await;
+    let decided = change::<B, _>(app, id, |board| {
+        if !board.open {
+            return Err(CLOSED);
+        }
+        B::finish(board);
+        Ok(())
+    })
+    .await?;
+    let Ok(mut board) = decided else {
+        return Ok(());
+    };
+    board.open = false;
+    show(app, context, &board).await;
+    if let Some(reply) = B::announce(&board, locale_of(app, &board).await)
+        && let Err(error) = ChannelId::new(board.channel)
+            .send_message(&context.http, crate::gateway::message(reply))
+            .await
+    {
+        tracing::warn!(id, %error, "cannot announce a result");
+    }
+    let _ = change::<B, _>(app, id, |board| {
+        board.open = false;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+/// Closes what is due, for as long as the bot runs.
+pub async fn watch(app: Arc<App>, context: Context) {
+    loop {
+        let wait = match close_due(&app, &context).await {
+            Ok(wait) => wait,
+            Err(error) => {
+                tracing::error!(%error, "cannot close what is due");
+                60
+            }
+        };
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(wait)) => {}
+            () = app.boards.notified() => {}
+        }
+    }
+}
+
+async fn close_due(app: &App, context: &Context) -> Result<u64, himeko_store::Error> {
+    let mut soonest = 1;
+    for (id, kind) in app.store.due_activities(now()).await? {
+        let settled = match kind {
+            Kind::Poll => settle::<community::Poll>(app, context, id).await,
+            Kind::Vote => settle::<community::Vote>(app, context, id).await,
+            Kind::Suggestion => settle::<community::Suggestion>(app, context, id).await,
+            Kind::Giveaway => settle::<community::Giveaway>(app, context, id).await,
+            Kind::Lobby => settle::<matches::Match>(app, context, id).await,
+        };
+        // One that cannot be closed must not hold up the others.
+        if let Err(error) = settled {
+            tracing::error!(id, %error, "cannot close a board");
+            soonest = 60;
+        }
+    }
+    let next = app
+        .store
+        .next_close()
+        .await?
+        .map_or(3600, |closes| closes - now());
+    Ok(u64::try_from(next.clamp(soonest, 3600)).unwrap_or(60))
+}
+
+pub enum Pressed {
+    /// Replaces the message that was clicked.
+    Shows(Reply),
+    Refused(String),
+}
+
+/// A click on a board. `None` if the button belongs to something else.
+pub async fn press(
+    app: &App,
+    actor: &Actor,
+    locale: Locale,
+    custom_id: &str,
+    values: Vec<String>,
+) -> Result<Option<Pressed>, Failure> {
+    let mut parts = custom_id.splitn(3, ':');
+    let (kind, id, action) = (
+        parts.next().unwrap_or_default(),
+        parts.next().and_then(|id| id.parse().ok()),
+        parts.next().unwrap_or_default(),
+    );
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    macro_rules! dispatch {
+        ($($board:ty),+) => {
+            $(if kind == <$board as Board>::KIND.name() {
+                return pressed::<$board>(app, actor, locale, id, action, values).await.map(Some);
+            })+
+        };
+    }
+    dispatch!(
+        community::Poll,
+        community::Vote,
+        community::Suggestion,
+        community::Giveaway,
+        matches::Match
+    );
+    Ok(None)
+}
+
+async fn pressed<B: Board>(
+    app: &App,
+    actor: &Actor,
+    locale: Locale,
+    id: u64,
+    action: &str,
+    values: Vec<String>,
+) -> Result<Pressed, Failure> {
+    let request = Request {
+        feature: B::FEATURE,
+        command: B::KIND.name(),
+        level: Level::Everyone,
+    };
+    let decision = app.policy.get().check(actor, &request);
+    if !decision.is_allowed() {
+        return Ok(Pressed::Refused(
+            crate::registry::explain(&decision, locale).to_owned(),
+        ));
+    }
+    let (server, by, action) = (actor.server, Presser::new(app, actor), action.to_owned());
+    let changed = change::<B, _>(app, id, move |board| {
+        if server != Some(board.server) {
+            return Err(GONE);
+        }
+        if is_over(board, now()) {
+            return Err(CLOSED);
+        }
+        B::press(board, &by, &action, &values)
+    })
+    .await?;
+    match changed {
+        Ok(board) => {
+            app.boards.notify_one();
+            Ok(Pressed::Shows(B::render(
+                &board,
+                locale_of(app, &board).await,
+            )))
+        }
+        Err((vi, en)) => Ok(Pressed::Refused(locale.pick(vi, en).to_owned())),
+    }
+}
+
+/// `90`, `30m`, `2h`, `1d12h`: seconds. A bare number is minutes.
+pub fn duration(text: &str) -> Option<i64> {
+    let text = text.trim().to_lowercase();
+    if let Ok(minutes) = text.parse::<u32>() {
+        return Some(i64::from(minutes) * 60);
+    }
+    let (mut total, mut digits) = (0_i64, String::new());
+    for c in text.chars().filter(|c| !c.is_whitespace()) {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        let unit = match c {
+            's' => 1,
+            'm' | 'p' => 60,
+            'h' | 'g' => 3600,
+            'd' | 'n' => 86_400,
+            'w' | 't' => 604_800,
+            _ => return None,
+        };
+        total = total.checked_add(digits.parse::<i64>().ok()?.checked_mul(unit)?)?;
+        digits.clear();
+    }
+    (digits.is_empty() && total > 0).then_some(total)
+}
+
+/// When something ends that was given a duration.
+pub fn ends(call: &Call, name: &str, default: i64) -> Result<i64, Failure> {
+    let seconds = match call.text(name) {
+        Some(text) => duration(text),
+        None => Some(default),
+    };
+    seconds
+        .filter(|seconds| (30..=60 * 86_400).contains(seconds))
+        .map(|seconds| now() + seconds)
+        .ok_or_else(|| {
+            Failure::refuse(call.say(
+                "Thời lượng viết như 30m, 2h hoặc 1d12h; từ 30 giây tới 60 ngày.",
+                "Write a duration such as 30m, 2h or 1d12h, between 30 seconds and 60 days.",
+            ))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_are_read() {
+        for (text, seconds) in [
+            ("90", 5400),
+            ("30m", 1800),
+            ("2h", 7200),
+            ("1d12h", 129_600),
+            ("1 D", 86_400),
+            ("45s", 45),
+        ] {
+            assert_eq!(duration(text), Some(seconds), "{text}");
+        }
+        for wrong in [
+            "",
+            "h",
+            "2x",
+            "1h5",
+            "0",
+            "0m",
+            "-5m",
+            "99999999999999999999h",
+            "9223372036854775807w",
+        ] {
+            assert!(
+                duration(wrong).is_none_or(|seconds| seconds == 0),
+                "{wrong}"
+            );
+        }
+    }
+
+    pub fn board<B: Board>(body: B) -> Activity<B> {
+        Activity {
+            id: 1,
+            kind: B::KIND,
+            server: 9,
+            channel: 5,
+            message: Some(6),
+            creator: 100,
+            body,
+            open: true,
+            closes: None,
+            choices: Default::default(),
+        }
+    }
+
+    pub fn person(user: u64) -> Presser {
+        Presser {
+            user,
+            roles: BTreeSet::new(),
+            manager: false,
+        }
+    }
+}
