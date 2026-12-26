@@ -48,18 +48,9 @@ pub async fn tell(
 ) -> Result<bool, Failure> {
     let list = listing(&app.store.memories(user).await?, locale);
     let notices = &app.intelligence.notices;
-    if let Some((channel, message)) = notices.get(user) {
-        let edit = EditMessage::new()
-            .content(list.content.clone())
-            .components(list.rows.clone());
-        // It may have been deleted. Then there is a new one.
-        if channel
-            .edit_message(&context.http, message, edit)
-            .await
-            .is_ok()
-        {
-            return Ok(true);
-        }
+    // It may have been deleted. Then there is a new one.
+    if change(app, context, user, &list).await {
+        return Ok(true);
     }
     let sent = async {
         let direct = UserId::new(user).create_dm_channel(&context.http).await?;
@@ -78,6 +69,32 @@ pub async fn tell(
             Ok(false)
         }
     }
+}
+
+async fn change(app: &App, context: &Context, user: u64, list: &Reply) -> bool {
+    let Some((channel, message)) = app.intelligence.notices.get(user) else {
+        return false;
+    };
+    let edit = EditMessage::new()
+        .content(list.content.clone())
+        .components(list.rows.clone());
+    channel
+        .edit_message(&context.http, message, edit)
+        .await
+        .is_ok()
+}
+
+/// After something was forgotten in another way, the message must not go on
+/// showing it. Nobody gets a new message for that.
+pub async fn refresh(
+    app: &App,
+    context: &Context,
+    user: u64,
+    locale: Locale,
+) -> Result<(), Failure> {
+    let list = listing(&app.store.memories(user).await?, locale);
+    change(app, context, user, &list).await;
+    Ok(())
 }
 
 /// Forgets what a button stands for. Only one's own can be deleted, whoever

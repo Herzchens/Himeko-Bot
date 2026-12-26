@@ -657,8 +657,8 @@ impl Handler {
             }
             Err(Refused::Gone) => {
                 let text = fallback.pick(
-                    "Yêu cầu này đã hết hạn hoặc đã dùng rồi.",
-                    "This request has expired or was used already.",
+                    "Yêu cầu này đã hết hạn hoặc đã dùng rồi. Bạn nhắn lại cho mình nhé.",
+                    "This request has expired or was used already. Please ask me again.",
                 );
                 return click
                     .create_response(
@@ -734,7 +734,10 @@ impl Handler {
         fallback: Locale,
     ) -> serenity::Result<()> {
         let http = Arc::clone(&context.http);
-        let text = fallback.pick("Mình gửi riêng cho bạn rồi nhé.", "I sent it to you alone.");
+        let text = fallback.pick(
+            "Xem ngay bên dưới và bấm **Xác nhận** nhé (chỉ bạn thấy).",
+            "Look right below and press **Confirm** (only you see it).",
+        );
         click
             .create_response(
                 &http,

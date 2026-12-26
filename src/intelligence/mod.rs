@@ -739,6 +739,35 @@ impl Intelligence {
             .trim()
             .to_owned();
         let folded = search::fold(&text);
+        // Whoever wants silence wants it now: no model, no terms, no question.
+        if addressed
+            && wants_silence(&folded)
+            && let Some(server) = message.guild_id
+            && app.speech.room(server.get()).is_some()
+            && let Some(hush) = registry::find("shutup")
+        {
+            let call = Call {
+                app: Arc::clone(app),
+                context: context.clone(),
+                locale: crate::gateway::locale(app, actor.user, actor.server, "vi").await?,
+                actor,
+                user: message.author.clone(),
+                channel: message.channel_id,
+                args: Args::new(),
+                confirmed: true,
+            };
+            let reply = match registry::run(hush, &call).await {
+                Ok(reply) => reply,
+                Err(error) if error.is_refusal() => error.reply(call.locale),
+                Err(error) => return Err(error),
+            };
+            let reply = crate::gateway::message(reply).reference_message(message);
+            message
+                .channel_id
+                .send_message(&context.http, reply)
+                .await?;
+            return Ok(());
+        }
         let (since_exchange, since_interjection, messages_since, silences) =
             self.memory.since(channel, actor.user, at);
         let signals = Signals {
@@ -978,6 +1007,41 @@ fn with_exchange(
 
 /// Whether somebody seems to ask for something lasting. Being wrong costs one
 /// more request.
+/// Whether the whole message only tells her to be quiet.
+fn wants_silence(folded: &str) -> bool {
+    let words: Vec<&str> = folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .filter(|word| {
+            ![
+                "himeko", "oi", "nhe", "nha", "nao", "ngay", "di", "please", "now", "a", "em",
+                "ban",
+            ]
+            .contains(word)
+        })
+        .collect();
+    [
+        "im",
+        "im lang",
+        "im mom",
+        "im re",
+        "ngung doc",
+        "dung doc",
+        "dung doc nua",
+        "ngung noi",
+        "dung noi",
+        "dung noi nua",
+        "shut up",
+        "shutup",
+        "be quiet",
+        "quiet",
+        "silence",
+        "stop reading",
+        "stop talking",
+    ]
+    .contains(&words.join(" ").as_str())
+}
+
 fn wants_memory(question: &str) -> bool {
     let words = search::fold(question)
         .split(|c: char| !c.is_alphanumeric())
@@ -985,12 +1049,22 @@ fn wants_memory(question: &str) -> bool {
         .collect::<Vec<_>>()
         .join(" ");
     let words = format!(" {words} ");
+    // "Bạn nhớ mình không" only asks.
+    let asks = words.ends_with(" khong ");
+    let wishes = ["nho minh", "nho toi", "nho ten"];
+    let wish = |sign: &&str| words.contains(&format!(" {sign} "));
+    if !asks && wishes.iter().any(wish) {
+        return true;
+    }
     [
         "nho la",
         "nho rang",
         "nho giup",
         "nho gium",
         "nho nhe",
+        "dung quen",
+        "goi minh la",
+        "goi toi la",
         "ghi nho",
         "dung bao gio",
         "khong bao gio duoc",
@@ -1005,7 +1079,7 @@ fn wants_memory(question: &str) -> bool {
         "from now on",
     ]
     .iter()
-    .any(|sign| words.contains(&format!(" {sign} ")))
+    .any(wish)
 }
 
 fn find_function() -> Function {
@@ -1950,6 +2024,32 @@ mod tests {
             registry::all().filter(|spec| is_offered(spec, &access)),
             registry::all().filter(|spec| !is_offered(spec, &access)),
         )
+    }
+
+    #[test]
+    fn silence_and_memories_are_understood_as_people_write_them() {
+        let silence = |text: &str| wants_silence(&search::fold(text));
+        for text in [
+            "im đi",
+            "Himeko ơi im đi!",
+            "im lặng nào",
+            "đừng đọc nữa",
+            "shut up",
+        ] {
+            assert!(silence(text), "{text}");
+        }
+        for text in [
+            "",
+            "im lặng là gì",
+            "bảo nó im đi",
+            "đi ngay",
+            "dừng đọc sách có hại không",
+        ] {
+            assert!(!silence(text), "{text}");
+        }
+        assert!(wants_memory("đừng quên sinh nhật mình nhé"));
+        assert!(wants_memory("gọi mình là Sếp"));
+        assert!(wants_memory("nhớ mình thích trà nhé"));
     }
 
     #[test]

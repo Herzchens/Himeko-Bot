@@ -214,17 +214,77 @@ async fn view(call: &Call) -> Answer {
     let user = call.app.user(call.actor.user).await?;
     let day = crate::app::now() / 86_400;
     let usage = call.app.store.usage(day, call.actor.user).await?;
-    let settings = serde_json::to_string_pretty(&*user).unwrap_or_default();
+    let days = call.app.config.get().intelligence.keep_conversations_days;
+    let kept = if days == 0 {
+        call.say(
+            "Câu hỏi của bạn và câu trả lời của mình không được lưu lại.",
+            "Your questions and my answers are not stored.",
+        )
+        .to_owned()
+    } else {
+        match call.locale {
+            Locale::Vi => format!(
+                "Câu hỏi của bạn và câu trả lời của mình được lưu {days} ngày. `/forget` xóa ngay."
+            ),
+            Locale::En => format!(
+                "Your questions and my answers are kept for {days} days. `/forget` deletes them now."
+            ),
+        }
+    };
     Ok(Reply::text(format!(
-        "{}\n```json\n{settings}\n```\n{} {}\n\n{}",
+        "{}\n{}\n{} {}\n\n{kept} {}",
         call.say("**Cài đặt của bạn**", "**Your settings**"),
+        in_words(call, &user),
         call.say("Lượt hỏi AI hôm nay:", "AI questions today:"),
         usage.requests,
         call.say(
-            "Nội dung tin nhắn không được lưu lại, trừ những điều bạn dặn mình ghi nhớ (`/memory list`). Trong bộ nhớ tạm, mình nhớ vài câu bạn vừa nói với mình (`/forget` để quên ngay) và kênh bạn vừa nhắn trong 10 phút để gửi tin game. Mình còn giữ lượt bầu chọn, đăng ký tin game, quyền sử dụng và lịch sử phạt spam giọng nói nếu có. `/privacy delete` xóa cài đặt, ghi nhớ, số lượt dùng, lượt bầu và đăng ký cá nhân; quyền và lịch sử phạt vẫn ở lại.",
-            "Messages are not stored, except what you ask me to remember (`/memory list`). For a short while, in memory only, I remember what you just told me (`/forget` ends that) and, for 10 minutes, the channel you last wrote in, to send you game news there. I also keep your votes, game news subscriptions, access rules and speech penalties, if there are any. `/privacy delete` removes settings, memories, usage, votes and personal subscriptions; access rules and penalties stay.",
+            "Các tin nhắn khác không được lưu, trừ những điều bạn dặn mình ghi nhớ (`/memory list`). Trong bộ nhớ tạm, mình nhớ vài câu bạn vừa nói với mình (`/forget` để quên ngay) và kênh bạn vừa nhắn trong 10 phút để gửi tin game. Mình còn giữ lượt bầu chọn, đăng ký tin game, quyền sử dụng và lịch sử phạt spam giọng nói nếu có. `/privacy delete` xóa cài đặt, ghi nhớ, số lượt dùng, lượt bầu và đăng ký cá nhân; quyền và lịch sử phạt vẫn ở lại.",
+            "Other messages are not stored, except what you ask me to remember (`/memory list`). For a short while, in memory only, I remember what you just told me (`/forget` ends that) and, for 10 minutes, the channel you last wrote in, to send you game news there. I also keep your votes, game news subscriptions, access rules and speech penalties, if there are any. `/privacy delete` removes settings, memories, usage, votes and personal subscriptions; access rules and penalties stay.",
         ),
     )))
+}
+
+fn in_words(call: &Call, user: &UserSettings) -> String {
+    use himeko_core::settings::Gender;
+    let accepted = crate::intelligence::terms::Accepted::by(user).is_some();
+    let yes = |on: bool| {
+        if on {
+            call.say("bật", "on")
+        } else {
+            call.say("tắt", "off")
+        }
+    };
+    format!(
+        "{} {} · {} {:.2}× · {} {}\n{} {} · {} {} · {} {} · {} {}",
+        call.say("Giọng:", "Voice:"),
+        match user.gender {
+            None => call.say("mặc định", "default"),
+            Some(Gender::Female) => call.say("nữ", "female"),
+            Some(Gender::Male) => call.say("nam", "male"),
+        },
+        call.say("Tốc độ:", "Speed:"),
+        user.speed.factor(),
+        call.say("Điều khoản AI:", "AI terms:"),
+        if accepted {
+            call.say("đã đồng ý", "accepted")
+        } else {
+            call.say("chưa đồng ý", "not accepted")
+        },
+        call.say("Ngôn ngữ:", "Language:"),
+        match user.locale {
+            None => call.say("tự động", "automatic"),
+            Some(Locale::Vi) => "Tiếng Việt",
+            Some(Locale::En) => "English",
+        },
+        call.say("Múi giờ:", "Time zone:"),
+        user.timezone
+            .as_deref()
+            .unwrap_or_else(|| call.say("theo máy chủ", "the server's")),
+        call.say("Ẩn tin khỏi AI:", "Messages hidden from the AI:"),
+        yes(user.private),
+        call.say("Tin game chỉ nhắn riêng:", "Game news in private only:"),
+        yes(user.news_in_dm),
+    )
 }
 
 async fn terms(call: &Call) -> Answer {
@@ -241,10 +301,21 @@ async fn hide(call: &Call) -> Answer {
     if hide {
         call.app.intelligence.memory.forget_user(call.actor.user);
     }
-    Ok(Reply::text(call.say("Đã lưu.", "Saved.")))
+    Ok(Reply::text(if hide {
+        call.say(
+            "Từ giờ tin của bạn không đi kèm câu hỏi AI của người khác.",
+            "Your messages no longer go along with other people's AI questions.",
+        )
+    } else {
+        call.say(
+            "Tin của bạn lại có thể đi kèm câu hỏi AI của người khác, nếu bạn đã đồng ý điều khoản.",
+            "Your messages may go along with other people's AI questions again, if you accepted the terms.",
+        )
+    }))
 }
 
 async fn delete(call: &Call) -> Answer {
+    let hidden = call.app.user(call.actor.user).await?.private;
     let removed = call
         .app
         .store
@@ -252,11 +323,21 @@ async fn delete(call: &Call) -> Answer {
         .await?;
     call.app.forget_user(call.actor.user).await;
     call.app.intelligence.memory.forget_user(call.actor.user);
-    Ok(Reply::text(format!(
-        "{} ({removed})",
+    crate::intelligence::notice::refresh(&call.app, &call.context, call.actor.user, call.locale)
+        .await?;
+    let mut text = format!(
+        "{} {removed}.",
         call.say(
-            "Mình đã xóa dữ liệu của bạn. Riêng số lượt hỏi hôm nay được giữ tới hết ngày.",
-            "Your data has been deleted. Only the number of today's questions stays until the day is over."
+            "Mình đã xóa dữ liệu của bạn. Riêng số lượt hỏi hôm nay được giữ tới hết ngày. Số mục đã xóa:",
+            "Your data has been deleted. Only the number of today's questions stays until the day is over. Entries deleted:"
         )
-    )))
+    );
+    if hidden {
+        // Deleting must not share more than before.
+        call.app
+            .change_user(call.actor.user, |user| user.private = true)
+            .await?;
+        text.push_str(call.say(" `/privacy hide` vẫn bật.", " `/privacy hide` stays on."));
+    }
+    Ok(Reply::text(text))
 }

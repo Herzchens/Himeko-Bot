@@ -140,7 +140,12 @@ pub async fn press(
             })
             .await?;
             accepted = first.load(Relaxed);
-            if waiting {
+            if !accepted {
+                locale.pick(
+                    "Bạn đã đồng ý rồi. Nhắn lại câu hỏi cho mình nhé.",
+                    "You already accepted. Please ask me again.",
+                )
+            } else if waiting {
                 locale.pick(
                     "Cảm ơn bạn! Để mình trả lời câu lúc nãy nhé.",
                     "Thank you! Let me answer your question.",

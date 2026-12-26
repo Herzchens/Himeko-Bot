@@ -420,6 +420,7 @@ async fn whisper(call: &Call) -> Answer {
 
 async fn forget(call: &Call) -> Answer {
     call.app.intelligence.memory.forget_user(call.actor.user);
+    call.app.store.forget_conversations(call.actor.user).await?;
     Ok(Reply::text(call.say(
         "Mình quên hết những gì bạn vừa kể rồi.",
         "I have forgotten what you just told me.",
@@ -503,6 +504,7 @@ async fn memories(call: &Call) -> Answer {
 async fn unlearn(call: &Call) -> Answer {
     let id = call.integer("id").unwrap_or_default();
     if call.app.store.forget_memory(call.actor.user, id).await? {
+        refresh(call).await?;
         Ok(Reply::text(
             call.say("Mình quên điều đó rồi.", "I have forgotten that."),
         ))
@@ -514,14 +516,20 @@ async fn unlearn(call: &Call) -> Answer {
     }
 }
 
+async fn refresh(call: &Call) -> Result<(), Failure> {
+    crate::intelligence::notice::refresh(&call.app, &call.context, call.actor.user, call.locale)
+        .await
+}
+
 async fn unlearn_all(call: &Call) -> Answer {
     let removed = call.app.store.forget_memories(call.actor.user).await?;
     call.app.intelligence.memory.forget_user(call.actor.user);
+    refresh(call).await?;
     Ok(Reply::text(format!(
-        "{} ({removed})",
+        "{} {removed}.",
         call.say(
-            "Mình quên hết những gì đã nhớ về bạn rồi.",
-            "I have forgotten everything I remembered about you."
+            "Mình quên hết những gì đã nhớ về bạn rồi. Số điều đã xóa:",
+            "I have forgotten everything I remembered about you. Deleted:"
         )
     )))
 }
@@ -813,6 +821,15 @@ async fn open(call: &Call) -> Answer {
             call.say("Tối đa 50 kênh.", "At most 50 channels."),
         ));
     }
+    if settings.conversation.participation == Participation::Explicit {
+        return Ok(Reply::text(format!(
+            "<#{channel}>: {}",
+            call.say(
+                "đã mở. ⚠️ Chưa có tác dụng, vì mình đang chỉ trả lời khi được gọi. Đổi bằng `/conversation mode`.",
+                "opened. ⚠️ No effect yet, because I only answer when addressed. Change that with `/conversation mode`."
+            )
+        )));
+    }
     Ok(Reply::text(format!(
         "<#{channel}>: {}",
         call.say(
@@ -833,17 +850,31 @@ async fn close(call: &Call) -> Answer {
         .intelligence
         .memory
         .forget(crate::intelligence::memory::Audience::Channel(channel));
-    Ok(saved(call))
+    Ok(Reply::text(format!(
+        "<#{channel}>: {}",
+        call.say(
+            "đã đóng. Ở đây mình chỉ trả lời khi được gọi tên.",
+            "closed. Here I only answer when I am addressed."
+        )
+    )))
 }
 
 async fn instructions(call: &Call) -> Answer {
     let text = call.text("text").unwrap_or_default().trim().to_owned();
+    let removed = text.is_empty();
     call.app
         .change_server(call.server()?.get(), move |settings| {
             settings.conversation.instructions = text
         })
         .await?;
-    Ok(saved(call))
+    Ok(Reply::text(if removed {
+        call.say("Đã xóa chỉ dẫn riêng.", "The instructions were removed.")
+    } else {
+        call.say(
+            "Đã lưu. Mình sẽ theo chỉ dẫn này ở máy chủ của bạn.",
+            "Saved. I will follow these instructions in this server.",
+        )
+    }))
 }
 
 const DOCUMENTS: usize = 20;
