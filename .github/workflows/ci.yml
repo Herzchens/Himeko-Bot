@@ -40,7 +40,7 @@ jobs:
           code=true
           if files="$(git diff --name-only --no-renames HEAD^1 HEAD)" && [[ -n "$files" ]]; then
             echo "$files"
-            grep -qvE '^([^/]+\.md$|docs/|LICENSE$|\.gitignore$|\.github/ISSUE_TEMPLATE/)' <<< "$files" || code=false
+            grep -qvE '^([^/]+\.md$|LICENSE$|\.gitignore$|\.github/ISSUE_TEMPLATE/)' <<< "$files" || code=false
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
       - name: Whitespace and private files

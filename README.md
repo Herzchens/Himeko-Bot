@@ -2,293 +2,120 @@
 
 [![CI](https://github.com/Herzchens/Himeko-Bot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Herzchens/Himeko-Bot/actions/workflows/ci.yml?query=branch%3Amain)
 
-> A personal Discord bot written in Rust for text-to-speech, AI chat, voice-session utilities, rank management, and small server tools.
+> A personal Discord bot in Rust: she reads chat aloud in voice channels, talks, follows game news and helps to organize matches. Vietnamese and English.
 >
-> **Work in progress.** **#J4F project — partially made with AI.**
+> **#J4F project, partially made with AI.**
 
----
+This is V2, a rewrite. V1 stays in the history of `main` up to `1d9beeb`. See [Moving from V1](#moving-from-v1).
 
-## Features
+## What she does
 
-- **Multi-backend Text-to-Speech (TTS)**
-  - **gTTS** — lightweight Google TTS backend
-  - **MsEdge** — Microsoft Edge neural voices
-  - **Supertonic** — local or remote Supertonic synthesis server
-  - **OpenAI-compatible** — custom OpenAI-compatible TTS APIs such as F5-TTS or viXTTS
-  - **VieNeu-TTS** — Vietnamese TTS with local CPU/GPU modes and supported presets such as `Ly` and `Binh`
-- **Per-guild voice sessions** with isolated runtime state and guarded session ownership
-- **Bounded TTS scheduling** with ordered playback and process-wide/per-guild concurrency limits
-- **Automatic local TTS server lifecycle** for supported loopback Supertonic/VieNeu configurations
-- **Voice auto-rejoin** with bounded retry/backoff after unexpected disconnects
-- **Dynamic multilingual gTTS routing** across Vietnamese, English, Mandarin Chinese, Japanese, and Korean, including mixed-language messages
-- **Emoji and text normalization** for cleaner spoken output
-- **Per-user voice gender preference**
-- **AI chat integration** through Gemini or Groq via `/ask` and direct bot mentions
-- **Discord mention safety** for AI output and webhook logging
-- **Multi-guild rank system** with nickname/rank reconciliation and persistence
-- **Atomic hot reload** through `/reload` for reload-safe configuration
-- **Console chat bridge and webhook logging**
-- **Valorant custom matchmaker** with random team/map generation
+- **Speech.** Reads messages in Vietnamese, English, Chinese, Japanese and Korean, also mixed in one message. Every person has their own voice and speed. Queue, pause, skip and an immediate `/shutup`; a dictionary of abbreviations; protection against floods.
+- **Conversation.** Answers questions and mentions, explains, and summarizes channels on request. Functions of the bot give her facts, and whatever changes something needs a click by the person who asked.
+- **Game bulletin.** Gift codes, news, events and free games from 39 sources for 27 games, sent to channels or to people. `/news sources` shows the state of every source and which games have none.
+- **Matches.** Teams, captains, map bans, ready checks and VALORANT customs.
+- **Community.** Polls, votes, suggestions, giveaways, greetings and a guide for newcomers.
+- **Tools.** Time zones, random choices, text tools.
 
----
+[All commands](docs/commands.md)
 
-## Commands
+## Setup
 
-Himeko currently registers 17 global slash commands.
-
-| Command | Description |
-|---|---|
-| `/ask <question>` | Ask the configured AI provider a question |
-| `/ping` | Show Discord WebSocket and HTTP latency |
-| `/join` | Join your current voice channel and start a TTS session |
-| `/leave` | Leave the active voice session when you are allowed to control it |
-| `/gender <gender>` | Change your preferred TTS voice gender |
-| `/reload` | Atomically reload reload-safe settings from `config.yml` |
-| `/add <id\|@user>` | Add a user to `allowed_users`; bot owner only |
-| `/remove <id\|@user>` | Remove a user from `allowed_users`; bot owner only |
-| `/vt add <abbreviation> <expansion>` | Add or update a TTS abbreviation; bot owner only |
-| `/vt remove <abbreviation>` | Remove a TTS abbreviation; bot owner only |
-| `/vt list` | List active TTS abbreviations; bot owner only |
-| `/echo <message>` | Send a message as the bot; owner-only |
-| `/makecustom` | Create randomized Valorant teams and choose a map |
-| `/up @user...` | Increase rank level for one or more users; Administrator required |
-| `/down @user...` | Decrease rank level for one or more users; Administrator required |
-| `/rank-remove @user...` | Remove rank state and restore nickname state; Administrator required |
-| `/rescan` | Reconcile the current guild's member nicknames with rank storage; Administrator required |
-| `/leaderboard` | Display the current guild's rank leaderboard |
-| `/autorename on\|off` | Toggle automatic rank nickname enforcement; Administrator required |
-
-You can also mention Himeko directly, for example `@Himeko <message>`, to use the AI mention path when AI access is enabled for your account.
-
-### Permissions
-
-Himeko has three application-level user access levels:
-
-- **Owner** — full bot-level access, including `/echo` and session preemption
-- **Allowed user** — TTS, AI, join, and own-session controls
-- **Unknown user** — no TTS/AI/session-control access
-
-Rank administration additionally checks Discord **Administrator** permission. The bot itself needs suitable guild permissions, including **Manage Nicknames** and **Manage Roles**, for rank operations.
-
----
-
-## Tech Stack
-
-- **Language:** Rust
-- **Discord:** Serenity + Poise
-- **Voice:** Songbird
-- **AI backends:** Google Gemini, Groq
-- **Configuration:** `serde_yaml`
-- **Async runtime:** Tokio
-- **Logging:** `tracing`
-
----
-
-## Getting Started
-
-### Prerequisites
-
-- Rust toolchain (`rustup`)
-- `ffmpeg` available in `PATH`
-- A Discord bot token and application ID
-- An API key for Gemini or Groq if AI is enabled
-- Provider-specific dependencies if using a local TTS backend
-
-### Setup
+You need Rust (the version in `rust-toolchain.toml` is installed by rustup), a C compiler, CMake, and a Discord application with the **Server Members** and **Message Content** intents. FFmpeg is not needed.
 
 ```bash
-# 1. Clone the repository
 git clone https://github.com/Herzchens/Himeko-Bot.git
 cd Himeko-Bot
-
-# 2. Create your local configuration
-cp config.example.yml config.yml
-# Edit config.yml and replace the example values
-
-# 3. Build and run
+cp config.example.yml config.yml   # fill in the token and your user ID
+cargo run --release -- check-config
 cargo run --release
 ```
 
-`config.yml` and local runtime/database files should not be committed with production secrets.
+Every option is explained in [`config.example.yml`](config.example.yml). Everything else is set with commands and kept in a SQLite database. `/reload` applies a changed file without a restart and says what still needs one.
 
-See [`config.example.yml`](./config.example.yml) for the current configuration schema and examples.
+At first only the owner may use speech and AI. `/add` opens both for a person, `/access` sets finer rules.
 
----
+### Who may do what
 
-## Configuration Notes
+1. The bot owner may do everything.
+2. A deny rule beats every allow rule.
+3. A feature is open to all (blacklist mode) or only to allowed people (whitelist mode). Speech and AI are separate: `/bantts` does not affect AI, `/banai` does not affect speech.
+4. Himeko never does for somebody what Discord does not let them do.
 
-### TTS provider validation
+### Conversation
 
-Supported `tts.provider` values are:
+Conversations use [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/) with your own account and are off until you set `intelligence`. The Workers Free plan is enough: when its daily allowance is used up, Himeko says so and nothing is charged. No model is trained. Commands that control access, secrets or the bot itself are never offered to the model.
 
-```text
-gtts
-msedge
-supertonic
-openai
-vieneu
-```
+### Voices
 
-Himeko validates active-provider settings at startup and during reload instead of silently accepting invalid provider options.
-
-For **gTTS**, both top-level values must remain zero because gTTS does not support rate or pitch adjustment:
-
-```yaml
-tts:
-  provider: "gtts"
-  rate: 0
-  pitch: 0
-```
-
-### Hot reload
-
-`/reload` validates the new configuration before replacing runtime state. Some settings are intentionally **startup-only** and require a full process restart when changed:
-
-- `bot.token`
-- `bot.application_id`
-- `console_chat`
-- `logging.webhook_url`
-- the complete `rank` configuration
-
-Other reload-safe settings are applied atomically only after validation succeeds.
-
-### Multi-guild rank configuration
-
-The legacy single-guild rank fields are still supported, while `rank.guilds` can define independent rank configuration for multiple guilds. When the same guild is present in both forms, the explicit `rank.guilds` entry takes precedence.
-
-Each enabled rank guild requires a non-zero target role, leaderboard channel, at least one rank name, and a positive `stars_per_rank` value.
-
----
-
-## VieNeu-TTS Setup & Acceleration
-
-Himeko's bundled `vieneu_server.py` is validated against **VieNeu 2.7.0**. Do not install an unpinned/latest VieNeu release into this environment because newer releases may use a different dependency or runtime contract.
-
-### 1. Python 3.12 environment
-
-Windows example:
-
-```powershell
-py -3.12 -m venv venv
-.\venv\Scripts\python.exe -m pip install --upgrade pip
-.\venv\Scripts\python.exe -m pip install -r requirements-vieneu.txt
-```
-
-### 2. Optional GPU dependencies
-
-For the supported VieNeu 2.7.0 GPU extra:
-
-```powershell
-.\venv\Scripts\python.exe -m pip install -r requirements-vieneu.txt "vieneu[gpu]==2.7.0"
-```
-
-Actual CUDA/LMDeploy availability still depends on your NVIDIA driver, GPU, Python environment, and upstream VieNeu runtime.
-
-### 3. Configuration
-
-Example:
-
-```yaml
-tts:
-  provider: "vieneu"
-  rate: 0
-  pitch: 0
-  vieneu:
-    - server_url: "http://127.0.0.1:7799"
-      female: "Ly"
-      male: "Binh"
-      speed: 1.0
-      autostart: true
-      mode: "fast"
-      device: "cuda"
-      temperature: 0.3
-      pitch: 0
-```
-
-Notes:
-
-- Local autostart is intended for loopback server URLs; remote provider URLs are not remapped to localhost.
-- Readiness is verified through the provider health endpoint before the engine is considered available.
-- Shared local-process ownership is preserved across safe reload transitions.
-- Non-zero VieNeu `pitch` is rejected by the current runtime contract.
-- CPU `turbo` remains the most portable mode; accelerated modes depend on the local VieNeu installation and hardware.
-
-### 4. Realtime TTS tuning
-
-| Setting | Suggested value | Notes |
+| Provider | Voices | Notes |
 |---|---|---|
-| `max_chars` | `120–180` | Keeps individual synthesis requests reasonably small |
-| `mode` | `fast` on a supported GPU | Use CPU `turbo` when GPU acceleration is unavailable |
-| `temperature` | `0.3` | Stable default for supported VieNeu presets |
+| `gtts` | one per language | default |
+| `edge` | male and female | falls back to `gtts` when it is refused, which was always the case on 2026-12-26 |
 
-Runtime scheduling is bounded to avoid unbounded synthesis fan-out: up to **3 concurrent synthesis jobs per guild** and **12 process-wide**, while preserving admission order for playback. gTTS additionally enforces a per-message HTTP-request budget and a total synthesis deadline so mixed-language segmentation cannot monopolize a synthesis slot indefinitely.
+Both use unofficial interfaces of Google and Microsoft that may stop working at any time.
 
----
+## Privacy
 
-## Production Deployment
+Messages are not stored. Questions to Himeko, with the few messages they need, go to Cloudflare; texts read aloud go to the speech provider. `/privacy` shows and deletes what is kept about you, and keeps your messages out of other people's questions.
 
-For a small Linux server, Himeko can be deployed as a release binary rather than keeping the full source tree in the runtime directory.
+## Running it on a server
 
-Build natively on the target Linux environment or in a compatible Linux CI/build environment:
-
-```bash
-cargo build --release
-```
-
-Optional production size reduction:
-
-```bash
-strip target/release/himeko-bot
-```
-
-A minimal `systemd` service can use the directory containing `himeko-bot`, `config.yml`, and `database.yml` as its working directory:
+CI builds a Linux x86-64 binary for every commit (artifact `himeko-bot-linux-x86_64-<commit>`, kept for 14 days). Put it next to `config.yml`:
 
 ```ini
 [Unit]
-Description=Himeko Discord Bot
-After=network.target
+Description=Himeko
+Wants=network-online.target
+After=network-online.target
 
 [Service]
-Type=simple
-WorkingDirectory=/path/to/himeko-bot-app
-ExecStart=/path/to/himeko-bot-app/himeko-bot
-Restart=always
+User=himeko
+WorkingDirectory=/opt/himeko
+ExecStart=/opt/himeko/himeko-bot
+Restart=on-failure
 RestartSec=5
-Environment=RUST_LOG=info
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/himeko
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-Keep a known-good binary backup before replacing a production executable.
+Himeko checks and copies her database once a day into `backups`. To restore, stop her and put a copy in the place of `himeko.db`. Remove `himeko.db-wal` and `himeko.db-shm` if they are there, because they belong to the old file.
 
----
+## Moving from V1
 
-## Validation
+Work in a new directory, so that V1 stays as it is:
 
-The repository includes a hardening CI workflow covering:
+```bash
+./himeko-bot import-v1 /path/to/v1/config.yml --config config.yml
+./himeko-bot check-config
+```
 
-- `cargo fmt --check`
-- `cargo check --all-targets`
-- `cargo clippy --all-targets -- -D warnings`
-- debug tests
-- release tests
-- diff hygiene
+This takes over the token, owner, allowed people, dictionary, fixed answers, voices and the log webhook, and prints what it did not take over. Stop V1 before you start V2, because both would answer with the same token. **To go back**, stop V2 and start V1 again; its files were only read.
 
-The hardened runtime baseline has also been validated with native Windows builds, native Ubuntu release builds, and live Discord runtime checks including multi-guild voice sessions.
+Gone in V2: ranks, `/echo`, the console bridge, rotating voice status, Supertonic, VieNeu, OpenAI-compatible speech, Gemini and Groq. Roles and nicknames given by the rank feature are not touched.
 
-### Dependency security
+## Development
 
-`cargo audit` may report advisories originating from upstream/transitive dependencies. These should be investigated rather than suppressed solely to make the audit output green.
+| Path | Content |
+|---|---|
+| `crates/himeko-core` | decisions without Discord, network or storage |
+| `crates/himeko-store` | SQLite, one transaction for each change |
+| `src/registry.rs`, `src/commands` | one table of commands, for Discord and for the model |
+| `src/speech`, `src/intelligence`, `src/bulletin`, `src/boards` | the features that keep running |
+| `vendor/msedge-tts` | the pinned Edge client |
 
----
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
 
-## Project Status
-
-Himeko is an actively developed personal project. Configuration and provider contracts may change between releases; use `config.example.yml` from the same commit as the binary you deploy.
-
----
+`HIMEKO_WRITE_DOCS=1 cargo test the_list_of_commands` writes the command list again. Tests named `live_*` ask real services and only run when asked for with `--ignored`.
 
 ## License
 
-[AGPL-3.0-only](./LICENSE)
+[AGPL-3.0-only](LICENSE). If you run a changed version for others, offer them its source: set `repository` in `Cargo.toml`, and `HIMEKO_REVISION` while building, and `/info` links to it.

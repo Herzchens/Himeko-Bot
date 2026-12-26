@@ -530,4 +530,48 @@ mod tests {
             );
         }
     }
+    /// Run with `HIMEKO_WRITE_DOCS=1` to write the list again.
+    #[test]
+    fn the_list_of_commands_is_up_to_date() {
+        use std::fmt::Write as _;
+
+        let mut text = String::from(
+            "# Commands\n\nThis list is made from the command table by a test. Options in `[ ]` may be left out.\n\n\
+             - **Everyone**: whoever may use the feature.\n\
+             - **Server**: people with the Manage Server permission.\n\
+             - **Owner**: the owner of the bot.\n",
+        );
+        for (feature, _, name) in commands::FEATURES {
+            let _ = write!(
+                text,
+                "\n## {name}\n\n| Command | What it does | For |\n|---|---|---|\n"
+            );
+            for spec in all().filter(|spec| spec.feature.name() == *feature) {
+                let options: String = spec
+                    .options
+                    .iter()
+                    .filter(|_| !spec.menu)
+                    .map(|option| match option.required {
+                        true => format!(" {}", option.name),
+                        false => format!(" [{}]", option.name),
+                    })
+                    .collect();
+                let what = if spec.menu { "Message menu: " } else { "/" };
+                let path = if spec.menu { spec.en } else { spec.path };
+                let level = match spec.level {
+                    Level::Everyone => "Everyone",
+                    Level::ServerManager => "Server",
+                    Level::BotOwner => "Owner",
+                };
+                let _ = writeln!(text, "| `{what}{path}{options}` | {} | {level} |", spec.en);
+            }
+        }
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/commands.md");
+        if std::env::var_os("HIMEKO_WRITE_DOCS").is_some() {
+            std::fs::create_dir_all(concat!(env!("CARGO_MANIFEST_DIR"), "/docs")).unwrap();
+            std::fs::write(path, &text).unwrap();
+        }
+        let written = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        assert!(written == text, "docs/commands.md is out of date");
+    }
 }
