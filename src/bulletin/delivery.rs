@@ -354,26 +354,16 @@ async fn public_place(
         return Ok(None);
     }
     let channel = ChannelId::new(place.channel);
+    let server = GuildId::new(place.server);
     let bot = context.cache.current_user().id;
-    let Some(guild) = context.cache.guild(GuildId::new(place.server)) else {
+    let (Some((member, own)), Some((_, bots))) = (
+        crate::gateway::member_in(context, server, channel, user).await,
+        crate::gateway::member_in(context, server, channel, bot).await,
+    ) else {
         return Ok(None);
     };
-    let may = |member: UserId, needed: Permissions| {
-        let member = guild.members.get(&member)?;
-        Some(
-            guild
-                .user_permissions_in(guild.channels.get(&channel)?, member)
-                .contains(needed),
-        )
-    };
-    let usable = may(user, Permissions::VIEW_CHANNEL) == Some(true)
-        && may(
-            bot,
-            Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::EMBED_LINKS,
-        ) == Some(true);
-    let Some(member) = guild.members.get(&user) else {
-        return Ok(None);
-    };
+    let needed = Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::EMBED_LINKS;
+    let usable = own.view_channel() && bots.contains(needed);
     let actor = Actor {
         user: user.get(),
         server: Some(place.server),

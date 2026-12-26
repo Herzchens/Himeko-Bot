@@ -719,24 +719,23 @@ pub async fn knowledge(
 }
 
 /// Whether somebody may read a channel's past messages.
-pub fn may_read(context: &Context, server: u64, channel: ChannelId, user: UserId) -> bool {
-    let Some(guild) = context.cache.guild(server) else {
-        return false;
-    };
-    let Some(member) = guild.members.get(&user) else {
-        return false;
-    };
-    let thread = guild.threads.iter().find(|thread| thread.id == channel);
+pub async fn may_read(context: &Context, server: u64, channel: ChannelId, user: UserId) -> bool {
+    let thread = context.cache.guild(server).and_then(|guild| {
+        let thread = guild.threads.iter().find(|thread| thread.id == channel)?;
+        Some((thread.kind, thread.parent_id))
+    });
     let parent = match thread {
         // Whether they were invited to a private thread is not known here.
-        Some(thread) if thread.kind == serenity::all::ChannelType::PrivateThread => return false,
-        Some(thread) => thread.parent_id,
+        Some((serenity::all::ChannelType::PrivateThread, _)) => return false,
+        Some((_, parent)) => parent,
         None => Some(channel),
     };
-    parent
-        .and_then(|parent| guild.channels.get(&parent))
-        .is_some_and(|channel| {
-            let permissions = guild.user_permissions_in(channel, member);
+    let Some(parent) = parent else {
+        return false;
+    };
+    crate::gateway::member_in(context, server.into(), parent, user)
+        .await
+        .is_some_and(|(_, permissions)| {
             permissions.view_channel() && permissions.read_message_history()
         })
 }
@@ -1050,7 +1049,7 @@ impl<'a> Hands<'a> {
     async fn recent(&self, hours: i64) -> Result<Outcome, Failure> {
         let call = self.call;
         let server = call.server()?.get();
-        if !may_read(&call.context, server, call.channel, call.user_id()) {
+        if !may_read(&call.context, server, call.channel, call.user_id()).await {
             return Ok(Outcome::Denied(
                 "the person may not read this channel's history".into(),
             ));

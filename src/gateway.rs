@@ -12,7 +12,7 @@ use serenity::all::{
     CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage,
     EditInteractionResponse, EventHandler, GatewayIntents, GuildId, Http, Interaction, Member,
     Message, MessageFlags, Permissions, Ready, ResolvedOption, ResolvedTarget, ResolvedValue,
-    ResumedEvent, User, VoiceState,
+    ResumedEvent, User, UserId, VoiceState,
 };
 use serenity::async_trait;
 use songbird::SerenityInit as _;
@@ -181,6 +181,26 @@ pub fn actor_of(context: &Context, member: &Member) -> Actor {
         roles: member.roles.iter().map(|role| role.get()).collect(),
         manages_server: manages(permissions),
     }
+}
+
+/// A member and what they may do in a channel. In large servers the cache does
+/// not know everybody, so Discord is asked for whoever is missing.
+pub async fn member_in(
+    context: &Context,
+    server: GuildId,
+    channel: ChannelId,
+    user: UserId,
+) -> Option<(Member, Permissions)> {
+    let member = match server.member(context, user).await {
+        Ok(member) => member,
+        Err(error) => {
+            tracing::debug!(%error, "cannot look up a member");
+            return None;
+        }
+    };
+    let guild = context.cache.guild(server)?;
+    let permissions = guild.user_permissions_in(guild.channels.get(&channel)?, &member);
+    Some((member, permissions))
 }
 
 /// The language to answer somebody in.

@@ -510,7 +510,7 @@ async fn summarize(call: &Call) -> Answer {
     let hours = call.integer("hours");
     let (mut about, mut notes, mut count) = (Vec::new(), Vec::new(), 0);
     for channel in &channels {
-        if !may_read(&call.context, server, *channel, call.user_id()) {
+        if !may_read(&call.context, server, *channel, call.user_id()).await {
             return Err(Failure::refuse(format!(
                 "<#{channel}>: {}",
                 call.say(

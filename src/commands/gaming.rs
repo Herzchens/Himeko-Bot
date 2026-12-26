@@ -12,6 +12,7 @@ use super::voice::companions;
 use crate::boards::matches::{Match, first_maps, mentioned};
 use crate::boards::{CLOSED, NOT_YOURS, Said, close, direct, directs, started};
 use crate::call::{Answer, Call, Failure, Reply};
+use crate::gateway::member_in;
 use crate::registry::{Choice, Kind, Opt, Spec};
 
 /// What V1 played. A server can set its own list.
@@ -525,17 +526,14 @@ async fn move_teams(call: &Call) -> Answer {
         call.channel_arg("second").unwrap_or_default(),
     ]
     .map(ChannelId::new);
-    let may = call.context.cache.guild(server).is_some_and(|guild| {
-        guild.members.get(&call.user_id()).is_some_and(|member| {
-            channels.iter().all(|channel| {
-                guild.channels.get(channel).is_some_and(|channel| {
-                    guild
-                        .user_permissions_in(channel, member)
-                        .contains(Permissions::MOVE_MEMBERS | Permissions::CONNECT)
-                })
-            })
-        })
-    });
+    let mut may = true;
+    for channel in channels {
+        may &= member_in(&call.context, server, channel, call.user_id())
+            .await
+            .is_some_and(|(_, permissions)| {
+                permissions.contains(Permissions::MOVE_MEMBERS | Permissions::CONNECT)
+            });
+    }
     if !may {
         return Err(Failure::refuse(call.say(
             "Bạn cần quyền Di chuyển thành viên ở cả hai kênh thoại.",

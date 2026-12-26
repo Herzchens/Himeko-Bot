@@ -3,7 +3,7 @@
 use himeko_core::greeting::{self, Facts};
 use himeko_core::policy::Feature;
 use himeko_core::settings::{Greeting, ServerSettings};
-use serenity::all::{ChannelId, Context, CreateEmbed, GuildId, User, UserId};
+use serenity::all::{ChannelId, Context, CreateEmbed, GuildId, Member, User};
 
 use super::run;
 use crate::app::App;
@@ -364,10 +364,12 @@ async fn start(call: &Call) -> Answer {
         .guild(server)
         .map(|guild| guild.name.clone())
         .unwrap_or_default();
+    // In large servers the cache does not know everybody.
+    let member = server.member(&call.context, call.user_id()).await?;
     let mut lines = Vec::new();
     if let Some(rules) = onboarding
         .rules_channel
-        .filter(|channel| can_see(&call.context, server, *channel, call.user_id()))
+        .filter(|channel| can_see(&call.context, &member, *channel))
     {
         lines.push(format!(
             "📜 <#{rules}> — {}",
@@ -378,7 +380,7 @@ async fn start(call: &Call) -> Answer {
         onboarding
             .guide
             .iter()
-            .filter(|(channel, _)| can_see(&call.context, server, **channel, call.user_id()))
+            .filter(|(channel, _)| can_see(&call.context, &member, **channel))
             .map(|(channel, text)| format!("• <#{channel}> — {}", text.replace('\n', " "))),
     );
     if lines.is_empty() {
@@ -407,13 +409,11 @@ async fn start(call: &Call) -> Answer {
 }
 
 /// Channels that the person cannot see are not even named.
-fn can_see(context: &Context, server: GuildId, channel: u64, user: UserId) -> bool {
-    let Some(guild) = context.cache.guild(server) else {
-        return false;
-    };
-    guild
-        .members
-        .get(&user)
-        .zip(guild.channels.get(&ChannelId::new(channel)))
-        .is_some_and(|(member, channel)| guild.user_permissions_in(channel, member).view_channel())
+fn can_see(context: &Context, member: &Member, channel: u64) -> bool {
+    context.cache.guild(member.guild_id).is_some_and(|guild| {
+        guild
+            .channels
+            .get(&ChannelId::new(channel))
+            .is_some_and(|channel| guild.user_permissions_in(channel, member).view_channel())
+    })
 }
