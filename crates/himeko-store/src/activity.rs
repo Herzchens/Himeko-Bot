@@ -93,10 +93,17 @@ fn read<T: DeserializeOwned>(connection: &Connection, row: &Row<'_>) -> Result<A
     })
 }
 
-fn find<T: DeserializeOwned>(connection: &Connection, id: u64) -> Result<Option<Activity<T>>> {
-    let mut query =
-        connection.prepare_cached(&format!("SELECT {COLUMNS} FROM activity WHERE id = ?1"))?;
-    let mut rows = query.query([id])?;
+/// Numbers are shared between the kinds. Another kind's is unknown here, because
+/// its body could not be read.
+fn find<T: DeserializeOwned>(
+    connection: &Connection,
+    kind: Kind,
+    id: u64,
+) -> Result<Option<Activity<T>>> {
+    let mut query = connection.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM activity WHERE id = ?1 AND kind = ?2"
+    ))?;
+    let mut rows = query.query(params![id, kind.name()])?;
     rows.next()?.map(|row| read(connection, row)).transpose()
 }
 
@@ -115,9 +122,11 @@ impl Store {
 
     pub async fn activity<T: DeserializeOwned + Send + 'static>(
         &self,
+        kind: Kind,
         id: u64,
     ) -> Result<Option<Activity<T>>> {
-        self.call(move |connection| find(connection, id)).await
+        self.call(move |connection| find(connection, kind, id))
+            .await
     }
 
     /// Reads, decides and writes in one step: two clicks at once are two
@@ -125,6 +134,7 @@ impl Store {
     /// changes nothing. `None` means that there is no such activity.
     pub async fn change_activity<T, R, E>(
         &self,
+        kind: Kind,
         id: u64,
         change: impl FnOnce(&mut Activity<T>) -> std::result::Result<R, E> + Send + 'static,
     ) -> Result<Option<std::result::Result<(R, Activity<T>), E>>>
@@ -134,7 +144,7 @@ impl Store {
         E: Send + 'static,
     {
         self.write(move |tx| {
-            let Some(mut activity) = find::<T>(tx, id)? else {
+            let Some(mut activity) = find::<T>(tx, kind, id)? else {
                 return Ok(None);
             };
             let before = activity.choices.clone();
@@ -230,7 +240,7 @@ mod tests {
             .await
             .unwrap();
         let vote = |user: u64, choice: u8| {
-            store.change_activity(id, move |poll: &mut Activity<String>| {
+            store.change_activity(Kind::Poll, id, move |poll: &mut Activity<String>| {
                 ballot::cast(&mut poll.choices, user, BTreeSet::from([choice]), 2, false)
             })
         };
@@ -242,7 +252,7 @@ mod tests {
             vote(12, 5).await.unwrap().unwrap().unwrap_err(),
             Refused::UnknownOption
         );
-        let poll: Activity<String> = store.activity(id).await.unwrap().unwrap();
+        let poll: Activity<String> = store.activity(Kind::Poll, id).await.unwrap().unwrap();
         assert_eq!(ballot::tally(&poll.choices, 2), [0, 2]);
         assert_eq!(
             (poll.body.as_str(), poll.message, poll.open),
@@ -258,7 +268,7 @@ mod tests {
         assert!(store.due_activities(99).await.unwrap().is_empty());
         assert_eq!(store.due_activities(100).await.unwrap(), [(id, Kind::Poll)]);
         let close = || {
-            store.change_activity(id, |poll: &mut Activity<()>| {
+            store.change_activity(Kind::Poll, id, |poll: &mut Activity<()>| {
                 if !poll.open {
                     return Err("closed");
                 }
@@ -270,6 +280,26 @@ mod tests {
         assert!(first.unwrap().unwrap().is_ok() && second.unwrap().unwrap().is_err());
         assert!(store.due_activities(500).await.unwrap().is_empty());
         assert_eq!(store.next_close().await.unwrap(), None);
-        assert!(store.activity::<()>(id + 1).await.unwrap().is_none());
+        assert!(
+            store
+                .activity::<()>(Kind::Poll, id + 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_number_of_another_kind_is_unknown() {
+        let store = Store::in_memory().await.unwrap();
+        let id = store
+            .start_activity(POLL, &"Ăn gì?".to_owned())
+            .await
+            .unwrap();
+        // A vote's body could not even be read from a poll.
+        let changed = store
+            .change_activity(Kind::Vote, id, |_: &mut Activity<u64>| Ok::<_, ()>(()))
+            .await;
+        assert!(changed.unwrap().is_none());
     }
 }

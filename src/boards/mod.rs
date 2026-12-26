@@ -32,14 +32,18 @@ pub struct Presser {
     pub roles: BTreeSet<u64>,
     /// May direct what somebody else started.
     pub manager: bool,
+    /// The bot's owner may do everything.
+    pub owner: bool,
 }
 
 impl Presser {
     pub fn new(app: &App, actor: &Actor) -> Self {
+        let owner = app.policy.get().is_owner(actor.user);
         Self {
             user: actor.user,
             roles: actor.roles.iter().copied().collect(),
-            manager: actor.manages_server || app.policy.get().is_owner(actor.user),
+            manager: actor.manages_server || owner,
+            owner,
         }
     }
 }
@@ -47,6 +51,8 @@ impl Presser {
 pub trait Board: Serialize + DeserializeOwned + Send + Sync + Sized + 'static {
     const KIND: Kind;
     const FEATURE: Feature;
+    /// The command that makes them. Whoever may not use it may not press either.
+    const COMMAND: &'static str = Self::KIND.name();
 
     /// Changes the board, or says why not.
     fn press(
@@ -84,7 +90,7 @@ pub fn directs<T>(board: &Activity<T>, by: &Presser) -> bool {
 }
 
 pub fn eligible(role: Option<u64>, by: &Presser) -> Result<(), Said> {
-    if role.is_none_or(|role| by.roles.contains(&role)) {
+    if by.owner || role.is_none_or(|role| by.roles.contains(&role)) {
         Ok(())
     } else {
         Err(NOT_ELIGIBLE)
@@ -133,13 +139,13 @@ pub async fn start<B: Board>(
         closes,
     };
     let id = call.app.store.start_activity(new, &body).await?;
-    let locale = call.settings().await?.locale.unwrap_or(call.locale);
     let board = call
         .app
         .store
-        .activity::<B>(id)
+        .activity::<B>(B::KIND, id)
         .await?
         .ok_or_else(|| Failure::Internal("a new board is gone".into()))?;
+    let locale = locale_of(&call.app, &board).await;
     match channel
         .send_message(
             &call.context.http,
@@ -188,13 +194,7 @@ where
 {
     let changed = app
         .store
-        .change_activity::<B, (), Said>(id, move |board| {
-            // Numbers are shared between the kinds.
-            if board.kind != B::KIND {
-                return Err(GONE);
-            }
-            act(board)
-        })
+        .change_activity::<B, (), Said>(B::KIND, id, act)
         .await;
     match changed {
         Ok(Some(Ok(((), board)))) => Ok(Ok(board)),
@@ -242,11 +242,16 @@ pub async fn close<B: Board>(call: &Call, id: i64) -> Answer {
     Ok(Reply::text(call.say("Đã kết thúc.", "Ended.")))
 }
 
+/// Everybody sees the same board: the server's language, or else the one that
+/// whoever made it chose.
 async fn locale_of<B>(app: &App, board: &Activity<B>) -> Locale {
-    app.server(board.server)
-        .await
-        .ok()
-        .and_then(|settings| settings.locale)
+    let shared = app.server(board.server).await.ok();
+    if let Some(locale) = shared.and_then(|settings| settings.locale) {
+        return locale;
+    }
+    let creator = app.user(board.creator).await.ok();
+    creator
+        .and_then(|creator| creator.locale)
         .unwrap_or_default()
 }
 
@@ -397,13 +402,20 @@ async fn pressed<B: Board>(
 ) -> Result<Pressed, Failure> {
     let request = Request {
         feature: B::FEATURE,
-        command: B::KIND.name(),
+        command: B::COMMAND,
         level: Level::Everyone,
     };
     let decision = app.policy.get().check(actor, &request);
     if !decision.is_allowed() {
         return Ok(Pressed::Refused(
             crate::registry::explain(&decision, locale).to_owned(),
+        ));
+    }
+    if let Some(server) = actor.server
+        && !app.server(server).await?.is_enabled(B::FEATURE)
+    {
+        return Ok(Pressed::Refused(
+            crate::registry::switched_off(locale).to_owned(),
         ));
     }
     let (server, by, action) = (actor.server, Presser::new(app, actor), action.to_owned());
@@ -526,6 +538,7 @@ mod tests {
             user,
             roles: BTreeSet::new(),
             manager: false,
+            owner: false,
         }
     }
 }

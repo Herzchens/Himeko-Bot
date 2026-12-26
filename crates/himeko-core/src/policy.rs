@@ -158,6 +158,11 @@ impl Policy {
         &self.rules
     }
 
+    /// The rules that concern somebody, about whatever they do.
+    pub fn rules_for(&self, actor: &Actor) -> impl Iterator<Item = &Rule> {
+        self.rules.iter().filter(|rule| rule.concerns(actor))
+    }
+
     pub const fn is_owner(&self, user: u64) -> bool {
         self.owner != 0 && self.owner == user
     }
@@ -206,7 +211,7 @@ impl Policy {
 }
 
 impl Rule {
-    fn matches(&self, actor: &Actor, request: &Request<'_>) -> bool {
+    fn concerns(&self, actor: &Actor) -> bool {
         let here = match self.scope {
             Scope::Bot => true,
             Scope::Server(server) => actor.server == Some(server),
@@ -217,6 +222,10 @@ impl Rule {
             Subject::Role(role) => actor.roles.contains(&role),
             Subject::Server(server) => self.scope == Scope::Bot && actor.server == Some(server),
         };
+        here && them
+    }
+
+    fn matches(&self, actor: &Actor, request: &Request<'_>) -> bool {
         let this = match &self.target {
             Target::Everything => true,
             Target::Feature(feature) => *feature == request.feature,
@@ -225,7 +234,7 @@ impl Rule {
                 .strip_prefix(path.as_str())
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')),
         };
-        here && them && this
+        this && self.concerns(actor)
     }
 }
 

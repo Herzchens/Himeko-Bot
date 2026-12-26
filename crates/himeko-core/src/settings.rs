@@ -282,7 +282,10 @@ impl ServerSettings {
             return Err(Invalid::Range("onboarding.guide"));
         }
         let pool_too_big = |pool: &Vec<String>| {
-            pool.len() > 100 || pool.iter().any(|map| map.is_empty() || long(map, 60))
+            pool.len() > 100
+                || pool
+                    .iter()
+                    .any(|map| map.trim().is_empty() || long(map, 60))
         };
         if self.maps.len() > 50 || self.maps.values().any(pool_too_big) {
             return Err(Invalid::Range("maps"));
@@ -295,6 +298,31 @@ impl ServerSettings {
             return Err(Invalid::Unknown(name.clone()));
         }
         Ok(())
+    }
+
+    /// Takes out the channels that are not `here`, such as those of another
+    /// server whose settings were imported. Returns how many there were.
+    pub fn keep_channels(&mut self, here: impl Fn(u64) -> bool) -> usize {
+        let mut removed = 0;
+        for channel in [
+            &mut self.welcome.channel,
+            &mut self.goodbye.channel,
+            &mut self.onboarding.rules_channel,
+            &mut self.suggestion_channel,
+        ] {
+            removed += usize::from(channel.take_if(|id| !here(*id)).is_some());
+        }
+        for channels in [
+            &mut self.speech.linked_channels,
+            &mut self.conversation.channels,
+        ] {
+            let before = channels.len();
+            channels.retain(|id| here(*id));
+            removed += before - channels.len();
+        }
+        let before = self.onboarding.guide.len();
+        self.onboarding.guide.retain(|id, _| here(*id));
+        removed + before - self.onboarding.guide.len()
     }
 
     /// Holds no secret: secrets are never part of a server's settings.
@@ -319,8 +347,10 @@ impl ServerSettings {
 }
 
 fn unknown(given: &serde_json::Value, known: &serde_json::Value, path: &str) -> Option<String> {
-    let (Some(given), Some(known)) = (given.as_object(), known.as_object()) else {
-        return None;
+    let known = known.as_object()?;
+    let Some(given) = given.as_object() else {
+        // A list would be taken for the fields in their order.
+        return Some(if path.is_empty() { "[]" } else { path }.to_owned());
     };
     given.iter().find_map(|(key, value)| {
         let path = if path.is_empty() {
@@ -434,5 +464,37 @@ mod tests {
         assert!(
             settings.is_enabled(Feature::Administration) && !settings.is_enabled(Feature::Speech)
         );
+    }
+
+    #[test]
+    fn channels_of_another_server_are_left_out() {
+        let mut settings = ServerSettings::import(
+            r#"{"suggestion_channel":4100,"welcome":{"channel":4000},"goodbye":{"channel":0},
+                "speech":{"linked_channels":[4000,4101]},"conversation":{"channels":[4102]},
+                "onboarding":{"rules_channel":4103,"guide":{"4000":"a","4104":"b"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.keep_channels(|id| id == 4000), 6);
+        assert_eq!(settings.keep_channels(|id| id == 4000), 0);
+        assert_eq!(settings.welcome.channel, Some(4000));
+        assert_eq!(settings.suggestion_channel, None);
+        assert_eq!(settings.goodbye.channel, None);
+        assert_eq!(settings.speech.linked_channels, BTreeSet::from([4000]));
+        assert_eq!(settings.onboarding.guide.len(), 1);
+    }
+
+    #[test]
+    fn a_list_is_no_settings_file() {
+        for text in [
+            "[]",
+            r#"["en","Asia/Tokyo"]"#,
+            r#"{"speech":[]}"#,
+            r#"{"welcome":[4000]}"#,
+            r#"{"maps":{"valorant":[" "]}}"#,
+        ] {
+            assert!(ServerSettings::import(text).is_err(), "{text}");
+        }
+        let settings = ServerSettings::default();
+        assert_eq!(ServerSettings::import(&settings.export()), Ok(settings));
     }
 }

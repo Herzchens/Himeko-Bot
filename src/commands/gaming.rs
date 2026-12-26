@@ -526,13 +526,15 @@ async fn move_teams(call: &Call) -> Answer {
         call.channel_arg("second").unwrap_or_default(),
     ]
     .map(ChannelId::new);
+    let owner = call.app.policy.get().is_owner(call.actor.user);
     let mut may = true;
     for channel in channels {
-        may &= member_in(&call.context, server, channel, call.user_id())
-            .await
-            .is_some_and(|(_, permissions)| {
-                permissions.contains(Permissions::MOVE_MEMBERS | Permissions::CONNECT)
-            });
+        may &= owner
+            || member_in(&call.context, server, channel, call.user_id())
+                .await
+                .is_some_and(|(_, permissions)| {
+                    permissions.contains(Permissions::MOVE_MEMBERS | Permissions::CONNECT)
+                });
     }
     if !may {
         return Err(Failure::refuse(call.say(
@@ -544,9 +546,9 @@ async fn move_teams(call: &Call) -> Answer {
     let game = call
         .app
         .store
-        .activity::<Match>(id)
+        .activity::<Match>(himeko_store::Kind::Lobby, id)
         .await?
-        .filter(|game| game.server == server.get() && game.kind == himeko_store::Kind::Lobby);
+        .filter(|game| game.server == server.get());
     let Some(game) = game else {
         return Err(Failure::refuse(
             call.say("Không có trận đó.", "There is no such match."),
@@ -651,8 +653,9 @@ async fn set(call: &Call) -> Answer {
             "At most 60 maps with names of at most 60 characters.",
         )));
     }
-    let count = maps.len();
-    call.app
+    let (count, name) = (maps.len(), game.clone());
+    let settings = call
+        .app
         .change_server(call.server()?.get(), move |settings| {
             if maps.is_empty() {
                 settings.maps.remove(&game);
@@ -661,6 +664,12 @@ async fn set(call: &Call) -> Answer {
             }
         })
         .await?;
+    if count > 0 && !settings.maps.contains_key(&name) {
+        return Err(Failure::refuse(call.say(
+            "Máy chủ đã lưu map của 50 game. Bạn xóa bớt một game trước nhé.",
+            "This server already keeps the maps of 50 games. Please remove one first.",
+        )));
+    }
     Ok(Reply::text(format!(
         "{} ({count})",
         call.say("Đã lưu danh sách map.", "The maps were saved.")

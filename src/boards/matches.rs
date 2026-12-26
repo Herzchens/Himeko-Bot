@@ -283,6 +283,7 @@ impl Match {
 impl Board for Match {
     const KIND: Kind = Kind::Lobby;
     const FEATURE: Feature = Feature::Gaming;
+    const COMMAND: &'static str = "match";
 
     fn press(
         board: &mut Activity<Self>,
@@ -524,6 +525,7 @@ pub fn mentioned(text: &str) -> Vec<u64> {
             .take_while(char::is_ascii_digit)
             .collect();
         if let Ok(user) = digits.parse()
+            && user != 0
             && part.trim_start_matches('!')[digits.len()..].starts_with('>')
             && !found.contains(&user)
         {
@@ -706,5 +708,10 @@ mod tests {
         let text = serde_json::to_string(&game.body).unwrap();
         assert_eq!(serde_json::from_str::<Match>(&text).unwrap(), game.body);
         assert_eq!(Match::render(&game, Locale::Vi).rows.len(), 3);
+    }
+
+    #[test]
+    fn nobody_has_the_number_zero() {
+        assert_eq!(super::mentioned("<@0> <@!5> <@5> <@00>"), [5]);
     }
 }

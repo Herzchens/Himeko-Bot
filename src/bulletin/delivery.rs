@@ -367,7 +367,7 @@ async fn public_place(
     let actor = Actor {
         user: user.get(),
         server: Some(place.server),
-        roles: member.roles.iter().map(|role| role.get()).collect(),
+        roles: crate::gateway::roles(server, &member.roles),
         manages_server: false,
     };
     Ok((usable && app.policy.get().check(&actor, &REQUEST).is_allowed()).then_some(channel))
@@ -386,6 +386,13 @@ pub async fn press(
         return Ok(Some(
             Reply::text(crate::registry::explain(&decision, locale)).private(),
         ));
+    }
+    if parts[0] == "news"
+        && let Some(server) = actor.server
+        && !app.server(server).await?.is_enabled(REQUEST.feature)
+    {
+        let off = crate::registry::switched_off(locale);
+        return Ok(Some(Reply::text(off).private()));
     }
     match parts[..] {
         ["news", "dm"] => {

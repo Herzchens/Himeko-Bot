@@ -367,7 +367,12 @@ async fn list(call: &Call) -> Answer {
 async fn check(call: &Call) -> Answer {
     let server = call.server()?;
     let user = call.user_arg("user").unwrap_or(call.actor.user);
-    let member = server.member(&call.context, user).await?;
+    let member = server.member(&call.context, user).await.map_err(|_| {
+        Failure::refuse(call.say(
+            "Người này không ở trong máy chủ.",
+            "They are not in this server.",
+        ))
+    })?;
     let actor = crate::gateway::actor_of(&call.context, &member);
     let policy = call.app.policy.get();
     let settings = call.settings().await?;
@@ -396,6 +401,28 @@ async fn check(call: &Call) -> Answer {
             },
             feature.name()
         ));
+    }
+    // Rules about single commands go beyond the lines above.
+    let single: Vec<String> = policy
+        .rules_for(&actor)
+        .filter(|rule| matches!(rule.target, Target::Command(_)))
+        .map(|rule| shown(call, rule))
+        .collect();
+    if !single.is_empty() {
+        lines.push(format!(
+            "\n{}\n{}",
+            call.say("Luật riêng cho từng lệnh:", "Rules about single commands:"),
+            single.join("\n")
+        ));
+    }
+    if !actor.manages_server && !policy.is_owner(user) {
+        lines.push(
+            call.say(
+                "Lệnh quản trị còn cần quyền Quản lý máy chủ.",
+                "Commands for managers also need the Manage Server permission.",
+            )
+            .to_owned(),
+        );
     }
     Ok(Reply::text(lines.join("\n")))
 }

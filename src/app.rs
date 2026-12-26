@@ -40,13 +40,33 @@ impl<T> Snapshot<T> {
 }
 
 /// Settings that were read lately. The database stays the truth.
-struct Recent<T>(Mutex<HashMap<u64, Arc<T>>>);
+struct Recent<T> {
+    known: Mutex<HashMap<u64, Arc<T>>>,
+    /// Held from asking the database until its answer is kept. Otherwise a slow
+    /// reader could put an old value over a newer one.
+    turns: [tokio::sync::Mutex<()>; 32],
+}
+
+impl<T> Default for Recent<T> {
+    fn default() -> Self {
+        Self {
+            known: Mutex::default(),
+            turns: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+        }
+    }
+}
 
 impl<T> Recent<T> {
     const LIMIT: usize = 5000;
 
+    async fn turn(&self, id: u64) -> tokio::sync::MutexGuard<'_, ()> {
+        // The lowest bits of Discord's numbers are nearly always the same.
+        let place = (id ^ id >> 22) % self.turns.len() as u64;
+        self.turns[place as usize].lock().await
+    }
+
     fn get(&self, id: u64) -> Option<Arc<T>> {
-        self.0
+        self.known
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&id)
@@ -55,7 +75,7 @@ impl<T> Recent<T> {
 
     fn set(&self, id: u64, value: T) -> Arc<T> {
         let value = Arc::new(value);
-        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         if known.len() >= Self::LIMIT {
             known.clear();
         }
@@ -63,8 +83,9 @@ impl<T> Recent<T> {
         value
     }
 
-    fn forget(&self, id: u64) {
-        self.0
+    async fn forget(&self, id: u64) {
+        let _turn = self.turn(id).await;
+        self.known
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
@@ -131,8 +152,8 @@ impl App {
             changing: tokio::sync::Mutex::new(()),
             shards: OnceLock::new(),
             cache: OnceLock::new(),
-            servers: Recent(Mutex::default()),
-            users: Recent(Mutex::default()),
+            servers: Recent::default(),
+            users: Recent::default(),
         })
     }
 
@@ -156,6 +177,10 @@ impl App {
     }
 
     pub async fn server(&self, id: u64) -> Result<Arc<ServerSettings>, himeko_store::Error> {
+        if let Some(known) = self.servers.get(id) {
+            return Ok(known);
+        }
+        let _turn = self.servers.turn(id).await;
         match self.servers.get(id) {
             Some(known) => Ok(known),
             None => Ok(self.servers.set(id, self.store.server_settings(id).await?)),
@@ -167,12 +192,17 @@ impl App {
         id: u64,
         change: impl FnOnce(&mut ServerSettings) + Send + 'static,
     ) -> Result<Arc<ServerSettings>, himeko_store::Error> {
+        let _turn = self.servers.turn(id).await;
         Ok(self
             .servers
             .set(id, self.store.change_server(id, change).await?))
     }
 
     pub async fn user(&self, id: u64) -> Result<Arc<UserSettings>, himeko_store::Error> {
+        if let Some(known) = self.users.get(id) {
+            return Ok(known);
+        }
+        let _turn = self.users.turn(id).await;
         match self.users.get(id) {
             Some(known) => Ok(known),
             None => Ok(self.users.set(id, self.store.user_settings(id).await?)),
@@ -184,14 +214,20 @@ impl App {
         id: u64,
         change: impl FnOnce(&mut UserSettings) + Send + 'static,
     ) -> Result<Arc<UserSettings>, himeko_store::Error> {
+        let _turn = self.users.turn(id).await;
         Ok(self
             .users
             .set(id, self.store.change_user(id, change).await?))
     }
 
-    pub fn forget(&self, id: u64) {
-        self.servers.forget(id);
-        self.users.forget(id);
+    /// After the database forgot it.
+    pub async fn forget_server(&self, id: u64) {
+        self.servers.forget(id).await;
+    }
+
+    /// After the database forgot them.
+    pub async fn forget_user(&self, id: u64) {
+        self.users.forget(id).await;
     }
 
     pub fn guilds(&self) -> Vec<GuildId> {

@@ -423,13 +423,27 @@ async fn choice(call: &Call) -> Answer {
 
 async fn shuffle(call: &Call) -> Answer {
     let mut items = list(call.text("items").unwrap_or_default());
+    if items.is_empty() {
+        return Err(Failure::refuse(
+            call.say("Danh sách đang trống.", "The list is empty."),
+        ));
+    }
     lottery::shuffle(&mut rand::rng(), &mut items);
     let lines: Vec<String> = items
         .iter()
         .enumerate()
         .map(|(at, item)| format!("{}\\. {}", at + 1, plain(item)))
         .collect();
-    Ok(Reply::text(lines.join("\n")))
+    let text = lines.join("\n");
+    if text.chars().count() > 2000 {
+        let title = call.say("Thứ tự sau khi xáo:", "The new order:");
+        let plain: Vec<String> = (1..)
+            .zip(&items)
+            .map(|(at, item)| format!("{at}. {item}"))
+            .collect();
+        return Ok(Reply::text(title).file("shuffle.txt", plain.join("\n")));
+    }
+    Ok(Reply::text(text))
 }
 
 async fn member(call: &Call) -> Answer {

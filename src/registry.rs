@@ -245,12 +245,16 @@ pub async fn allowed(spec: &Spec, call: &Call) -> Result<(), Failure> {
         return Err(Failure::refuse(explain(&decision, call.locale)));
     }
     if !call.settings().await?.is_enabled(spec.feature) {
-        return Err(Failure::refuse(call.say(
-            "Máy chủ này đã tắt tính năng đó.",
-            "This server has switched that feature off.",
-        )));
+        return Err(Failure::refuse(switched_off(call.locale)));
     }
     Ok(())
+}
+
+pub fn switched_off(locale: Locale) -> &'static str {
+    locale.pick(
+        "Máy chủ này đã tắt tính năng đó.",
+        "This server has switched that feature off.",
+    )
 }
 
 pub fn explain(decision: &Decision, locale: Locale) -> &'static str {

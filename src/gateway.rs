@@ -12,7 +12,7 @@ use serenity::all::{
     CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage,
     EditInteractionResponse, EventHandler, GatewayIntents, Guild, GuildId, Interaction, Member,
     Message, MessageFlags, Permissions, Ready, ResolvedOption, ResolvedTarget, ResolvedValue,
-    ResumedEvent, User, UserId, VoiceState,
+    ResumedEvent, RoleId, User, UserId, VoiceState,
 };
 use serenity::async_trait;
 use serenity::http::Http;
@@ -141,10 +141,27 @@ fn actor(user: &User, server: Option<GuildId>, member: Option<&Member>) -> Actor
         user: user.id.get(),
         server: server.map(GuildId::get),
         roles: member
-            .map(|member| member.roles.iter().map(|role| role.get()).collect())
+            .zip(server)
+            .map(|(member, server)| roles(server, &member.roles))
             .unwrap_or_default(),
         manages_server: manages(permissions),
     }
+}
+
+/// Discord does not list @everyone, whose number is the server's.
+pub fn roles(server: GuildId, listed: &[RoleId]) -> Vec<u64> {
+    std::iter::once(server.get())
+        .chain(listed.iter().map(|role| role.get()))
+        .collect()
+}
+
+/// Whether a channel or thread is in a server. A stored number could be wrong.
+pub fn has_channel(context: &Context, server: GuildId, channel: u64) -> bool {
+    channel != 0
+        && context.cache.guild(server).is_some_and(|guild| {
+            guild.channels.contains_key(&channel.into())
+                || guild.threads.iter().any(|thread| thread.id == channel)
+        })
 }
 
 fn manages(permissions: Permissions) -> bool {
@@ -155,12 +172,13 @@ fn manages(permissions: Permissions) -> bool {
 pub fn author(context: &Context, message: &Message) -> Actor {
     let mut actor = actor(&message.author, message.guild_id, None);
     if let Some((server, member)) = message.guild_id.zip(message.member.as_ref()) {
-        actor.roles = member.roles.iter().map(|role| role.get()).collect();
+        actor.roles = roles(server, &member.roles);
         actor.manages_server = context.cache.guild(server).is_some_and(|guild| {
-            let everyone = std::iter::once(server.get()).chain(actor.roles.iter().copied());
             guild.owner_id == message.author.id
-                || everyone
-                    .filter_map(|role| guild.roles.get(&role.into()))
+                || actor
+                    .roles
+                    .iter()
+                    .filter_map(|role| guild.roles.get(&(*role).into()))
                     .any(|role| manages(role.permissions))
         });
     }
@@ -183,7 +201,7 @@ pub fn actor_of(context: &Context, member: &Member) -> Actor {
     Actor {
         user: member.user.id.get(),
         server: Some(member.guild_id.get()),
-        roles: member.roles.iter().map(|role| role.get()).collect(),
+        roles: roles(member.guild_id, &member.roles),
         manages_server: manages(permissions),
     }
 }
@@ -507,7 +525,9 @@ impl Handler {
             .and_then(|key| u128::from_str_radix(key, 16).ok())
             .unwrap_or_default();
         let (user, server) = (click.user.id.get(), click.guild_id.map(GuildId::get));
-        let fallback = Locale::choose(None, None, &click.locale);
+        let fallback = locale(&self.app, user, server, &click.locale)
+            .await
+            .unwrap_or_else(|_| Locale::choose(None, None, &click.locale));
         let pending = match self
             .app
             .confirmations

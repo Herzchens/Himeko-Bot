@@ -256,6 +256,11 @@ async fn poll(call: &Call) -> Answer {
 }
 
 async fn native(call: &Call) -> Answer {
+    if question(call).trim().is_empty() {
+        return Err(Failure::refuse(
+            call.say("Câu hỏi đang trống.", "The question is empty."),
+        ));
+    }
     let answers = options(call, 55)?
         .into_iter()
         .map(|option| CreatePollAnswer::new().text(option))
@@ -298,7 +303,13 @@ async fn vote_close(call: &Call) -> Answer {
 }
 
 async fn suggest(call: &Call) -> Answer {
-    let Some(channel) = call.settings().await?.suggestion_channel else {
+    let server = call.server()?;
+    let Some(channel) = call
+        .settings()
+        .await?
+        .suggestion_channel
+        .filter(|channel| crate::gateway::has_channel(&call.context, server, *channel))
+    else {
         return Err(Failure::refuse(call.say(
             "Máy chủ chưa mở kênh góp ý.",
             "This server does not take suggestions yet.",

@@ -161,21 +161,37 @@ async fn help(call: &Call) -> Answer {
     let policy = call.app.policy.get();
     let mut embed = CreateEmbed::new().title(call.say("Bạn dùng được", "You can use"));
     for feature in Feature::ALL {
-        let usable: Vec<String> = registry::all()
+        let usable: Vec<&registry::Spec> = registry::all()
             .filter(|spec| spec.feature == *feature && settings.is_enabled(*feature))
             .filter(|spec| spec.place == registry::Place::Anywhere || call.actor.server.is_some())
             .filter(|spec| policy.check(&call.actor, &spec.request()).is_allowed())
-            .map(|spec| format!("`/{}` {}", spec.path, call.locale.pick(spec.vi, spec.en)))
             .collect();
         if usable.is_empty() {
             continue;
+        }
+        let shown = |spec: &registry::Spec| {
+            if spec.menu {
+                // Discord has these in the menu of a message.
+                format!("**{}**", spec.en)
+            } else {
+                format!("`/{}`", spec.path)
+            }
+        };
+        let explained: Vec<String> = usable
+            .iter()
+            .map(|spec| format!("{} {}", shown(spec), call.locale.pick(spec.vi, spec.en)))
+            .collect();
+        let mut text = explained.join("\n");
+        // A field holds 1024 characters, and the whole message 6000.
+        if text.chars().count() > 700 {
+            let names: Vec<String> = usable.iter().map(|spec| shown(spec)).collect();
+            text = names.join(" ");
         }
         let title = super::FEATURES
             .iter()
             .find(|(name, ..)| *name == feature.name());
         let title = title.map_or(feature.name(), |(_, vi, en)| call.locale.pick(vi, en));
-        // A field holds 1024 characters.
-        embed = embed.field(title, crate::call::shorten(&usable.join("\n"), 1024), false);
+        embed = embed.field(title, crate::call::shorten(&text, 1024), false);
     }
     Ok(Reply::embed(embed))
 }
@@ -230,7 +246,7 @@ async fn hide(call: &Call) -> Answer {
 
 async fn delete(call: &Call) -> Answer {
     let removed = call.app.store.forget_user(call.actor.user).await?;
-    call.app.forget(call.actor.user);
+    call.app.forget_user(call.actor.user).await;
     call.app.intelligence.memory.forget_user(call.actor.user);
     Ok(Reply::text(format!(
         "{} ({removed})",

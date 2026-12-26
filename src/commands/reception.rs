@@ -251,6 +251,7 @@ pub async fn greet(
     let Some(channel) = greeting
         .channel
         .filter(|_| settings.is_enabled(Feature::Receptionist) && !user.bot)
+        .filter(|channel| crate::gateway::has_channel(context, server, *channel))
     else {
         return Ok(());
     };
@@ -291,6 +292,7 @@ async fn rules(call: &Call) -> Answer {
 async fn guide(call: &Call) -> Answer {
     let channel = call.channel_arg("channel").unwrap_or_default();
     let text = call.text("text").unwrap_or_default().trim().to_owned();
+    let wanted = !text.is_empty();
     let settings = call
         .app
         .change_server(call.server()?.get(), move |settings| {
@@ -302,6 +304,12 @@ async fn guide(call: &Call) -> Answer {
             }
         })
         .await?;
+    if wanted && !settings.onboarding.guide.contains_key(&channel) {
+        return Err(Failure::refuse(call.say(
+            "Hướng dẫn đã đủ 25 kênh. Bạn bỏ bớt một kênh trước nhé.",
+            "The guide already has 25 channels. Please remove one first.",
+        )));
+    }
     Ok(Reply::text(format!(
         "{} {}/25",
         call.say(
@@ -404,16 +412,18 @@ async fn start(call: &Call) -> Answer {
     Ok(Reply::embed(
         CreateEmbed::new()
             .title(crate::call::shorten(&title, 250))
-            .description(lines.join("\n")),
+            .description(crate::call::shorten(&lines.join("\n"), 4000)),
     ))
 }
 
 /// Channels that the person cannot see are not even named.
 fn can_see(context: &Context, member: &Member, channel: u64) -> bool {
     context.cache.guild(member.guild_id).is_some_and(|guild| {
-        guild
-            .channels
-            .get(&ChannelId::new(channel))
-            .is_some_and(|channel| guild.user_permissions_in(channel, member).view_channel())
+        // A stored number could be wrong, even 0.
+        channel != 0
+            && guild
+                .channels
+                .get(&ChannelId::new(channel))
+                .is_some_and(|channel| guild.user_permissions_in(channel, member).view_channel())
     })
 }

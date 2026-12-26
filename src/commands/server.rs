@@ -216,7 +216,7 @@ async fn import(call: &Call) -> Answer {
             "The file is not UTF-8 text.",
         ))
     })?;
-    let settings = ServerSettings::import(&text).map_err(|error| {
+    let mut settings = ServerSettings::import(&text).map_err(|error| {
         Failure::refuse(format!(
             "{} {error}",
             call.say("Mình không nhận tệp này:", "I cannot take this file:")
@@ -232,13 +232,25 @@ async fn import(call: &Call) -> Answer {
             "The file names an unknown time zone.",
         )));
     }
+    let server = call.server()?;
+    let foreign =
+        settings.keep_channels(|id| crate::gateway::has_channel(&call.context, server, id));
     call.app
-        .change_server(call.server()?.get(), move |old| *old = settings)
+        .change_server(server.get(), move |old| *old = settings)
         .await?;
-    Ok(Reply::text(call.say(
-        "Đã thay toàn bộ cài đặt.",
-        "All settings were replaced.",
-    )))
+    let mut text = call
+        .say("Đã thay toàn bộ cài đặt.", "All settings were replaced.")
+        .to_owned();
+    if foreign > 0 {
+        text.push_str(&format!(
+            " {} **{foreign}**.",
+            call.say(
+                "Số kênh bị bỏ vì không thuộc máy chủ này:",
+                "Channels left out because they are not in this server:"
+            )
+        ));
+    }
+    Ok(Reply::text(text))
 }
 
 async fn reset(call: &Call) -> Answer {
@@ -269,7 +281,8 @@ fn chosen(call: &Call) -> Result<GuildId, Failure> {
     match call.text("server_id") {
         None => call.server(),
         Some(id) => match id.trim().parse() {
-            Ok(id) if id != 0 => Ok(GuildId::new(id)),
+            // Discord's and SQLite's numbers end there.
+            Ok(id) if (1..=i64::MAX as u64).contains(&id) => Ok(GuildId::new(id)),
             _ => Err(Failure::refuse(
                 call.say("ID máy chủ không đúng.", "That is not a server ID."),
             )),
@@ -310,7 +323,8 @@ async fn forget(call: &Call) -> Answer {
     let id = chosen(call)?;
     let _one_at_a_time = call.app.changing.lock().await;
     let removed = call.app.store.forget_server(id.get()).await?;
-    call.app.forget(id.get());
+    call.app.forget_server(id.get()).await;
+    call.app.speech.forget_prefixes(id.get());
     call.app.refresh_policy().await?;
     Ok(Reply::text(format!(
         "{} {removed}",
