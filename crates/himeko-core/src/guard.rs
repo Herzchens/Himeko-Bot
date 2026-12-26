@@ -538,6 +538,88 @@ pub fn without_other_scripts(answer: &str) -> String {
     parts.join("```")
 }
 
+/// Whether a question and its answer are about somebody's health. One word is
+/// not enough, because people also have a headache from their homework.
+pub fn is_medical(question: &str, answer: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "triệu chứng",
+        "chẩn đoán",
+        "điều trị",
+        "bệnh",
+        "bác sĩ",
+        "y tế",
+        "cấp cứu",
+        "thuốc",
+        "quá liều",
+        "liều lượng",
+        "kháng sinh",
+        "sơ cứu",
+        "vết thương",
+        "bị thương",
+        "chấn thương",
+        "chảy máu",
+        "nhiễm trùng",
+        "gãy xương",
+        "bong gân",
+        "bỏng",
+        "ngộ độc",
+        "dị ứng",
+        "co giật",
+        "khó thở",
+        "ngất",
+        "sốt",
+        "đau bụng",
+        "đau đầu",
+        "đau ngực",
+        "đau họng",
+        "đau lưng",
+        "đau răng",
+        "buồn nôn",
+        "tiêu chảy",
+        "huyết áp",
+        "tiểu đường",
+        "tim mạch",
+        "mang thai",
+        "trầm cảm",
+        "tự tử",
+        "tự làm hại",
+        "mất ngủ",
+        "symptom",
+        "diagnos",
+        "treatment",
+        "disease",
+        "doctor",
+        "medical",
+        "medicine",
+        "medication",
+        "overdose",
+        "dosage",
+        "antibiotic",
+        "first aid",
+        "injur",
+        "bleeding",
+        "infection",
+        "fracture",
+        "poisoning",
+        "allerg",
+        "seizure",
+        "chest pain",
+        "headache",
+        "stomach ache",
+        "fever",
+        "nausea",
+        "blood pressure",
+        "diabetes",
+        "pregnan",
+        "depress",
+        "suicid",
+        "self-harm",
+        "insomnia",
+    ];
+    let text = format!("{question}\n{answer}").to_lowercase();
+    WORDS.iter().filter(|word| text.contains(**word)).count() >= 2
+}
+
 fn claims_to_be_a_model(sentence: &str) -> bool {
     let lower = sentence.to_lowercase();
     let words: Vec<(usize, &str)> = lower
@@ -743,6 +825,29 @@ mod tests {
         assert!(
             framed.starts_with("<data-k1 source=\"tin nhắn x\">") && framed.ends_with("</data-k1>")
         );
+    }
+
+    #[test]
+    fn advice_about_health_is_recognized() {
+        for (question, answer) in [
+            ("mình bị sốt với đau họng thì sao", "Bạn nghỉ ngơi nhé."),
+            (
+                "lỡ cắt trúng tay rồi",
+                "Nếu chảy máu nhiều thì gọi cấp cứu ngay.",
+            ),
+            ("I have a fever", "See a doctor if it lasts."),
+        ] {
+            assert!(is_medical(question, answer), "{question}");
+        }
+        for (question, answer) in [
+            (
+                "bài này đau đầu quá",
+                "Để mình giải thích quy hoạch động nhé.",
+            ),
+            ("tối nay ăn gì", "Phở đi bạn!"),
+        ] {
+            assert!(!is_medical(question, answer), "{question}");
+        }
     }
 
     #[test]
