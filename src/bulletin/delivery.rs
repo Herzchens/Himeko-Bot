@@ -292,8 +292,8 @@ async fn send(
         }
     };
     // Discord drops a second message with the same nonce, in case the bot
-    // stopped between sending and writing it down.
-    let nonce = Nonce::String(format!("news{}-{}", first.id, first.attempts));
+    // stopped, or the answer was lost, between sending and writing it down.
+    let nonce = Nonce::String(format!("news{}", first.id));
     let post = |channel: ChannelId, reply: Reply| {
         let message = crate::gateway::message(reply)
             .nonce(nonce.clone())
