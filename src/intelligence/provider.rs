@@ -422,7 +422,10 @@ fn refusal(status: u16, wait: Option<i64>, bytes: &[u8]) -> ModelError {
             .as_array()
             .is_some_and(|errors| errors.iter().any(|error| error["code"] == code))
     };
+    let filtered = body["choices"][0]["finish_reason"] == "content_filter"
+        || body["error"]["code"] == "content_filter";
     match status {
+        _ if filtered => ModelError::Blocked,
         _ if code(3036) || code(4006) => ModelError::Exhausted,
         401 | 403 => ModelError::Refused,
         402 => ModelError::Unpaid,
@@ -473,6 +476,16 @@ mod tests {
         assert_eq!(answer("", "content_filter"), Err(ModelError::Blocked));
         assert!(answer("int main() {", "length").unwrap().cut);
         assert!(!answer("xong", "stop").unwrap().cut);
+    }
+
+    #[test]
+    fn a_filter_may_also_answer_with_an_error() {
+        let kado = br#"{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"content_filter"}]}"#;
+        assert_eq!(refusal(400, None, kado), ModelError::Blocked);
+        let azure = br#"{"error":{"code":"content_filter","message":"m"}}"#;
+        assert_eq!(refusal(400, None, azure), ModelError::Blocked);
+        let other = br#"{"error":{"code":"invalid","message":"m"}}"#;
+        assert_eq!(refusal(400, None, other), ModelError::Status(400));
     }
 
     #[test]
