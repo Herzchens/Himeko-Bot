@@ -323,6 +323,17 @@ pub fn lost(locale: Locale, channel: u64) -> String {
     }
 }
 
+fn deserted(locale: Locale, channel: u64) -> String {
+    match locale {
+        Locale::Vi => format!(
+            "<#{channel}> không còn ai nên mình rời rồi nhé. Gọi mình lại bằng `/join`, hoặc nhờ quản lý bật `/247` để mình ở lại luôn."
+        ),
+        Locale::En => format!(
+            "Nobody is left in <#{channel}>, so I have gone. Call me back with `/join`, or ask a manager to switch on `/247` to keep me there."
+        ),
+    }
+}
+
 async fn tell(context: &Context, channel: u64, text: &str) {
     let message = CreateMessage::new()
         .content(text)
@@ -655,7 +666,7 @@ impl Speech {
             *room.deserted.insert(Instant::now())
         };
         tokio::time::sleep(DESERTED).await;
-        let _moving = self.moving(server.get()).lock_owned().await;
+        let moving = self.moving(server.get()).lock_owned().await;
         let Some(room) = self.room(server.get()) else {
             return;
         };
@@ -674,7 +685,10 @@ impl Speech {
             return;
         }
         self.leave(app, context, server).await;
+        drop(moving);
         tracing::info!(%server, "left an empty voice channel");
+        let text = deserted(language(app, server).await, room.channel);
+        tell(context, room.text, &text).await;
     }
 
     /// After a restart Discord may still show Himeko in a channel in which
