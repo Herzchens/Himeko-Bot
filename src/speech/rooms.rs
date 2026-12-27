@@ -318,11 +318,12 @@ impl EventHandler for ConnectionWatch {
             tokio::time::sleep(Duration::from_secs(2)).await;
             own_channel(&self.context, server)?;
         }
-        if let (false, Some(app), Some(session)) =
-            (expected, self.app.upgrade(), self.session.upgrade())
+        // An attempt to return that fails is reported here as well.
+        if !expected
+            && let (Some(app), Some(session)) = (self.app.upgrade(), self.session.upgrade())
+            && app.speech.set_lost(self.seat, &session, true)
         {
             tracing::warn!(%server, account, reason = ?data.reason, "voice connection lost");
-            app.speech.set_lost(self.seat, &session, true);
             tokio::spawn(rejoin(app, self.context.clone(), self.seat, session));
         }
         None
@@ -615,12 +616,12 @@ impl Speech {
         if rooms.len() == 1 { rooms.pop() } else { None }
     }
 
-    fn set_lost(&self, seat: Seat, session: &Arc<Session>, lost: bool) {
-        if let Some(room) = lock(&self.rooms).get_mut(&seat)
-            && Arc::ptr_eq(&room.session, session)
-        {
-            room.lost = lost;
-        }
+    /// Returns whether that is new. Only then somebody has to act on it.
+    fn set_lost(&self, seat: Seat, session: &Arc<Session>, lost: bool) -> bool {
+        lock(&self.rooms)
+            .get_mut(&seat)
+            .filter(|room| Arc::ptr_eq(&room.session, session))
+            .is_some_and(|room| std::mem::replace(&mut room.lost, lost) != lost)
     }
 
     pub fn moving(&self, seat: Seat) -> Arc<tokio::sync::Mutex<()>> {
@@ -1473,6 +1474,34 @@ mod tests {
         assert!(!returns(&speech(false, false), 1, true, 1), "not wanted");
         assert!(returns(&speech(false, true), 1, true, 0), "all day long");
         assert!(!returns(&speech(true, true), 1, false, 5), "switched off");
+    }
+
+    /// Songbird reports every attempt to return that fails as a loss, too.
+    #[tokio::test]
+    async fn a_lost_connection_is_lost_once() {
+        let config = crate::config::Config::parse("bot: {token: a.b.c, owner_id: 1}\n").unwrap();
+        let app = App::new(
+            Arc::new(crate::app::Snapshot::new(config)),
+            "config.yml".into(),
+            himeko_store::Store::in_memory().await.unwrap(),
+        )
+        .await
+        .unwrap();
+        let speech = &app.speech;
+        let seat = Seat {
+            server: GuildId::new(7),
+            account: 0,
+        };
+        let room = crate::speech::silent_room(5);
+        let session = Arc::clone(&room.session);
+        lock(&speech.rooms).insert(seat, room);
+        assert!(speech.set_lost(seat, &session, true));
+        assert!(!speech.set_lost(seat, &session, true), "a failed attempt");
+        assert!(speech.set_lost(seat, &session, false), "she is back");
+        assert!(speech.set_lost(seat, &session, true), "lost again");
+        let other = crate::speech::silent_room(5).session;
+        assert!(!speech.set_lost(seat, &other, false), "an earlier session");
+        assert!(speech.room(seat).unwrap().lost);
     }
 
     #[test]
