@@ -12,7 +12,7 @@ use serenity::all::{
     CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage,
     EditInteractionResponse, EventHandler, GatewayIntents, Guild, GuildId, Interaction, Member,
     Message, MessageFlags, MessageId, Permissions, Ready, ResolvedOption, ResolvedTarget,
-    ResolvedValue, ResumedEvent, RoleId, User, UserId, VoiceState,
+    ResolvedValue, ResumedEvent, RoleId, UnavailableGuild, User, UserId, VoiceState,
 };
 use serenity::async_trait;
 use serenity::http::Http;
@@ -141,6 +141,13 @@ impl EventHandler for Handler {
         speech.come_back(&self.app, Seat { server, account }).await;
     }
 
+    async fn guild_delete(&self, _: Context, server: UnavailableGuild, _: Option<Guild>) {
+        // An outage of Discord looks the same, but passes.
+        if !server.unavailable {
+            self.app.speech.removed(&self.app, server.id, 0).await;
+        }
+    }
+
     async fn voice_state_update(&self, context: Context, _: Option<VoiceState>, new: VoiceState) {
         let me = context.cache.current_user().id;
         if let Some(server) = new.guild_id.filter(|_| new.user_id == me) {
@@ -194,6 +201,16 @@ impl EventHandler for Helper {
         let (speech, server, account) = (&self.app.speech, guild.id, self.account);
         speech.attend(account, context);
         speech.come_back(&self.app, Seat { server, account }).await;
+    }
+
+    async fn guild_delete(&self, _: Context, server: UnavailableGuild, _: Option<Guild>) {
+        // An outage of Discord looks the same, but passes.
+        if !server.unavailable {
+            self.app
+                .speech
+                .removed(&self.app, server.id, self.account)
+                .await;
+        }
     }
 
     async fn voice_state_update(&self, context: Context, _: Option<VoiceState>, new: VoiceState) {

@@ -793,6 +793,18 @@ impl Speech {
         room.is_some()
     }
 
+    /// The account was taken out of the server. Without the main one nobody
+    /// hears what is written there, so the others leave as well.
+    pub async fn removed(&self, app: &App, server: GuildId, account: u8) {
+        for (seat, _) in self.seats(server) {
+            if account == 0 || seat.account == account {
+                let _moving = self.moving(seat).lock_owned().await;
+                self.leave(app, seat).await;
+                tracing::info!(%server, account = seat.account, "is no longer in the server");
+            }
+        }
+    }
+
     /// The server switched speech off, so nothing more is read.
     pub async fn switched_off(&self, app: &App, server: GuildId) {
         for (account, _) in self.members(server) {
@@ -1507,6 +1519,31 @@ mod tests {
         let other = crate::speech::silent_room(5).session;
         assert!(!speech.set_lost(seat, &other, false), "an earlier session");
         assert!(speech.room(seat).unwrap().lost);
+    }
+
+    #[tokio::test]
+    async fn she_is_nowhere_in_a_server_she_was_removed_from() {
+        let config = crate::config::Config::parse("bot: {token: a.b.c, owner_id: 1}\n").unwrap();
+        let app = App::new(
+            Arc::new(crate::app::Snapshot::new(config)),
+            "config.yml".into(),
+            himeko_store::Store::in_memory().await.unwrap(),
+        )
+        .await
+        .unwrap();
+        let speech = &app.speech;
+        let seat = |server, account| Seat {
+            server: GuildId::new(server),
+            account,
+        };
+        for seat in [seat(7, 0), seat(7, 1), seat(7, 2), seat(8, 0)] {
+            lock(&speech.rooms).insert(seat, crate::speech::silent_room(5));
+        }
+        let left = || lock(&speech.rooms).keys().copied().collect::<Vec<_>>();
+        speech.removed(&app, GuildId::new(7), 2).await;
+        assert_eq!(left(), [seat(7, 0), seat(7, 1), seat(8, 0)], "a helper");
+        speech.removed(&app, GuildId::new(7), 0).await;
+        assert_eq!(left(), [seat(8, 0)], "the main account");
     }
 
     #[test]
