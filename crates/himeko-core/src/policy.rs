@@ -9,6 +9,9 @@
 //! 4. Where the owner's mode is a whitelist, one of the owner's allows has to
 //!    match. A server's own allows cannot open what the owner keeps closed.
 //! 5. Where the server's mode is a whitelist, one of its allows has to match.
+//!
+//! Assistance asks the same model as Intelligence, so what closes Intelligence
+//! closes it too, unless a rule allows Assistance or the command itself.
 
 use std::collections::BTreeMap;
 
@@ -60,6 +63,14 @@ impl Feature {
         match self {
             Self::Speech | Self::Intelligence | Self::Assistance => Mode::Whitelist,
             _ => Mode::Blacklist,
+        }
+    }
+
+    /// The feature it cannot do without.
+    pub const fn base(self) -> Option<Self> {
+        match self {
+            Self::Assistance => Some(Self::Intelligence),
+            _ => None,
         }
     }
 }
@@ -245,15 +256,30 @@ impl Policy {
                 .iter()
                 .filter(|rule| rule.matches(actor, request))
         };
-        if let Some(rule) = matching().find(|rule| rule.effect == Effect::Deny) {
+        let base = request.feature.base();
+        let about_base = || {
+            self.rules.iter().filter(|rule| {
+                base.is_some_and(|base| rule.target == Target::Feature(base))
+                    && rule.concerns(actor)
+            })
+        };
+        if let Some(rule) = matching()
+            .chain(about_base())
+            .find(|rule| rule.effect == Effect::Deny)
+        {
             return Decision::Denied(rule.clone());
         }
-        let allowed_by = |scope: Scope| {
-            matching().any(|rule| rule.effect == Effect::Allow && rule.scope == scope)
-        };
+        let allows =
+            |rule: &Rule, scope: Scope| rule.effect == Effect::Allow && rule.scope == scope;
         let layers = std::iter::once(Scope::Bot).chain(actor.server.map(Scope::Server));
         for scope in layers {
-            if self.mode(scope, request.feature) == Mode::Whitelist && !allowed_by(scope) {
+            let closed = |feature| self.mode(scope, feature) == Mode::Whitelist;
+            if matching().any(|rule| allows(rule, scope)) {
+                continue;
+            }
+            if closed(request.feature)
+                || base.is_some_and(closed) && !about_base().any(|rule| allows(rule, scope))
+            {
                 return Decision::NotWhitelisted(scope);
             }
         }
@@ -425,6 +451,61 @@ mod tests {
         );
         let open = Policy::new(OWNER, vec![friend_may_speak(), local], modes);
         assert_eq!(open.check(&actor(FRIEND), &SAY), Decision::Allowed);
+    }
+
+    /// `/explain` and `/summarize` ask the same model as a conversation.
+    #[test]
+    fn closing_ai_closes_what_is_built_on_it() {
+        let explain = Request {
+            feature: Feature::Assistance,
+            command: "explain",
+            level: Level::Everyone,
+        };
+        let here = Scope::Server(SERVER);
+        let modes = |assistance| {
+            BTreeMap::from([
+                ((Scope::Bot, Feature::Intelligence), Mode::Blacklist),
+                ((Scope::Bot, Feature::Assistance), Mode::Blacklist),
+                ((here, Feature::Intelligence), Mode::Whitelist),
+                ((here, Feature::Assistance), assistance),
+            ])
+        };
+        let allow = |feature| {
+            let subject = Subject::User(FRIEND);
+            vec![rule(here, subject, Target::Feature(feature), Effect::Allow)]
+        };
+        let check =
+            |rules, modes, user| Policy::new(OWNER, rules, modes).check(&actor(user), &explain);
+
+        let closed = Decision::NotWhitelisted(here);
+        assert_eq!(check(vec![], modes(Mode::Blacklist), GUEST), closed);
+        for feature in [Feature::Intelligence, Feature::Assistance] {
+            let rules = allow(feature);
+            assert_eq!(
+                check(rules.clone(), modes(Mode::Blacklist), FRIEND),
+                Decision::Allowed
+            );
+            assert_eq!(check(rules, modes(Mode::Blacklist), GUEST), closed);
+        }
+        // Where assistance is closed itself, AI alone does not open it.
+        let rules = allow(Feature::Intelligence);
+        assert_eq!(check(rules, modes(Mode::Whitelist), FRIEND), closed);
+
+        let deny = rule(
+            here,
+            Subject::User(GUEST),
+            Target::Feature(Feature::Intelligence),
+            Effect::Deny,
+        );
+        let open = BTreeMap::from([
+            ((Scope::Bot, Feature::Intelligence), Mode::Blacklist),
+            ((Scope::Bot, Feature::Assistance), Mode::Blacklist),
+        ]);
+        assert_eq!(
+            check(vec![deny.clone()], open.clone(), GUEST),
+            Decision::Denied(deny)
+        );
+        assert_eq!(check(vec![], open, GUEST), Decision::Allowed);
     }
 
     #[test]

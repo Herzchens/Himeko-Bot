@@ -565,17 +565,35 @@ async fn mode(call: &Call) -> Answer {
         ));
         if feature == Feature::Intelligence {
             text.push_str(call.say(
-                "\n`/explain`, `/summarize` thuộc `assistance` nên vẫn theo luật riêng của phần đó.",
-                "\n`/explain` and `/summarize` belong to `assistance` and keep their own rules.",
+                "\n`/explain`, `/summarize` cũng dùng AI nên đóng theo.",
+                "\n`/explain` and `/summarize` use AI too, so they are closed as well.",
             ));
         }
     }
+    text.push_str(still_closed(call, scope, &[feature]));
     if let Scope::Server(server) = scope
         && let Some(closed) = closed_by_owner(call, &policy, server, &[feature])
     {
         text.push_str(&format!("\n{closed}"));
     }
     Ok(Reply::text(text))
+}
+
+/// Opening assistance alone does not help while AI is closed.
+fn still_closed(call: &Call, scope: Scope, features: &[Feature]) -> &'static str {
+    let policy = call.app.policy.get();
+    let closed = |feature| policy.mode(scope, feature) == Mode::Whitelist;
+    if features.contains(&Feature::Assistance)
+        && !closed(Feature::Assistance)
+        && closed(Feature::Intelligence)
+    {
+        call.say(
+            "\n⚠️ `intelligence` đang là whitelist nên `/explain`, `/summarize` vẫn chỉ dành cho người được phép.",
+            "\n⚠️ `intelligence` is a whitelist, so `/explain` and `/summarize` stay open to allowed people only.",
+        )
+    } else {
+        ""
+    }
 }
 
 /// For the whole bot. In a server, `access` is only shown to its managers.
@@ -598,13 +616,14 @@ async fn mode_everywhere(call: &Call) -> Answer {
         .map(|feature| format!("`{}`", feature.name()))
         .collect();
     Ok(Reply::text(format!(
-        "{}: **{}**. {}",
+        "{}: **{}**. {}{}",
         names.join(", "),
         mode_name(call, mode),
         call.say(
             "Áp dụng cho toàn bot. Các luật cũ vẫn được giữ.",
             "This holds for the whole bot. Existing rules were kept."
-        )
+        ),
+        still_closed(call, Scope::Bot, &features)
     )))
 }
 
