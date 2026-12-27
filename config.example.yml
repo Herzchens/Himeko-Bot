@@ -75,6 +75,12 @@ intelligence:
   #     kind: kado
   #     api_key: "YOUR_KEY"
   #     data: [question, functions]
+  #   groq: # its smallest free limits are used up by a few long questions
+  #     kind: compatible
+  #     base_url: "https://api.groq.com/openai/v1"
+  #     api_key: "YOUR_KEY"
+  #     models: [{id: "openai/gpt-oss-120b", quality: 60}]
+  #     data: [question, functions]
   #   freeai:
   #     kind: compatible
   #     base_url: "https://www.freeai.com/api/v1"
@@ -88,6 +94,14 @@ intelligence:
   #     models: [{id: auto, quality: 50}]
   #     daily_requests: 500 # optional, for every kind
   #     data: [question, functions]
+
+  # Himeko may search the web when she is not sure. The first service is asked
+  # first, the next one if it fails or has done its searches of the day. They get
+  # the search terms only.
+  search: []
+  # search:
+  #   - {kind: tavily, api_key: "YOUR_KEY", daily_requests: 30} # 0 = no limit
+  #   - {kind: exa, api_key: "YOUR_KEY", daily_requests: 30}
 
   # Requests to AI a day, for one person (the bot owner is exempt) and for
   # everybody together. 0 means no limit. /reload applies a change at once.

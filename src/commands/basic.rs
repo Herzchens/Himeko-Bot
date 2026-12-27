@@ -248,6 +248,14 @@ async fn view(call: &Call) -> Answer {
     let user = call.app.user(call.actor.user).await?;
     let day = crate::app::now() / 86_400;
     let usage = call.app.store.usage(day, call.actor.user).await?;
+    let search = if call.app.config.get().intelligence.search.is_empty() {
+        ""
+    } else {
+        call.say(
+            " Khi cần tra web, mình gửi từ khóa (không kèm tên hay ID của bạn) tới dịch vụ tìm kiếm.",
+            " When I look something up on the web, the search terms go to a search service, without your name or ID.",
+        )
+    };
     let days = call.app.config.get().intelligence.keep_conversations_days;
     let kept = if days == 0 {
         call.say(
@@ -266,7 +274,7 @@ async fn view(call: &Call) -> Answer {
         }
     };
     Ok(Reply::text(format!(
-        "{}\n{}\n{} {}\n\n{kept} {}",
+        "{}\n{}\n{} {}\n\n{kept}{search} {}",
         call.say("**Cài đặt của bạn**", "**Your settings**"),
         in_words(call, &user),
         call.say("Lượt hỏi AI hôm nay:", "AI questions today:"),

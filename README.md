@@ -54,6 +54,8 @@ For every request Himeko first drops the providers that may not get the kind of 
 
 Himeko answers in the language of the question. `/language` only decides between Vietnamese and English.
 
+With `intelligence.search` she can look things up on the web, through [Tavily](https://tavily.com) or [Exa](https://exa.ai), at most twice for a question and `daily_requests` times a day. The search service gets only the words she searches for, never who asked.
+
 ### Voices
 
 | Provider | Voices | Notes |

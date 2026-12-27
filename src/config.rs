@@ -185,6 +185,8 @@ pub struct Intelligence {
     pub enabled: bool,
     /// Services that may answer, by a name of the operator's choice.
     pub providers: BTreeMap<String, AiProvider>,
+    /// Services that search the web, in the order in which they are asked.
+    pub search: Vec<SearchProvider>,
     /// Requests a day, for one person and for everybody. 0 means no limit.
     pub daily_per_user: u32,
     pub daily_total: u32,
@@ -208,6 +210,7 @@ impl Default for Intelligence {
         Self {
             enabled: false,
             providers: BTreeMap::new(),
+            search: Vec::new(),
             daily_per_user: 40,
             daily_total: 300,
             reserve_percent: 50,
@@ -237,6 +240,28 @@ impl Intelligence {
         let most = u64::from(self.daily_total) * u64::from(100 - reserve) / 100;
         self.daily_total != 0 && u64::from(used) >= most
     }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchKind {
+    Tavily,
+    Exa,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SearchProvider {
+    pub kind: SearchKind,
+    pub api_key: Secret,
+    /// Searches a day, counted since the bot started. 0 means no limit.
+    #[serde(default = "free_searches")]
+    pub daily_requests: u32,
+}
+
+/// About what a thousand a month allow.
+const fn free_searches() -> u32 {
+    30
 }
 
 /// Kinds of information in a request to a model.
@@ -459,6 +484,8 @@ impl Config {
         for provider in self.intelligence.providers.values() {
             secrets.extend([provider.api_key.expose(), provider.account_id.as_str()]);
         }
+        let search = &self.intelligence.search;
+        secrets.extend(search.iter().map(|service| service.api_key.expose()));
         secrets.retain(|secret| !secret.is_empty());
         secrets
     }
@@ -591,7 +618,7 @@ mod tests {
         let config =
             Config::parse(&format!("{VALID}intelligence:\n  enabled: true\n{block}")).unwrap();
         let providers = &config.intelligence.providers;
-        assert_eq!(providers.len(), 5);
+        assert_eq!(providers.len(), 6);
         assert!(providers.values().all(|provider| provider.enabled));
         assert!(!format!("{providers:?}").contains("\"k\""));
     }

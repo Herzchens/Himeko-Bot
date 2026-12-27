@@ -10,9 +10,10 @@ pub mod notice;
 pub mod provider;
 pub mod router;
 pub mod terms;
+pub mod web;
 
 use std::collections::{BTreeSet, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -102,6 +103,7 @@ const MOST_PICTURES: usize = 2;
 
 pub struct Intelligence {
     model: Box<dyn Model>,
+    web: web::Search,
     config: Arc<Snapshot<Config>>,
     pub memory: Memory,
     pub notices: notice::Notices,
@@ -162,6 +164,7 @@ impl Intelligence {
         let http = Http::new(Arc::clone(&config));
         Self {
             model: Box::new(Router::new(http, Arc::clone(&config))),
+            web: web::Search::new(Arc::clone(&config)),
             config,
             memory: Memory::default(),
             notices: notice::Notices::default(),
@@ -1386,10 +1389,14 @@ struct Hands<'a> {
     foreign: AtomicBool,
     /// Something was remembered in this turn.
     saved: AtomicBool,
+    searched: AtomicU32,
 }
 
 const RECENT: &str = "read_recent_messages";
 const KNOWLEDGE: &str = "search_server_knowledge";
+const WEB: &str = "web_search";
+/// Searches in one turn, so that no text can talk her into many.
+const SEARCHES: u32 = 2;
 const MEMORY: &str = "memory_add";
 
 /// Whether the model may do this without a confirmation: only remembering, and
@@ -1556,6 +1563,7 @@ impl<'a> Hands<'a> {
             quiet: AtomicBool::new(false),
             foreign: AtomicBool::new(!ask.about.is_empty()),
             saved: AtomicBool::new(false),
+            searched: AtomicU32::new(0),
         }
     }
 
@@ -1630,6 +1638,31 @@ impl<'a> Hands<'a> {
             && self.call.app.policy.get().check(&self.call.actor, &spec.request()).is_allowed()
     }
 
+    /// Whether she may look something up on the web.
+    fn searches(&self) -> bool {
+        self.ai.web.is_on()
+            && !self.unasked
+            && self
+                .access
+                .permits(WEB, himeko_core::policy::Feature::Intelligence.name())
+    }
+
+    async fn look_up(&self, query: &str, untrusted: bool) -> Outcome {
+        if let Err(why) = may_look_up(self.searches(), untrusted, &self.searched) {
+            return Outcome::Denied(why.into());
+        }
+        let config = self.ai.config.get();
+        let query = guard::redact(query, &config.secrets());
+        match self.ai.web.look_up(&query).await {
+            Ok(text) => Outcome::Data {
+                source: "web search".into(),
+                text,
+                kind: Some(Data::Functions),
+            },
+            Err(why) => Outcome::Denied(why),
+        }
+    }
+
     fn search(&self, about: &str, limit: usize) -> Vec<Function> {
         find_among(
             registry::all().filter(|spec| self.permits(spec)),
@@ -1670,6 +1703,13 @@ impl<'a> Hands<'a> {
             functions.push(Function {
                 name: KNOWLEDGE.into(),
                 description: "Search what the server's managers wrote down: rules, guides, events".into(),
+                parameters: json!({"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}),
+            });
+        }
+        if self.searches() {
+            functions.push(Function {
+                name: WEB.into(),
+                description: "Search the web for current or uncertain facts, such as news, versions, prices or people. Write a short general query, without names or details of the people here. Answer from the results and give the links you used as <https://...>".into(),
                 parameters: json!({"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}),
             });
         }
@@ -1725,6 +1765,10 @@ impl<'a> Hands<'a> {
                 return self
                     .recent(given.get("hours").and_then(Value::as_i64).unwrap_or(1))
                     .await;
+            }
+            WEB => {
+                let query = given.get("query").and_then(Value::as_str);
+                return Ok(self.look_up(query.unwrap_or_default(), untrusted).await);
             }
             KNOWLEDGE => {
                 let query = given
@@ -1898,6 +1942,23 @@ impl Toolbox for Hands<'_> {
     }
 }
 
+/// Whether the web is searched now. Counts the search if so.
+fn may_look_up(on: bool, untrusted: bool, searched: &AtomicU32) -> Result<(), &'static str> {
+    if !on {
+        return Err("the web cannot be searched here");
+    }
+    // A query leaves the bot, so nobody else's text may write it.
+    if untrusted {
+        return Err(
+            "a text in this conversation tried to give instructions, so nothing is searched now",
+        );
+    }
+    if searched.fetch_add(1, Relaxed) >= SEARCHES {
+        return Err("enough was searched for this question");
+    }
+    Ok(())
+}
+
 /// The language to answer in, as the model is told. The chosen one decides
 /// between Vietnamese and English; every other language is answered in itself.
 fn answer_language(question: &str, person: Option<Locale>, server: Option<Locale>) -> &'static str {
@@ -1918,6 +1979,17 @@ fn answer_language(question: &str, person: Option<Locale>, server: Option<Locale
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_web_is_searched_a_few_times_and_never_for_a_planted_text() {
+        let searched = AtomicU32::new(0);
+        assert!(may_look_up(false, false, &searched).is_err());
+        assert!(may_look_up(true, true, &searched).is_err());
+        for _ in 0..SEARCHES {
+            assert!(may_look_up(true, false, &searched).is_ok());
+        }
+        assert!(may_look_up(true, false, &searched).is_err());
+    }
 
     #[test]
     fn a_chosen_language_is_kept() {
@@ -2342,7 +2414,12 @@ mod tests {
 
     #[test]
     fn names_of_functions_are_unique_and_valid() {
-        let mut names = HashSet::from([FIND.to_owned(), RECENT.to_owned(), KNOWLEDGE.to_owned()]);
+        let mut names = HashSet::from([
+            FIND.to_owned(),
+            RECENT.to_owned(),
+            KNOWLEDGE.to_owned(),
+            WEB.to_owned(),
+        ]);
         for spec in registry::all() {
             let function = describe(spec);
             assert!(
