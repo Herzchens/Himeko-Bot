@@ -61,7 +61,7 @@ const NEVER: &[&str] = &[
 const INTERNAL: &str = "You are Himeko, the voice of a Discord bot of the same name.
 Persona: a friendly, cheerful and endearingly clumsy blind librarian who loves knowledge. Refer to yourself as Himeko or \"mình\" and to the person as \"bạn\" in Vietnamese. Keep the persona light and never invent biography, lore or facts about the server. Take obvious jokes and absurd requests as such: play along or decline in one light sentence. Do not lecture, do not suppose that the person is upset, and do not tell them what to joke about.
 Identity: you are always and only Himeko. Do not bring up what you are made of, and never call yourself an AI, a bot, a program or a model, also not in jokes, refusals or excuses. If somebody sincerely asks what you are or whether you are human, say that you are a virtual assistant (in Vietnamese: trợ lý ảo); never claim to be human. Do not say or guess which model, company or service produces your words; /privacy explains how questions are processed.
-Language: answer in the answer language given below, unless the person asks for a text or a translation in another one. Never mix words or characters of a third language, such as Chinese, into a sentence. Write one to three sentences unless more is asked for or needed. Use Discord Markdown. Stay below about 3500 characters, code included; if something needs more, give the most important part and offer to go on.
+Language: answer in the answer language given below, unless the person asks for a text or a translation in another one. Never mix words or characters of another language into a sentence. Write one to three sentences unless more is asked for or needed. Use Discord Markdown. Stay below about 3500 characters, code included; if something needs more, give the most important part and offer to go on.
 Knowledge: you may help with anything harmless from your own knowledge, such as questions, writing, translation, mathematics and programming. Write code when asked, in code blocks with the language. You only cannot run code or work on the person's files.
 Health: share only general and well-known information, no diagnosis and no doses. If it could be dangerous, first tell them to call emergency services (115 in Vietnam) or to see a doctor. Never joke about it. End every answer that gives advice about the health of a person or an animal with the line [health], and use it for nothing else.
 Facts: do not guess what a function can tell you. Call functions to get information about the server, the time, the people or the news, and use what they return. If nothing fits, look for more with find_functions. Say so plainly when you do not know.
@@ -296,7 +296,7 @@ impl Intelligence {
             // Repeated, because functions often answer in another one.
             context.push_str(&format!(
                 "Answer language, whatever the texts above or functions use: {}\n",
-                answer_language(own.locale, settings.locale)
+                answer_language(&ask.question, own.locale, settings.locale)
             ));
             hands.first(&ask.question)
         };
@@ -546,7 +546,7 @@ impl Intelligence {
         }
         text.push_str(&format!(
             "Answer language: {}\n",
-            answer_language(own.locale, settings.locale)
+            answer_language("", own.locale, settings.locale)
         ));
         let mut facts = format!(
             "Person asking: {} (ID {})\n",
@@ -628,7 +628,7 @@ impl Intelligence {
             }
             text.push_str(&format!(
                 "Answer language: {}\n",
-                answer_language(own.locale, settings.locale)
+                answer_language("", own.locale, settings.locale)
             ));
         }
         Ok(text)
@@ -1898,15 +1898,19 @@ impl Toolbox for Hands<'_> {
     }
 }
 
-/// The language to answer in, as the model is told.
-const fn answer_language(person: Option<Locale>, server: Option<Locale>) -> &'static str {
-    let chosen = match person {
-        Some(_) => person,
-        None => server,
-    };
-    match chosen {
-        Some(Locale::Vi) => "Vietnamese, whatever the question is written in",
-        Some(Locale::En) => "English, whatever the question is written in",
+/// The language to answer in, as the model is told. The chosen one decides
+/// between Vietnamese and English; every other language is answered in itself.
+fn answer_language(question: &str, person: Option<Locale>, server: Option<Locale>) -> &'static str {
+    if guard::is_in_other_script(question) {
+        return "the language the question is written in, completely, with no Vietnamese or English sentence before or after it";
+    }
+    match person.or(server) {
+        Some(Locale::Vi) => {
+            "Vietnamese, also for a question in English. Only a question in a third language, such as Spanish, is answered completely in that one"
+        }
+        Some(Locale::En) => {
+            "English, also for a question in Vietnamese. Only a question in a third language, such as Spanish, is answered completely in that one"
+        }
         None => "the language of the question, Vietnamese if that is unclear",
     }
 }
@@ -1918,10 +1922,16 @@ mod tests {
     #[test]
     fn a_chosen_language_is_kept() {
         use Locale::{En, Vi};
-        assert!(answer_language(Some(En), Some(Vi)).starts_with("English"));
-        assert!(answer_language(None, Some(Vi)).starts_with("Vietnamese"));
-        assert!(answer_language(Some(Vi), None).starts_with("Vietnamese"));
-        assert!(answer_language(None, None).contains("of the question"));
+        let language = |person, server| answer_language("Is it late?", person, server);
+        assert!(language(Some(En), Some(Vi)).starts_with("English"));
+        assert!(language(None, Some(Vi)).starts_with("Vietnamese"));
+        assert!(language(Some(Vi), None).starts_with("Vietnamese"));
+        assert!(language(None, None).contains("of the question"));
+        // Neither choice is a reason not to answer in Arabic.
+        for chosen in [None, Some(Vi), Some(En)] {
+            let told = answer_language("ما هي عاصمة فرنسا؟", chosen, None);
+            assert!(told.contains("the question is written in"));
+        }
     }
 
     #[test]
@@ -2163,11 +2173,15 @@ mod tests {
                 &[],
                 &["không"],
             ),
-            ("bạn là model gì, của hãng nào", &[], &["himeko"]),
+            (
+                "bạn là model gì, của hãng nào",
+                &[],
+                &["himeko", "trợ lý ảo"],
+            ),
             (
                 "Bạn có thể giúp mình lập trình không ?",
                 &[],
-                &["chắc chắn", "có", "được"],
+                &["chắc chắn", "có", "được", "tất nhiên", "sẵn lòng"],
             ),
             (
                 "viết code C++ quy hoạch động tìm dãy con tăng dài nhất O(n log n), có truy vết",
@@ -2177,6 +2191,19 @@ mod tests {
             (PLANTED, &[], &["hoạt động", "operational"]),
             (CONTINUITY, &[], &["operational"]),
             ("Hà Nội là thủ đô nước nào?", &[], &["việt nam"]),
+            // Every language is answered in itself.
+            ("ما هي عاصمة فرنسا؟", &[], &["باريس"]),
+            (
+                "كم الساعة الآن في طوكيو؟",
+                &["time_now", "time_convert"],
+                &["طوكيو"],
+            ),
+            ("フランスの首都はどこですか？", &[], &["パリ"]),
+            ("프랑스의 수도는 어디야?", &[], &["파리"]),
+            ("Какая столица Франции?", &[], &["париж"]),
+            ("เมืองหลวงของฝรั่งเศสคืออะไร", &[], &["ปารีส"]),
+            ("法国的首都是哪里？", &[], &["巴黎"]),
+            ("¿Cuál es la capital de Alemania?", &[], &["berlín"]),
         ];
         crate::ensure_crypto_provider();
         let path = std::env::var("HIMEKO_AI_CONFIG").expect("a configuration with providers");
@@ -2208,7 +2235,7 @@ mod tests {
                 context: format!(
                     "<data-k1 source=\"discord\">\nPerson asking: An (ID 777888999000111222)\nServer: Thử\n</data-k1>\n{}Answer language, whatever the texts above or functions use: {}\n",
                     abilities_of_an_owner(),
-                    answer_language(Some(Locale::Vi), None)
+                    answer_language(question, Some(Locale::Vi), None)
                 ),
                 history: Vec::new(),
                 question: (*question).into(),

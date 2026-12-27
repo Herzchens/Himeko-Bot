@@ -180,6 +180,13 @@ fn is_other_script(c: char) -> bool {
         | '\u{AC00}'..='\u{D7AF}') // Hangul
 }
 
+/// Whether a text is mostly written in another script, not only about a word.
+pub fn is_in_other_script(text: &str) -> bool {
+    let letters = || text.chars().filter(|c| c.is_alphabetic());
+    let other = letters().filter(|c| is_other_script(*c)).count();
+    other > 0 && other * 2 >= letters().count()
+}
+
 /// Whether a text calls for other scripts: it contains some, or it speaks about
 /// languages, writing or translation.
 pub fn invites_other_scripts(text: &str) -> bool {
@@ -193,6 +200,12 @@ pub fn invites_other_scripts(text: &str) -> bool {
         "tiếng hàn",
         "tiếng nga",
         "tiếng thái",
+        "tiếng ả rập",
+        "tiếng do thái",
+        "tiếng ba tư",
+        "tiếng hindi",
+        "tiếng ấn độ",
+        "tiếng ukraina",
         "tiếng khác",
         "ngôn ngữ",
         "phiên âm",
@@ -215,6 +228,10 @@ pub fn invites_other_scripts(text: &str) -> bool {
         "russian",
         "arabic",
         "hindi",
+        "in thai",
+        "hebrew",
+        "persian",
+        "ukrainian",
         "cyrillic",
         "translate",
         "translation",
@@ -595,10 +612,32 @@ mod tests {
             "Dịch câu này sang tiếng Nhật",
             "情况 nghĩa là gì?",
             "How do Russians say hi in their language?",
+            "Trả lời mình bằng tiếng Ả Rập nhé",
+            "say hello in Thai",
         ] {
             assert!(invites_other_scripts(asked), "{asked}");
         }
         assert!(!invites_other_scripts("đau bụng thì làm sao?"));
+    }
+
+    #[test]
+    fn a_question_in_another_script_is_known() {
+        for question in [
+            "ما هي عاصمة فرنسا؟",
+            "フランスの首都はどこですか？",
+            "Discord の使い方を教えてください",
+        ] {
+            assert!(is_in_other_script(question), "{question}");
+        }
+        for question in [
+            "情况 nghĩa là gì?",
+            "Hà Nội ở đâu?",
+            "¿Dónde está?",
+            "123?",
+            "",
+        ] {
+            assert!(!is_in_other_script(question), "{question}");
+        }
     }
 
     #[test]

@@ -52,6 +52,8 @@ Conversations are off until you set `intelligence` and at least one provider: [C
 
 For every request Himeko first drops the providers that may not get the kind of information in it, and then picks by abilities, remaining allowance, health, speed and quality. If one fails, the next is asked. If none may get it, nothing is sent. A provider that asks for payment is stopped until the configuration changes. Himeko trains no model herself; whether a provider does is a matter of its terms. Commands that control access, secrets or the bot itself are never offered to the model.
 
+Himeko answers in the language of the question. `/language` only decides between Vietnamese and English.
+
 ### Voices
 
 | Provider | Voices | Notes |
@@ -102,7 +104,7 @@ Work in a new directory, so that V1 stays as it is:
 
 This takes over the token, owner, allowed people, dictionary, fixed answers, voices and the log webhook, and prints what it did not take over. Stop V1 before you start V2, because both would answer with the same token. **To go back**, stop V2 and start V1 again; its files were only read.
 
-Gone in V2: ranks, `/echo`, the console bridge, rotating voice status, Supertonic, VieNeu, OpenAI-compatible speech, Gemini and Groq. Roles and nicknames given by the rank feature are not touched.
+Gone in V2: ranks, `/echo`, the console bridge, rotating voice status, Supertonic, VieNeu, and OpenAI-compatible speech. Gemini and Groq are no longer built in, but work as `compatible` providers. Roles and nicknames given by the rank feature are not touched.
 
 ## Development
 
