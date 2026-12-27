@@ -34,9 +34,9 @@ pub fn convert(operation: &str, text: &str) -> Option<Result<String, String>> {
                 String::from_utf8(bytes).map_err(|_| "the result is not UTF-8 text".into())
             })
     };
-    let json = |write: fn(&serde_json::Value) -> serde_json::Result<String>| {
-        serde_json::from_str(text)
-            .and_then(|value| write(&value))
+    let json = |pretty| {
+        serde_json::from_str::<serde::de::IgnoredAny>(text)
+            .map(|_| lay_out(text, pretty))
             .map_err(|error| error.to_string())
     };
     Some(match operation {
@@ -66,12 +66,54 @@ pub fn convert(operation: &str, text: &str) -> Option<Result<String, String>> {
         }
         "url_encode" => Ok(url_encode(text)),
         "url_decode" => decode(url_decode(text), "URL encoding"),
-        "json_format" => json(serde_json::to_string_pretty),
-        "json_minify" => json(serde_json::to_string),
+        "json_format" => json(true),
+        "json_minify" => json(false),
         "sha256" => Ok(hex(&Sha256::digest(text))),
         "sha512" => Ok(hex(&Sha512::digest(text))),
         _ => return None,
     })
+}
+
+/// Only moves the space between the parts of valid JSON. Reading the values and
+/// writing them again would round long numbers and drop repeated keys.
+fn lay_out(json: &str, pretty: bool) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut depth = 0;
+    let line = |out: &mut String, depth: usize| {
+        if pretty {
+            out.push('\n');
+            out.push_str(&"  ".repeat(depth));
+        }
+    };
+    let (mut quoted, mut escaped) = (false, false);
+    for c in json.chars() {
+        if quoted {
+            out.push(c);
+            quoted = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        if matches!(c, '}' | ']') {
+            depth -= 1;
+            if !out.ends_with(['{', '[']) {
+                line(&mut out, depth);
+            }
+        } else if out.ends_with(['{', '[']) {
+            line(&mut out, depth);
+        }
+        out.push(c);
+        match c {
+            '"' => quoted = true,
+            '{' | '[' => depth += 1,
+            ',' => line(&mut out, depth),
+            ':' if pretty => out.push(' '),
+            _ => {}
+        }
+    }
+    out
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -213,6 +255,33 @@ mod tests {
             done("json_minify", "{ \"b\": 1, \"a\": [1, 2] }"),
             r#"{"b":1,"a":[1,2]}"#
         );
+    }
+
+    #[test]
+    fn json_keeps_every_value() {
+        let text = r#"{"id": 123456789012345678901234567890, "p": 1.10,
+            "s": "a: {1, 2} \\\" ", "p": [], "o": { }, "l": [true, {"x": null}]}"#;
+        assert_eq!(
+            done("json_minify", text),
+            r#"{"id":123456789012345678901234567890,"p":1.10,"s":"a: {1, 2} \\\" ","p":[],"o":{},"l":[true,{"x":null}]}"#
+        );
+        assert_eq!(
+            done("json_format", text),
+            r#"{
+  "id": 123456789012345678901234567890,
+  "p": 1.10,
+  "s": "a: {1, 2} \\\" ",
+  "p": [],
+  "o": {},
+  "l": [
+    true,
+    {
+      "x": null
+    }
+  ]
+}"#
+        );
+        assert_eq!(done("json_format", " 7 "), "7");
     }
 
     #[test]
