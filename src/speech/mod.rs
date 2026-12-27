@@ -16,6 +16,9 @@ pub fn plain(text: &str) -> String {
 
 /// Real measurements, for the record. They need the network and take a while.
 #[cfg(test)]
+pub use measurements::silent_room;
+
+#[cfg(test)]
 mod measurements {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -24,6 +27,8 @@ mod measurements {
     use himeko_store::Store;
 
     use super::audio::Pcm;
+    use super::provider::{Error, Piece};
+    use super::rooms::Room;
     use super::session::{Future_, Health, Output, Playing, Said, Session, Voice};
     use crate::app::{App, Snapshot};
     use crate::config::Config;
@@ -46,6 +51,29 @@ mod measurements {
         fn play(&self, pcm: Pcm) -> Future_<'_, Result<Box<dyn Playing>, String>> {
             let end = tokio::time::Instant::now() + Duration::from_secs_f64(pcm.seconds() / 10.0);
             Box::pin(async move { Ok(Box::new(Sound(end)) as Box<dyn Playing>) })
+        }
+    }
+
+    struct Mute;
+
+    impl Voice for Mute {
+        fn speak<'a>(&'a self, _: &'a Piece) -> Future_<'a, Result<Pcm, Error>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    pub fn silent_room(channel: u64) -> Room {
+        Room {
+            session: Session::start(
+                Arc::new(Mute),
+                Arc::new(Silent),
+                Arc::new(Health::default()),
+            ),
+            owner: 1,
+            channel,
+            text: 2,
+            deserted: None,
+            lost: false,
         }
     }
 

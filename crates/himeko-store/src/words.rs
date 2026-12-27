@@ -115,22 +115,22 @@ impl Store {
     }
 
     /// Where Himeko is in a server, until `forget_place`.
-    pub async fn keep_place(&self, server: u64, place: Place) -> Result<()> {
+    pub async fn keep_place(&self, server: u64, account: u8, place: Place) -> Result<()> {
         self.write(move |tx| {
             tx.execute(
-                "INSERT OR REPLACE INTO room VALUES (?1, ?2, ?3, ?4)",
-                params![server, place.channel, place.owner, place.text],
+                "INSERT OR REPLACE INTO seat VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![server, account, place.channel, place.owner, place.text],
             )?;
             Ok(())
         })
         .await
     }
 
-    pub async fn place(&self, server: u64) -> Result<Option<Place>> {
+    pub async fn place(&self, server: u64, account: u8) -> Result<Option<Place>> {
         self.call(move |connection| {
             let found = connection.query_row(
-                "SELECT channel, owner, text FROM room WHERE server = ?1",
-                [server],
+                "SELECT channel, owner, text FROM seat WHERE server = ?1 AND account = ?2",
+                params![server, account],
                 |row| {
                     Ok(Place {
                         channel: row.get(0)?,
@@ -144,9 +144,12 @@ impl Store {
         .await
     }
 
-    pub async fn forget_place(&self, server: u64) -> Result<()> {
+    pub async fn forget_place(&self, server: u64, account: u8) -> Result<()> {
         self.write(move |tx| {
-            tx.execute("DELETE FROM room WHERE server = ?1", [server])?;
+            tx.execute(
+                "DELETE FROM seat WHERE server = ?1 AND account = ?2",
+                params![server, account],
+            )?;
             Ok(())
         })
         .await
@@ -243,20 +246,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_place_is_kept_for_one_server() {
+    async fn a_place_is_kept_for_one_account_in_one_server() {
         let store = Store::in_memory().await.unwrap();
         let place = |channel| Place {
             channel,
             owner: 5,
             text: 6,
         };
-        store.keep_place(1, place(10)).await.unwrap();
-        store.keep_place(1, place(11)).await.unwrap();
-        store.keep_place(2, place(20)).await.unwrap();
-        store.forget_place(2).await.unwrap();
-        assert_eq!(store.place(1).await.unwrap(), Some(place(11)));
-        assert_eq!(store.place(2).await.unwrap(), None);
+        store.keep_place(1, 0, place(10)).await.unwrap();
+        store.keep_place(1, 0, place(11)).await.unwrap();
+        store.keep_place(1, 3, place(12)).await.unwrap();
+        store.keep_place(2, 0, place(20)).await.unwrap();
+        store.forget_place(2, 0).await.unwrap();
+        assert_eq!(store.place(1, 0).await.unwrap(), Some(place(11)));
+        assert_eq!(store.place(1, 3).await.unwrap(), Some(place(12)));
+        assert_eq!(store.place(2, 0).await.unwrap(), None);
+        store.forget_place(1, 3).await.unwrap();
+        assert_eq!(store.place(1, 0).await.unwrap(), Some(place(11)));
         store.forget_server(1).await.unwrap();
-        assert_eq!(store.place(1).await.unwrap(), None);
+        assert_eq!(store.place(1, 0).await.unwrap(), None);
     }
 }

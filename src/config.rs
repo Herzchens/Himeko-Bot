@@ -59,6 +59,32 @@ pub struct Config {
 pub struct Bot {
     pub token: Secret,
     pub owner_id: u64,
+    /// Tokens of further bots that only read aloud, each in another voice
+    /// channel. An empty one keeps the numbers of those behind it.
+    #[serde(default)]
+    pub instances: Vec<Secret>,
+}
+
+impl Bot {
+    /// Number and token of the further bots. Number 0 is the main one.
+    pub fn helpers(&self) -> impl Iterator<Item = (u8, &Secret)> {
+        (1_u8..)
+            .zip(&self.instances)
+            .filter(|(_, token)| !token.is_empty())
+    }
+}
+
+/// Bots besides the main one.
+pub const MOST_INSTANCES: usize = 9;
+
+/// The part of a token that says whose it is.
+fn account(token: &Secret) -> &str {
+    token.expose().split('.').next().unwrap_or_default()
+}
+
+fn is_token(token: &Secret) -> bool {
+    let token = token.expose();
+    token.split('.').count() == 3 && !token.contains(char::is_whitespace)
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -429,6 +455,7 @@ impl Config {
     /// Everything that must never be shown or sent.
     pub fn secrets(&self) -> Vec<&str> {
         let mut secrets = vec![self.bot.token.expose(), self.logging.webhook_url.expose()];
+        secrets.extend(self.bot.instances.iter().map(Secret::expose));
         for provider in self.intelligence.providers.values() {
             secrets.extend([provider.api_key.expose(), provider.account_id.as_str()]);
         }
@@ -437,7 +464,6 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), Error> {
-        let token = self.bot.token.expose();
         let rule = |fine: bool, why: &'static str| {
             if fine {
                 Ok(())
@@ -446,8 +472,23 @@ impl Config {
             }
         };
         rule(
-            token.split('.').count() == 3 && !token.contains(char::is_whitespace),
+            is_token(&self.bot.token),
             "bot.token is not a Discord bot token",
+        )?;
+        rule(
+            self.bot.instances.len() <= MOST_INSTANCES,
+            "bot.instances has more than 9 tokens",
+        )?;
+        rule(
+            self.bot.helpers().all(|(_, token)| is_token(token)),
+            "bot.instances has something that is not a Discord bot token",
+        )?;
+        let mut accounts = BTreeSet::from([account(&self.bot.token)]);
+        rule(
+            self.bot
+                .helpers()
+                .all(|(_, token)| accounts.insert(account(token))),
+            "bot.instances names the same bot twice; every instance needs its own",
         )?;
         rule(self.bot.owner_id != 0, "bot.owner_id is missing")?;
         rule(
@@ -553,6 +594,26 @@ mod tests {
         assert_eq!(providers.len(), 5);
         assert!(providers.values().all(|provider| provider.enabled));
         assert!(!format!("{providers:?}").contains("\"k\""));
+    }
+
+    #[test]
+    fn every_instance_is_another_bot() {
+        let parse = |tokens: &str| {
+            let file = format!("bot: {{token: a.b.c, owner_id: 1, instances: [{tokens}]}}\n");
+            Config::parse(&file)
+        };
+        let config = parse("d.e.f, '', g.h.i").unwrap();
+        let numbers: Vec<u8> = config.bot.helpers().map(|(number, _)| number).collect();
+        assert_eq!(numbers, [1, 3]);
+        assert!(config.secrets().contains(&"g.h.i"));
+        assert!(!config.secrets().contains(&""));
+
+        for wrong in ["nonsense", "a.x.y", "d.e.f, d.x.y"] {
+            assert!(parse(wrong).is_err(), "{wrong}");
+        }
+        let nine: Vec<String> = (0..9).map(|n| format!("n{n}.b.c")).collect();
+        assert!(parse(&nine.join(", ")).is_ok());
+        assert!(parse(&format!("{}, z.b.c", nine.join(", "))).is_err());
     }
 
     #[test]

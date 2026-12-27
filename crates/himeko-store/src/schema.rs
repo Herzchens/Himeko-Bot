@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::{Error, Result};
 
 /// Only ever appended to: a released step is never edited.
-pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
 
 /// Server 0 stands for the bot owner's own, global scope.
 const V1: &str = "
@@ -165,6 +165,20 @@ CREATE TABLE room (
 const V5: &str = "
 ALTER TABLE activity ADD COLUMN locale TEXT;
 CREATE INDEX activity_message ON activity (message) WHERE open = 1;
+";
+
+/// Several bot accounts can each be in another voice channel of a server.
+const V6: &str = "
+CREATE TABLE seat (
+    server INTEGER NOT NULL,
+    account INTEGER NOT NULL,
+    channel INTEGER NOT NULL,
+    owner INTEGER NOT NULL,
+    text INTEGER NOT NULL,
+    PRIMARY KEY (server, account)
+) STRICT, WITHOUT ROWID;
+INSERT INTO seat SELECT server, 0, channel, owner, text FROM room;
+DROP TABLE room;
 ";
 
 /// Questions and answers, kept for a while to see what goes wrong.

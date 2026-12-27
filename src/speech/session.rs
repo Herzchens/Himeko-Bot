@@ -54,6 +54,7 @@ pub const fn order_at(milliseconds: u64) -> u64 {
     milliseconds.saturating_sub(EPOCH) << 22
 }
 
+#[derive(Clone)]
 pub struct Said {
     /// Discord's ID of the message, which grows with time. Events are handled
     /// side by side, so messages may arrive here in another order.

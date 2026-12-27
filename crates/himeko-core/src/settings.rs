@@ -176,8 +176,37 @@ pub struct SpeechSettings {
     /// Says that somebody used a command instead of skipping it silently.
     pub announce_commands: bool,
     pub rejoin: bool,
-    /// Stays in a voice channel without anybody in it.
+    /// Stays in every voice channel without anybody in it. Older settings have
+    /// this; `/247` names single channels instead.
     pub always: bool,
+    /// Voice channels in which she stays without anybody there.
+    pub stay: BTreeSet<u64>,
+}
+
+impl SpeechSettings {
+    pub fn stays(&self, channel: u64) -> bool {
+        self.always || self.stay.contains(&channel)
+    }
+
+    /// `occupied` are the channels she is in now: they keep what was set for
+    /// the whole server.
+    pub fn set_stay(&mut self, channel: u64, stays: bool, occupied: &[u64]) {
+        if std::mem::take(&mut self.always) {
+            self.stay.extend(occupied);
+        }
+        if stays {
+            self.stay.insert(channel);
+        } else {
+            self.stay.remove(&channel);
+        }
+    }
+
+    /// She was dragged elsewhere and stays there instead.
+    pub fn move_stay(&mut self, from: u64, to: u64) {
+        if self.stay.remove(&from) {
+            self.stay.insert(to);
+        }
+    }
 }
 
 impl Default for SpeechSettings {
@@ -192,6 +221,7 @@ impl Default for SpeechSettings {
             announce_commands: false,
             rejoin: true,
             always: false,
+            stay: BTreeSet::new(),
         }
     }
 }
@@ -250,6 +280,7 @@ pub enum Setting {
     Rules,
     Suggestions,
     Linked,
+    Stay,
     Conversation,
     Guide,
 }
@@ -281,7 +312,10 @@ impl ServerSettings {
         if self.speech.max_chars > 10_000 {
             return Err(Invalid::Range("speech.max_chars"));
         }
-        if self.speech.linked_channels.len() > 50 || self.conversation.channels.len() > 50 {
+        if self.speech.linked_channels.len() > 50
+            || self.speech.stay.len() > 50
+            || self.conversation.channels.len() > 50
+        {
             return Err(Invalid::Range("channels"));
         }
         if long(&self.conversation.instructions, MAX_INSTRUCTIONS) {
@@ -330,6 +364,7 @@ impl ServerSettings {
         }
         for (setting, channels) in [
             (Setting::Linked, &mut self.speech.linked_channels),
+            (Setting::Stay, &mut self.speech.stay),
             (Setting::Conversation, &mut self.conversation.channels),
         ] {
             lost.extend(
@@ -409,6 +444,25 @@ pub struct UserSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staying_is_set_for_single_voice_channels() {
+        let mut speech = SpeechSettings::default();
+        speech.set_stay(1, true, &[1, 2]);
+        assert!(speech.stays(1) && !speech.stays(2));
+        speech.move_stay(1, 3);
+        speech.move_stay(2, 4);
+        assert!(!speech.stays(1) && speech.stays(3) && !speech.stays(4));
+
+        // What was set for the whole server lives on where she is.
+        let mut old = SpeechSettings {
+            always: true,
+            ..SpeechSettings::default()
+        };
+        assert!(old.stays(9));
+        old.set_stay(1, false, &[1, 2]);
+        assert!(!old.stays(1) && old.stays(2) && !old.stays(9));
+    }
 
     #[test]
     fn speeds_are_exact() {

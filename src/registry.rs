@@ -246,7 +246,7 @@ pub async fn allowed(spec: &Spec, call: &Call) -> Result<(), Failure> {
         && call
             .actor
             .server
-            .is_some_and(|server| call.app.speech.room(server).is_some());
+            .is_some_and(|server| call.app.speech.is_in(server.into()));
     let closed = matches!(decision, Decision::NotWhitelisted(_));
     if !decision.is_allowed() && !(stops && closed) {
         let owner = call.app.config.get().bot.owner_id;

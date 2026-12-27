@@ -24,6 +24,7 @@ use crate::call::{Answer, Arg, Args, Call, Failure, Reply};
 use crate::commands::reception::greet;
 use crate::confirm::{Pending, Refused};
 use crate::registry::{self, Spec};
+use crate::speech::rooms::{Seat, Speech};
 
 /// Discord waits three seconds for a first sign.
 const PATIENCE: Duration = Duration::from_millis(1500);
@@ -37,6 +38,7 @@ struct Handler {
 #[async_trait]
 impl EventHandler for Handler {
     async fn ready(&self, context: Context, ready: Ready) {
+        self.app.speech.attend(0, context.clone());
         if !self.working.swap(true, Ordering::Relaxed) {
             tokio::spawn(boards::watch(Arc::clone(&self.app), context.clone()));
             crate::bulletin::start(&self.app, context.clone());
@@ -134,20 +136,21 @@ impl EventHandler for Handler {
 
     async fn guild_create(&self, context: Context, guild: Guild, _: Option<bool>) {
         let speech = &self.app.speech;
-        speech.come_back(&self.app, &context, guild.id).await;
+        speech.attend(0, context);
+        let (server, account) = (guild.id, 0);
+        speech.come_back(&self.app, Seat { server, account }).await;
     }
 
     async fn voice_state_update(&self, context: Context, _: Option<VoiceState>, new: VoiceState) {
         let me = context.cache.current_user().id;
         if let Some(server) = new.guild_id.filter(|_| new.user_id == me) {
-            self.app
-                .speech
-                .moved(&self.app, &context, server, new.channel_id)
+            let (speech, account) = (&self.app.speech, 0);
+            speech
+                .moved(&self.app, Seat { server, account }, new.channel_id)
                 .await;
         }
         if let Some(server) = new.guild_id {
-            let speech = &self.app.speech;
-            speech.look_around(&self.app, &context, server).await;
+            Speech::look_around(&self.app, server);
         }
     }
 
@@ -160,6 +163,47 @@ impl EventHandler for Handler {
         };
         if let Err(error) = result {
             tracing::warn!(%error, "cannot answer an interaction");
+        }
+    }
+}
+
+/// A further bot account, which only sits in voice channels.
+struct Helper {
+    app: Arc<App>,
+    account: u8,
+}
+
+#[serenity::async_trait]
+impl EventHandler for Helper {
+    async fn ready(&self, context: Context, ready: Ready) {
+        self.app.speech.attend(self.account, context);
+        // View channels, connect and speak.
+        let invitation = format!(
+            "https://discord.com/oauth2/authorize?client_id={}&scope=bot&permissions=3146752",
+            ready.application.id
+        );
+        tracing::info!(
+            instance = self.account,
+            guilds = ready.guilds.len(),
+            invitation,
+            "instance connected"
+        );
+    }
+
+    async fn guild_create(&self, context: Context, guild: Guild, _: Option<bool>) {
+        let (speech, server, account) = (&self.app.speech, guild.id, self.account);
+        speech.attend(account, context);
+        speech.come_back(&self.app, Seat { server, account }).await;
+    }
+
+    async fn voice_state_update(&self, context: Context, _: Option<VoiceState>, new: VoiceState) {
+        let me = context.cache.current_user().id;
+        if let Some(server) = new.guild_id.filter(|_| new.user_id == me) {
+            let account = self.account;
+            let speech = &self.app.speech;
+            speech
+                .moved(&self.app, Seat { server, account }, new.channel_id)
+                .await;
         }
     }
 }
@@ -872,41 +916,77 @@ pub fn edit(reply: Reply) -> EditInteractionResponse {
 
 /// Runs until the process is asked to stop or the connection fails for good.
 pub async fn run(app: Arc<App>) -> serenity::Result<()> {
-    let http = Http::new(app.config.get().bot.token.expose());
-    run_with(app, http).await
+    run_with(app, Http::new).await
+}
+
+fn cache_settings() -> serenity::cache::Settings {
+    let mut cache = serenity::cache::Settings::default();
+    cache.max_messages = 0;
+    cache
 }
 
 /// The same with another way to reach Discord, for tests.
-pub async fn run_with(app: Arc<App>, http: Http) -> serenity::Result<()> {
-    let mut cache = serenity::cache::Settings::default();
-    cache.max_messages = 0;
+pub async fn run_with(app: Arc<App>, http: impl Fn(&str) -> Http) -> serenity::Result<()> {
+    let config = app.config.get();
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_MEMBERS
         | GatewayIntents::GUILD_VOICE_STATES
         | GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::DIRECT_MESSAGES
         | GatewayIntents::MESSAGE_CONTENT;
-    let songbird = songbird::Songbird::serenity();
-    let mut client = ClientBuilder::new_with_http(http, intents)
-        .cache_settings(cache)
+    let mut client = ClientBuilder::new_with_http(http(config.bot.token.expose()), intents)
+        .cache_settings(cache_settings())
         .event_handler(Handler {
             app: Arc::clone(&app),
             working: AtomicBool::new(false),
         })
-        .register_songbird_with(Arc::clone(&songbird))
+        .register_songbird()
         .await?;
     let shards = Arc::clone(&client.shard_manager);
     let _ = app.shards.set(Arc::clone(&shards));
     let _ = app.cache.set(Arc::clone(&client.cache));
+    let mut helpers = Vec::new();
+    for (account, token) in config.bot.helpers() {
+        let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
+        let helper = ClientBuilder::new_with_http(http(token.expose()), intents)
+            .cache_settings(cache_settings())
+            .event_handler(Helper {
+                app: Arc::clone(&app),
+                account,
+            })
+            .register_songbird()
+            .await;
+        // One that fails does not keep the others from working.
+        match helper {
+            Ok(mut helper) => {
+                helpers.push(Arc::clone(&helper.shard_manager));
+                tokio::spawn(async move {
+                    if let Err(error) = helper.start_autosharded().await {
+                        tracing::error!(instance = account, %error, "an instance stopped");
+                    }
+                });
+            }
+            Err(error) => tracing::error!(instance = account, %error, "cannot start an instance"),
+        }
+    }
     tokio::spawn(async move {
         stop_requested().await;
         tracing::info!("stopping");
         shards.shutdown_all().await;
     });
     let result = client.start_autosharded().await;
-    for (server, room) in app.speech.rooms() {
+    // First the connections: an instance that still listened would take this
+    // for being sent away and forget where to return to.
+    for helper in helpers {
+        helper.shutdown_all().await;
+    }
+    for (seat, room) in app.speech.rooms() {
         room.session.close();
-        let _ = songbird.remove(GuildId::new(server)).await;
+        if let Some(context) = app.speech.context(seat.account)
+            && let Some(songbird) = songbird::get(&context).await
+        {
+            let _ = songbird.remove(seat.server).await;
+        }
     }
     result
 }

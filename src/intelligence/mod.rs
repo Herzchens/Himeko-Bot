@@ -738,7 +738,7 @@ impl Intelligence {
         if addressed
             && wants_silence(&folded)
             && let Some(server) = message.guild_id
-            && app.speech.room(server.get()).is_some()
+            && app.speech.is_in(server)
             && let Some(hush) = registry::find("shutup")
         {
             let call = Call {

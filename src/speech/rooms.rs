@@ -1,6 +1,10 @@
 //! The voice channels Himeko is in, and which messages are read there.
+//!
+//! A bot account can be in one voice channel of a server. Further accounts
+//! take further channels; only the main one, number 0, gets messages and
+//! commands, so what is asked about people and channels always goes to it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -40,6 +44,94 @@ pub const REQUEST: Request<'static> = Request {
     level: Level::Everyone,
 };
 
+/// One bot account in one server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Seat {
+    pub server: GuildId,
+    pub account: u8,
+}
+
+/// The account for which there is work in a server.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// This one is in the channel already.
+    Here(u8),
+    /// This one is free.
+    Free(u8),
+    /// This one is elsewhere but may be called away.
+    Away(u8),
+    /// Somebody is being answered right now; ask again soon.
+    Wait,
+    /// All are with others, in these channels.
+    Busy(Vec<u64>),
+    /// No account is connected.
+    Nobody,
+}
+
+/// What an account of a server is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    Free,
+    /// On its way to a channel.
+    Coming(u64),
+    In {
+        channel: u64,
+        /// Whether whoever asks may call it away.
+        movable: bool,
+    },
+}
+
+/// Which account goes to a channel: the one there, else the first free one,
+/// else the first that may be called away.
+pub fn choose(accounts: &[(u8, Standing)], channel: u64) -> Choice {
+    let first = |wanted: &dyn Fn(Standing) -> bool| {
+        let found = accounts.iter().find(|(_, standing)| wanted(*standing));
+        found.map(|(account, _)| *account)
+    };
+    if let Some(account) =
+        first(&|standing| matches!(standing, Standing::In { channel: at, .. } if at == channel))
+    {
+        return Choice::Here(account);
+    }
+    if first(&|standing| standing == Standing::Coming(channel)).is_some() {
+        return Choice::Wait;
+    }
+    if let Some(account) = first(&|standing| standing == Standing::Free) {
+        return Choice::Free(account);
+    }
+    if let Some(account) = first(&|standing| matches!(standing, Standing::In { movable: true, .. }))
+    {
+        return Choice::Away(account);
+    }
+    if first(&|standing| matches!(standing, Standing::Coming(_))).is_some() {
+        return Choice::Wait;
+    }
+    if accounts.is_empty() {
+        return Choice::Nobody;
+    }
+    Choice::Busy(
+        accounts
+            .iter()
+            .filter_map(|(_, standing)| match standing {
+                Standing::In { channel, .. } => Some(*channel),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// Keeps an account for whoever chose it, until it has arrived or failed.
+pub struct Reserved<'a> {
+    speech: &'a Speech,
+    pub seat: Seat,
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        lock(&self.speech.coming).remove(&self.seat);
+    }
+}
+
 #[derive(Clone)]
 pub struct Room {
     pub session: Arc<Session>,
@@ -49,7 +141,7 @@ pub struct Room {
     /// Where it was called from; news about the session go there.
     pub text: u64,
     /// Since when nobody is there.
-    deserted: Option<Instant>,
+    pub(super) deserted: Option<Instant>,
     /// The connection broke and she is trying to return.
     pub lost: bool,
 }
@@ -58,12 +150,16 @@ pub struct Speech {
     pub synthesizer: Arc<Synthesizer>,
     pub health: Arc<Health>,
     router: Arc<Router>,
-    rooms: Mutex<HashMap<u64, Room>>,
+    /// The connection of every account that has been ready.
+    accounts: Mutex<BTreeMap<u8, Context>>,
+    rooms: Mutex<BTreeMap<Seat, Room>>,
+    /// Accounts that were chosen, and for which channel.
+    coming: Mutex<HashMap<Seat, u64>>,
     /// Where Discord showed her while there was no room yet: somebody may drag
     /// her elsewhere before she has arrived. Only used while `rooms` is locked.
-    arriving: Mutex<HashMap<u64, u64>>,
-    /// Joining and leaving one server happen one after another.
-    moving: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+    arriving: Mutex<HashMap<Seat, u64>>,
+    /// One account joins and leaves one server one after another.
+    moving: Mutex<HashMap<Seat, Arc<tokio::sync::Mutex<()>>>>,
     watches: Mutex<HashMap<(u64, u64), Watch>>,
     sanctions: Mutex<HashMap<u64, Record>>,
     prefixes: Mutex<HashMap<u64, BTreeSet<String>>>,
@@ -196,7 +292,7 @@ pub fn learn(learner: &mut prefix::Learner, server: u64, message: &Message) -> O
 struct ConnectionWatch {
     app: Weak<App>,
     context: Context,
-    server: GuildId,
+    seat: Seat,
     session: Weak<Session>,
 }
 
@@ -216,23 +312,24 @@ impl EventHandler for ConnectionWatch {
             data.reason,
             None | Some(DisconnectReason::Requested | DisconnectReason::AttemptDiscarded)
         );
-        tracing::info!(server = %self.server, reason = ?data.reason, "voice connection closed");
+        let Seat { server, account } = self.seat;
+        tracing::info!(%server, account, reason = ?data.reason, "voice connection closed");
         if removed {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            own_channel(&self.context, self.server)?;
+            own_channel(&self.context, server)?;
         }
         if let (false, Some(app), Some(session)) =
             (expected, self.app.upgrade(), self.session.upgrade())
         {
-            tracing::warn!(server = %self.server, reason = ?data.reason, "voice connection lost");
-            app.speech.set_lost(self.server.get(), &session, true);
-            tokio::spawn(rejoin(app, self.context.clone(), self.server, session));
+            tracing::warn!(%server, account, reason = ?data.reason, "voice connection lost");
+            app.speech.set_lost(self.seat, &session, true);
+            tokio::spawn(rejoin(app, self.context.clone(), self.seat, session));
         }
         None
     }
 }
 
-/// Where Discord says that Himeko is.
+/// Where Discord says that the account of this connection is.
 pub fn own_channel(context: &Context, server: GuildId) -> Option<ChannelId> {
     let me = context.cache.current_user().id;
     let guild = context.cache.guild(server)?;
@@ -253,18 +350,22 @@ async fn gone(context: &Context, server: GuildId) {
 /// Seconds before each attempt.
 const BACKOFF: [u64; 5] = [1, 3, 10, 30, 60];
 
-async fn rejoin(app: Arc<App>, context: Context, server: GuildId, session: Arc<Session>) {
-    let (wanted, always) = match app.server(server.get()).await {
-        Ok(settings) => (
-            settings.speech.rejoin || settings.speech.always,
-            settings.speech.always,
-        ),
-        Err(_) => (false, false),
-    };
+async fn rejoin(app: Arc<App>, context: Context, seat: Seat, session: Arc<Session>) {
+    let server = seat.server;
     let still = |app: &App| {
         app.speech
-            .room(server.get())
+            .room(seat)
             .filter(|room| Arc::ptr_eq(&room.session, &session))
+    };
+    let Some(channel) = still(&app).map(|room| room.channel) else {
+        return;
+    };
+    let (wanted, always) = match app.server(server.get()).await {
+        Ok(settings) => {
+            let stays = settings.speech.stays(channel);
+            (settings.speech.rejoin || stays, stays)
+        }
+        Err(_) => (false, false),
     };
     // Whoever wants her to stay does not want her to give up either.
     let later = std::iter::repeat(300).take_while(|_| always);
@@ -273,7 +374,7 @@ async fn rejoin(app: Arc<App>, context: Context, server: GuildId, session: Arc<S
             break;
         }
         tokio::time::sleep(Duration::from_secs(wait)).await;
-        let _moving = app.speech.moving(server.get()).lock_owned().await;
+        let _moving = app.speech.moving(seat).lock_owned().await;
         let (Some(room), Some(songbird)) = (still(&app), songbird::get(&context).await) else {
             return;
         };
@@ -281,7 +382,7 @@ async fn rejoin(app: Arc<App>, context: Context, server: GuildId, session: Arc<S
         match tokio::time::timeout(JOINING, joining).await {
             Ok(Ok(_)) => {
                 tracing::info!(%server, "voice connection restored");
-                app.speech.set_lost(server.get(), &session, false);
+                app.speech.set_lost(seat, &session, false);
                 return;
             }
             Err(_) => tracing::warn!(%server, "the voice server does not answer yet"),
@@ -292,16 +393,18 @@ async fn rejoin(app: Arc<App>, context: Context, server: GuildId, session: Arc<S
         // Three attempts failed: this takes longer.
         if wait == 10 {
             let locale = language(&app, server).await;
-            tell(&context, room.text, &lost(locale, room.channel)).await;
+            app.speech
+                .tell(room.text, &lost(locale, room.channel))
+                .await;
         }
     }
     if let Some(room) = still(&app) {
-        app.speech.leave(&app, &context, server).await;
+        app.speech.leave(&app, seat).await;
         let text = language(&app, server).await.pick(
             "Mình bị mất kết nối thoại và không vào lại được. Gọi mình lại bằng `/join` nhé.",
             "I lost the voice connection and could not return. Call me again with `/join`.",
         );
-        tell(&context, room.text, text).await;
+        app.speech.tell(room.text, text).await;
     }
 }
 
@@ -355,8 +458,8 @@ const JOINING: Duration = Duration::from_secs(20);
 const DESERTED: Duration = Duration::from_secs(60);
 
 /// Whether she returns to a voice channel after a restart.
-fn returns(speech: &SpeechSettings, enabled: bool, people: usize) -> bool {
-    enabled && (speech.always || speech.rejoin && people > 0)
+fn returns(speech: &SpeechSettings, channel: u64, enabled: bool, people: usize) -> bool {
+    enabled && (speech.stays(channel) || speech.rejoin && people > 0)
 }
 
 /// Why Himeko did not get into a channel.
@@ -379,7 +482,6 @@ pub enum Unheard {
     /// It would take too many requests.
     TooMixed,
     Full,
-    NoRoom,
 }
 
 impl Unheard {
@@ -405,19 +507,13 @@ impl Unheard {
             Self::Full => locale
                 .pick("Hàng đợi đang đầy.", "The queue is full.")
                 .to_owned(),
-            Self::NoRoom => locale
-                .pick(
-                    "Mình chưa ở kênh thoại nào. Dùng `/join` nhé.",
-                    "I am not in a voice channel. Use `/join`.",
-                )
-                .to_owned(),
         }
     }
 }
 
 /// Something to be said by somebody.
 pub struct Request_<'a> {
-    pub server: Option<u64>,
+    pub server: GuildId,
     pub user: u64,
     pub name: &'a str,
     pub order: u64,
@@ -439,7 +535,9 @@ impl Speech {
             synthesizer: Arc::new(synthesizer),
             health: Arc::default(),
             router: Arc::default(),
+            accounts: Mutex::default(),
             rooms: Mutex::default(),
+            coming: Mutex::default(),
             arriving: Mutex::default(),
             moving: Mutex::default(),
             watches: Mutex::default(),
@@ -449,54 +547,167 @@ impl Speech {
         }
     }
 
-    pub fn room(&self, server: u64) -> Option<Room> {
-        lock(&self.rooms).get(&server).cloned()
+    /// A connection that is ready. The latest one of an account counts.
+    pub fn attend(&self, account: u8, context: Context) {
+        lock(&self.accounts).insert(account, context);
     }
 
-    pub fn rooms(&self) -> Vec<(u64, Room)> {
-        lock(&self.rooms)
+    pub fn context(&self, account: u8) -> Option<Context> {
+        lock(&self.accounts).get(&account).cloned()
+    }
+
+    /// The accounts that are connected and in a server.
+    pub fn members(&self, server: GuildId) -> Vec<(u8, UserId)> {
+        lock(&self.accounts)
             .iter()
-            .map(|(server, room)| (*server, room.clone()))
+            .filter(|(_, context)| context.cache.guild(server).is_some())
+            .map(|(account, context)| (*account, context.cache.current_user().id))
             .collect()
     }
 
-    fn set_lost(&self, server: u64, session: &Arc<Session>, lost: bool) {
-        if let Some(room) = lock(&self.rooms).get_mut(&server)
+    async fn tell(&self, channel: u64, text: &str) {
+        if let Some(context) = self.context(0) {
+            tell(&context, channel, text).await;
+        }
+    }
+
+    pub fn room(&self, seat: Seat) -> Option<Room> {
+        lock(&self.rooms).get(&seat).cloned()
+    }
+
+    pub fn rooms(&self) -> Vec<(Seat, Room)> {
+        lock(&self.rooms)
+            .iter()
+            .map(|(seat, room)| (*seat, room.clone()))
+            .collect()
+    }
+
+    pub fn rooms_in(&self, server: GuildId) -> Vec<Room> {
+        self.seats(server)
+            .into_iter()
+            .map(|(_, room)| room)
+            .collect()
+    }
+
+    pub fn seats(&self, server: GuildId) -> Vec<(Seat, Room)> {
+        let mut rooms = self.rooms();
+        rooms.retain(|(seat, _)| seat.server == server);
+        rooms
+    }
+
+    pub fn is_in(&self, server: GuildId) -> bool {
+        lock(&self.rooms).keys().any(|seat| seat.server == server)
+    }
+
+    /// The room somebody means: where they sit, else the only one, else the
+    /// only one they called Himeko into.
+    pub fn meant(&self, server: GuildId, sits: Option<u64>, user: u64) -> Option<(Seat, Room)> {
+        let mut rooms = self.seats(server);
+        if let Some(at) = rooms
+            .iter()
+            .position(|(_, room)| sits == Some(room.channel))
+        {
+            return Some(rooms.swap_remove(at));
+        }
+        if rooms.len() > 1 {
+            rooms.retain(|(_, room)| room.owner == user);
+        }
+        if rooms.len() == 1 { rooms.pop() } else { None }
+    }
+
+    fn set_lost(&self, seat: Seat, session: &Arc<Session>, lost: bool) {
+        if let Some(room) = lock(&self.rooms).get_mut(&seat)
             && Arc::ptr_eq(&room.session, session)
         {
             room.lost = lost;
         }
     }
 
-    pub fn moving(&self, server: u64) -> Arc<tokio::sync::Mutex<()>> {
-        Arc::clone(lock(&self.moving).entry(server).or_default())
+    pub fn moving(&self, seat: Seat) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(lock(&self.moving).entry(seat).or_default())
+    }
+
+    /// Chooses an account for a channel and keeps it. `movable` tells whether
+    /// whoever asks may call her away from a room, `able` whether an account
+    /// may enter the channel. If none may, one tries it anyway, so that Discord
+    /// has the last word.
+    pub fn reserve(
+        &self,
+        server: GuildId,
+        channel: u64,
+        without: &[u8],
+        movable: impl Fn(&Room) -> bool,
+        able: impl Fn(UserId) -> bool,
+    ) -> (Choice, Option<Reserved<'_>>) {
+        let members = self.members(server);
+        let mut coming = lock(&self.coming);
+        let rooms = lock(&self.rooms);
+        let standing = |account: u8| {
+            let seat = Seat { server, account };
+            if let Some(room) = rooms.get(&seat) {
+                return Standing::In {
+                    channel: room.channel,
+                    movable: movable(room) && !coming.contains_key(&seat),
+                };
+            }
+            coming
+                .get(&seat)
+                .map_or(Standing::Free, |channel| Standing::Coming(*channel))
+        };
+        let all: Vec<(u8, Standing, bool)> = members
+            .into_iter()
+            .filter(|(account, _)| !without.contains(account))
+            .map(|(account, user)| (account, standing(account), able(user)))
+            .collect();
+        let list = |only_able: bool| -> Vec<(u8, Standing)> {
+            all.iter()
+                .filter(|(_, standing, able)| *able || !only_able || *standing != Standing::Free)
+                .map(|(account, standing, _)| (*account, *standing))
+                .collect()
+        };
+        let mut choice = choose(&list(true), channel);
+        if matches!(choice, Choice::Busy(_) | Choice::Nobody) {
+            choice = choose(&list(false), channel);
+        }
+        let reserved = match choice {
+            Choice::Free(account) | Choice::Away(account) => {
+                let seat = Seat { server, account };
+                coming.insert(seat, channel);
+                Some(Reserved { speech: self, seat })
+            }
+            _ => None,
+        };
+        (choice, reserved)
     }
 
     /// Joins or moves, and returns where she really is. A new session starts
-    /// with an empty queue. Callers hold the server's `moving` lock.
+    /// with an empty queue. Callers hold the seat's `moving` lock.
     pub async fn join(
         &self,
         app: &Arc<App>,
-        context: &Context,
-        server: GuildId,
+        seat: Seat,
         channel: ChannelId,
         owner: u64,
         text: u64,
     ) -> Result<ChannelId, NotJoined> {
-        let songbird = songbird::get(context)
+        let Seat { server, account } = seat;
+        let context = self
+            .context(account)
+            .ok_or_else(|| NotJoined::Refused("the account is not connected".into()))?;
+        let songbird = songbird::get(&context)
             .await
             .ok_or_else(|| NotJoined::Refused("songbird is not registered".into()))?;
-        if let Some(old) = lock(&self.rooms).remove(&server.get()) {
+        if let Some(old) = lock(&self.rooms).remove(&seat) {
             old.session.close();
         }
-        lock(&self.arriving).remove(&server.get());
+        lock(&self.arriving).remove(&seat);
         let joining = tokio::time::timeout(JOINING, songbird.join(server, channel)).await;
         let call = match joining {
             Ok(Ok(call)) => call,
             failed => {
                 // A half-open call would block the next attempt.
                 let _ = songbird.remove(server).await;
-                gone(context, server).await;
+                gone(&context, server).await;
                 return Err(match failed {
                     Ok(Err(error)) if !error.to_string().contains("timed out") => {
                         NotJoined::Refused(error.to_string())
@@ -520,14 +731,14 @@ impl Speech {
             let watch = ConnectionWatch {
                 app: Arc::downgrade(app),
                 context: context.clone(),
-                server,
+                seat,
                 session: Arc::downgrade(&session),
             };
             call.add_global_event(CoreEvent::DriverDisconnect.into(), watch);
         }
         let channel = {
             let mut rooms = lock(&self.rooms);
-            let shown = lock(&self.arriving).remove(&server.get());
+            let shown = lock(&self.arriving).remove(&seat);
             let channel = shown.map_or(channel, ChannelId::new);
             let room = Room {
                 session,
@@ -537,7 +748,7 @@ impl Speech {
                 deserted: None,
                 lost: false,
             };
-            rooms.insert(server.get(), room);
+            rooms.insert(seat, room);
             channel
         };
         let place = Place {
@@ -545,114 +756,137 @@ impl Speech {
             owner,
             text,
         };
-        if let Err(error) = app.store.keep_place(server.get(), place).await {
+        if let Err(error) = app.store.keep_place(server.get(), account, place).await {
             tracing::warn!(%server, %error, "cannot remember the voice channel");
         }
-        tracing::info!(%server, %channel, "joined a voice channel");
+        tracing::info!(%server, account, %channel, "joined a voice channel");
         // Everybody may have left in the meantime.
-        let (app, context) = (Arc::clone(app), context.clone());
-        tokio::spawn(async move { app.speech.look_around(&app, &context, server).await });
+        let app = Arc::clone(app);
+        tokio::spawn(async move { app.speech.look_at(&app, seat).await });
         Ok(channel)
     }
 
     /// Leaves for good: she does not return after a restart either. Tells
     /// whether there was a session.
-    pub async fn leave(&self, app: &App, context: &Context, server: GuildId) -> bool {
-        if let Err(error) = app.store.forget_place(server.get()).await {
+    pub async fn leave(&self, app: &App, seat: Seat) -> bool {
+        let Seat { server, account } = seat;
+        if let Err(error) = app.store.forget_place(server.get(), account).await {
             tracing::warn!(%server, %error, "cannot forget the voice channel");
         }
-        let room = lock(&self.rooms).remove(&server.get());
+        let room = lock(&self.rooms).remove(&seat);
         if let Some(room) = &room {
             room.session.close();
         }
-        if let Some(songbird) = songbird::get(context).await
+        if let Some(context) = self.context(account)
+            && let Some(songbird) = songbird::get(&context).await
             && songbird.get(server).is_some()
         {
             if let Err(error) = songbird.remove(server).await {
                 tracing::warn!(%error, "cannot leave cleanly");
             }
-            gone(context, server).await;
+            gone(&context, server).await;
         }
         room.is_some()
     }
 
     /// The server switched speech off, so nothing more is read.
-    pub async fn switched_off(&self, app: &App, context: &Context, server: GuildId) {
-        let _moving = self.moving(server.get()).lock_owned().await;
-        self.leave(app, context, server).await;
+    pub async fn switched_off(&self, app: &App, server: GuildId) {
+        for (account, _) in self.members(server) {
+            let seat = Seat { server, account };
+            let _moving = self.moving(seat).lock_owned().await;
+            self.leave(app, seat).await;
+        }
     }
 
     /// After a restart: back to where she was, if somebody is there or she is
     /// to stay anyway.
-    pub async fn come_back(&self, app: &Arc<App>, context: &Context, server: GuildId) {
+    pub async fn come_back(&self, app: &Arc<App>, seat: Seat) {
+        let Seat { server, account } = seat;
         let waits = std::iter::once(0)
             .chain(BACKOFF)
             .chain(std::iter::repeat(300));
         for (attempt, wait) in waits.enumerate() {
             tokio::time::sleep(Duration::from_secs(wait)).await;
-            let _moving = self.moving(server.get()).lock_owned().await;
-            if self.room(server.get()).is_some() {
+            let _moving = self.moving(seat).lock_owned().await;
+            if self.room(seat).is_some() {
                 return;
             }
-            let (place, settings) =
-                match tokio::try_join!(app.store.place(server.get()), app.server(server.get())) {
-                    Ok(found) => found,
-                    Err(error) => {
-                        tracing::error!(%server, %error, "cannot read where to return to");
-                        return;
-                    }
-                };
+            let (place, settings) = match tokio::try_join!(
+                app.store.place(server.get(), account),
+                app.server(server.get())
+            ) {
+                Ok(found) => found,
+                Err(error) => {
+                    tracing::error!(%server, %error, "cannot read where to return to");
+                    return;
+                }
+            };
             let Some(place) = place else {
                 break;
             };
             // Only whoever is to stay goes on trying.
-            if attempt > BACKOFF.len() && !settings.speech.always {
+            if attempt > BACKOFF.len() && !settings.speech.stays(place.channel) {
                 break;
             }
-            let wanted = context.cache.guild(server).is_some_and(|guild| {
-                guild.channels.contains_key(&place.channel.into())
-                    && returns(
-                        &settings.speech,
-                        settings.is_enabled(Feature::Speech),
-                        listeners(&guild, place.channel).len(),
-                    )
+            // Only the main account knows who is there, and it may come later.
+            let wanted = self.context(0).and_then(|main| {
+                let guild = main.cache.guild(server)?;
+                Some(
+                    guild.channels.contains_key(&place.channel.into())
+                        && returns(
+                            &settings.speech,
+                            place.channel,
+                            settings.is_enabled(Feature::Speech),
+                            listeners(&guild, place.channel).len(),
+                        ),
+                )
             });
+            let Some(wanted) = wanted else {
+                continue;
+            };
             if !wanted {
-                if let Err(error) = app.store.forget_place(server.get()).await {
+                if let Err(error) = app.store.forget_place(server.get(), account).await {
                     tracing::warn!(%server, %error, "cannot forget the voice channel");
                 }
                 break;
             }
             let channel = ChannelId::new(place.channel);
-            match self
-                .join(app, context, server, channel, place.owner, place.text)
-                .await
-            {
+            match self.join(app, seat, channel, place.owner, place.text).await {
                 Ok(_) => return,
                 Err(error) => {
-                    tracing::warn!(%server, %error, "cannot return to the voice channel yet");
+                    tracing::warn!(%server, account, %error, "cannot return to the voice channel yet");
                 }
             }
         }
-        self.leave_behind(context, server).await;
+        self.leave_behind(seat).await;
     }
 
     /// Somebody came, went or moved. Without anybody left, she leaves after a
     /// while unless she is to stay.
-    pub async fn look_around(&self, app: &App, context: &Context, server: GuildId) {
+    pub fn look_around(app: &Arc<App>, server: GuildId) {
+        for (seat, _) in app.speech.seats(server) {
+            let app = Arc::clone(app);
+            tokio::spawn(async move { app.speech.look_at(&app, seat).await });
+        }
+    }
+
+    async fn look_at(&self, app: &App, seat: Seat) {
+        let Seat { server, account } = seat;
+        let Some(main) = self.context(0) else {
+            return;
+        };
         let empty = |room: &Room| {
-            context
-                .cache
+            main.cache
                 .guild(server)
                 .is_some_and(|guild| listeners(&guild, room.channel).is_empty())
         };
-        let Some(room) = self.room(server.get()) else {
+        let Some(room) = self.room(seat) else {
             return;
         };
         let since = {
             let now_empty = empty(&room);
             let mut rooms = lock(&self.rooms);
-            let Some(room) = rooms.get_mut(&server.get()) else {
+            let Some(room) = rooms.get_mut(&seat) else {
                 return;
             };
             if !now_empty {
@@ -666,42 +900,46 @@ impl Speech {
             *room.deserted.insert(Instant::now())
         };
         tokio::time::sleep(DESERTED).await;
-        let moving = self.moving(server.get()).lock_owned().await;
-        let Some(room) = self.room(server.get()) else {
+        let moving = self.moving(seat).lock_owned().await;
+        let Some(room) = self.room(seat) else {
             return;
         };
         if room.deserted != Some(since) || !empty(&room) {
             return;
         }
-        let always = app
+        let stays = app
             .server(server.get())
             .await
-            .is_ok_and(|settings| settings.speech.always);
-        if always {
+            .is_ok_and(|settings| settings.speech.stays(room.channel));
+        if stays {
             // Looked at again when she no longer has to stay.
-            if let Some(room) = lock(&self.rooms).get_mut(&server.get()) {
+            if let Some(room) = lock(&self.rooms).get_mut(&seat) {
                 room.deserted = None;
             }
             return;
         }
-        self.leave(app, context, server).await;
+        self.leave(app, seat).await;
         drop(moving);
-        tracing::info!(%server, "left an empty voice channel");
+        tracing::info!(%server, account, "left an empty voice channel");
         let text = deserted(language(app, server).await, room.channel);
-        tell(context, room.text, &text).await;
+        self.tell(room.text, &text).await;
     }
 
     /// After a restart Discord may still show Himeko in a channel in which
     /// nothing is read any more.
-    pub async fn leave_behind(&self, context: &Context, server: GuildId) {
-        let _moving = self.moving(server.get()).lock_owned().await;
-        if self.room(server.get()).is_some() {
+    async fn leave_behind(&self, seat: Seat) {
+        let Seat { server, account } = seat;
+        let _moving = self.moving(seat).lock_owned().await;
+        if self.room(seat).is_some() {
             return;
         }
-        let Some(channel) = own_channel(context, server) else {
+        let Some(context) = self.context(account) else {
             return;
         };
-        let Some(songbird) = songbird::get(context).await else {
+        let Some(channel) = own_channel(&context, server) else {
+            return;
+        };
+        let Some(songbird) = songbird::get(&context).await else {
             return;
         };
         // Discord ignores a request to leave from a session that is not the one
@@ -716,44 +954,53 @@ impl Speech {
     }
 
     /// Somebody moved Himeko, or took it out of the channel.
-    pub async fn moved(
-        &self,
-        app: &App,
-        context: &Context,
-        server: GuildId,
-        channel: Option<ChannelId>,
-    ) {
+    pub async fn moved(&self, app: &App, seat: Seat, channel: Option<ChannelId>) {
+        let Seat { server, account } = seat;
         match channel {
             Some(channel) => {
-                let place = {
+                let (place, from) = {
                     let mut rooms = lock(&self.rooms);
-                    let Some(room) = rooms.get_mut(&server.get()) else {
-                        lock(&self.arriving).insert(server.get(), channel.get());
+                    let Some(room) = rooms.get_mut(&seat) else {
+                        lock(&self.arriving).insert(seat, channel.get());
                         return;
                     };
                     if room.channel == channel.get() {
                         return;
                     }
-                    room.channel = channel.get();
+                    let from = std::mem::replace(&mut room.channel, channel.get());
                     room.deserted = None;
-                    Place {
+                    let place = Place {
                         channel: room.channel,
                         owner: room.owner,
                         text: room.text,
-                    }
+                    };
+                    (place, from)
                 };
-                if let Err(error) = app.store.keep_place(server.get(), place).await {
+                if let Err(error) = app.store.keep_place(server.get(), account, place).await {
                     tracing::warn!(%server, %error, "cannot remember the voice channel");
+                }
+                let stays = app
+                    .server(server.get())
+                    .await
+                    .is_ok_and(|settings| settings.speech.stay.contains(&from));
+                if stays
+                    && let Err(error) = app
+                        .change_server(server.get(), move |settings| {
+                            settings.speech.move_stay(from, place.channel);
+                        })
+                        .await
+                {
+                    tracing::warn!(%server, %error, "cannot keep her in the new voice channel");
                 }
             }
             None => {
                 // Joining elsewhere also passes through here: only a session
                 // that is not being changed right now has really ended.
-                let Ok(_moving) = self.moving(server.get()).try_lock_owned() else {
+                let Ok(_moving) = self.moving(seat).try_lock_owned() else {
                     return;
                 };
-                if self.leave(app, context, server).await {
-                    tracing::info!(%server, "was taken out of the voice channel");
+                if self.leave(app, seat).await {
+                    tracing::info!(%server, account, "was taken out of the voice channel");
                 }
             }
         }
@@ -775,7 +1022,7 @@ impl Speech {
         let rooms = self.rooms();
         rooms
             .iter()
-            .filter(|(id, _)| server.is_none_or(|server| server == *id))
+            .filter(|(seat, _)| server.is_none_or(|server| server == seat.server.get()))
             .map(|(_, room)| room.session.silence(user))
             .sum()
     }
@@ -858,18 +1105,14 @@ impl Speech {
         })
     }
 
+    /// Says it in each of the rooms. Told as full only if it is said nowhere.
     pub async fn say(
         &self,
         app: &App,
+        rooms: &[Room],
         request: Request_<'_>,
     ) -> Result<Result<(), Unheard>, himeko_store::Error> {
-        let Some((server, room)) = request
-            .server
-            .and_then(|server| Some((server, self.room(server)?)))
-        else {
-            return Ok(Err(Unheard::NoRoom));
-        };
-        let settings = app.server(server).await?;
+        let settings = app.server(request.server.get()).await?;
         let preview = crate::call::shorten(&request.text, 60);
         let pieces = match self
             .prepare(app, &settings, request.user, request.text)
@@ -879,7 +1122,6 @@ impl Speech {
             Err(unheard) => return Ok(Err(unheard)),
         };
         let speech = &settings.speech;
-        room.session.attribute(speech.attribution, speech.silence);
         let name = if speech.attribution == Attribution::Disabled {
             None
         } else {
@@ -903,7 +1145,12 @@ impl Speech {
             name,
             written: request.written,
         };
-        Ok(room.session.say(said).map_err(|_| Unheard::Full))
+        let mut heard = false;
+        for room in rooms {
+            room.session.attribute(speech.attribution, speech.silence);
+            heard |= room.session.say(said.clone()).is_ok();
+        }
+        Ok(if heard { Ok(()) } else { Err(Unheard::Full) })
     }
 
     /// Reads a message aloud if everything speaks for it.
@@ -917,9 +1164,10 @@ impl Speech {
         let Some(server) = message.guild_id else {
             return Ok(());
         };
-        let Some(room) = self.room(server.get()) else {
+        let rooms = self.rooms_in(server);
+        if rooms.is_empty() {
             return Ok(());
-        };
+        }
         let skipped = |why: &str| {
             tracing::debug!(%server, message = message.id.get(), why, "a message is not read");
         };
@@ -928,13 +1176,20 @@ impl Speech {
         }
         let settings = app.server(server.get()).await?;
         let actor = crate::gateway::author(context, message);
+        let sits = context.cache.guild(server).and_then(|guild| {
+            let state = guild.voice_states.get(&message.author.id)?;
+            Some(state.channel_id?.get())
+        });
+        let rooms = audience(rooms, message.channel_id.get(), sits, |room| {
+            is_read(context, &settings, room, server, message.channel_id)
+        });
         let why = if !settings.is_enabled(Feature::Speech) {
             Some("speech is turned off")
         } else if !app.policy.get().check(&actor, &REQUEST).is_allowed() {
             Some("the author may not use speech")
         } else if self.is_silenced(actor.user).is_some() {
             Some("the author is silenced")
-        } else if !is_read(context, &settings, &room, server, message.channel_id) {
+        } else if rooms.is_empty() {
             Some("this channel is not read")
         } else {
             None
@@ -1007,15 +1262,15 @@ impl Speech {
             .and_then(|member| member.nick.as_deref())
             .unwrap_or_else(|| message.author.display_name());
         let request = Request_ {
-            server: Some(server.get()),
+            server,
             user,
             name,
             order: message.id.get(),
             text,
             written,
         };
-        match self.say(app, request).await? {
-            Ok(()) | Err(Unheard::Nothing | Unheard::NoRoom) => {}
+        match self.say(app, &rooms, request).await? {
+            Ok(()) | Err(Unheard::Nothing) => {}
             Err(Unheard::Full) => {
                 tracing::info!(%server, "a message was dropped: the queue is full")
             }
@@ -1058,6 +1313,24 @@ impl Speech {
         .await;
         Ok(())
     }
+}
+
+/// In which of the rooms a message is read. The chat of a voice channel
+/// belongs to that channel, and people are heard where they sit. What somebody
+/// outside writes is for every room that reads the channel.
+fn audience(
+    mut rooms: Vec<Room>,
+    channel: u64,
+    sits: Option<u64>,
+    is_read: impl Fn(&Room) -> bool,
+) -> Vec<Room> {
+    rooms.retain(is_read);
+    for wanted in [Some(channel), sits].into_iter().flatten() {
+        if let Some(at) = rooms.iter().position(|room| room.channel == wanted) {
+            return vec![rooms.swap_remove(at)];
+        }
+    }
+    rooms
 }
 
 /// The message as text, with names instead of mentions.
@@ -1192,11 +1465,61 @@ mod tests {
             always,
             ..SpeechSettings::default()
         };
-        assert!(returns(&speech(true, false), true, 1));
-        assert!(!returns(&speech(true, false), true, 0), "nobody is there");
-        assert!(!returns(&speech(false, false), true, 1), "not wanted");
-        assert!(returns(&speech(false, true), true, 0), "all day long");
-        assert!(!returns(&speech(true, true), false, 5), "switched off");
+        assert!(returns(&speech(true, false), 1, true, 1));
+        assert!(
+            !returns(&speech(true, false), 1, true, 0),
+            "nobody is there"
+        );
+        assert!(!returns(&speech(false, false), 1, true, 1), "not wanted");
+        assert!(returns(&speech(false, true), 1, true, 0), "all day long");
+        assert!(!returns(&speech(true, true), 1, false, 5), "switched off");
+    }
+
+    #[test]
+    fn an_account_is_chosen_for_a_channel() {
+        let with = |channel| Standing::In {
+            channel,
+            movable: false,
+        };
+        let away = Standing::In {
+            channel: 8,
+            movable: true,
+        };
+        use Standing::{Coming, Free};
+        let choose = |standings: &[Standing]| {
+            let all: Vec<_> = (0..).zip(standings.iter().copied()).collect();
+            super::choose(&all, 5)
+        };
+        assert_eq!(choose(&[Free, with(5)]), Choice::Here(1));
+        assert_eq!(choose(&[with(6), Free, Free]), Choice::Free(1));
+        // Nobody is called away while another account is free.
+        assert_eq!(choose(&[away, Free]), Choice::Free(1));
+        assert_eq!(choose(&[with(6), away]), Choice::Away(1));
+        // Two people who ask at once get one account, not two.
+        assert_eq!(choose(&[Coming(5), Free]), Choice::Wait);
+        assert_eq!(choose(&[with(6), Coming(7)]), Choice::Wait);
+        assert_eq!(choose(&[with(6), with(7)]), Choice::Busy(vec![6, 7]));
+        assert_eq!(choose(&[]), Choice::Nobody);
+    }
+
+    #[tokio::test]
+    async fn a_message_is_read_where_it_belongs() {
+        let rooms: Vec<Room> = [5, 6, 7].map(crate::speech::silent_room).into();
+        let heard = |channel, sits, read: &[u64]| {
+            let found = audience(rooms.clone(), channel, sits, |room| {
+                read.contains(&room.channel)
+            });
+            found.iter().map(|room| room.channel).collect::<Vec<_>>()
+        };
+        assert_eq!(heard(6, Some(5), &[5, 6, 7]), [6], "the chat of a channel");
+        assert_eq!(heard(1, Some(7), &[5, 6, 7]), [7], "where they sit");
+        assert_eq!(heard(1, None, &[5, 7]), [5, 7], "from outside");
+        assert_eq!(
+            heard(1, Some(6), &[5, 7]),
+            [5, 7],
+            "not read where they sit"
+        );
+        assert!(heard(1, Some(5), &[]).is_empty());
     }
 
     /// gTTS answers at 24 kHz. Without this feature Songbird refuses anything

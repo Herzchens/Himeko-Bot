@@ -232,7 +232,11 @@ fn in_words(call: &Call, settings: &ServerSettings) -> String {
             } else {
                 format!("{} {}", speech.max_chars, say("ký tự", "characters"))
             },
-            onoff(speech.always),
+            if speech.always {
+                onoff(true).to_owned()
+            } else {
+                channels(&speech.stay)
+            },
             say("tự vào lại", "returns by itself"),
             onoff(speech.rejoin)
         ),
@@ -320,9 +324,7 @@ async fn feature(call: &Call) -> Answer {
         .await?;
     if shown == Feature::Speech.name() && !enabled {
         let speech = &call.app.speech;
-        speech
-            .switched_off(&call.app, &call.context, call.server()?)
-            .await;
+        speech.switched_off(&call.app, call.server()?).await;
     }
     Ok(Reply::text(format!(
         "`{shown}`: **{}**",
@@ -375,6 +377,7 @@ fn place(call: &Call, setting: Setting) -> &'static str {
             "kênh được đọc (`/speech link`)",
             "channels read aloud (`/speech link`)",
         ),
+        Setting::Stay => call.say("kênh treo 24/7 (`/247`)", "24/7 channels (`/247`)"),
         Setting::Conversation => call.say(
             "kênh trò chuyện (`/conversation open`)",
             "conversation channels (`/conversation open`)",
@@ -426,7 +429,7 @@ async fn import(call: &Call) -> Answer {
         .await?;
     if !settings.is_enabled(Feature::Speech) {
         let speech = &call.app.speech;
-        speech.switched_off(&call.app, &call.context, server).await;
+        speech.switched_off(&call.app, server).await;
     }
     let mut text = call
         .say("Đã thay toàn bộ cài đặt.", "All settings were replaced.")

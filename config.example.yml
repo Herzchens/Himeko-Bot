@@ -10,6 +10,11 @@ bot:
   token: "YOUR_DISCORD_BOT_TOKEN"
   # Your own Discord user ID
   owner_id: 0
+  # Optional: tokens of up to 9 further bots, 10 with the one above. Each reads
+  # aloud in another voice channel of a server; commands, conversation and news
+  # stay with the main bot. Every one needs an application of its own and has to
+  # be invited; it needs no privileged intents. A change needs a restart.
+  # instances: ["TOKEN_2", "TOKEN_3"]
 
 storage:
   database: "himeko.db"

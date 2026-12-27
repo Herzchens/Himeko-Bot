@@ -53,6 +53,17 @@ pub async fn report(app: &App, shard: ShardId) -> Result<String, himeko_store::E
         speech.health.played.load(load),
         speech.health.failed.load(load),
     );
+    let missing: Vec<String> = app
+        .config
+        .get()
+        .bot
+        .helpers()
+        .filter(|(account, _)| speech.context(*account).is_none())
+        .map(|(account, _)| account.to_string())
+        .collect();
+    if !missing.is_empty() {
+        let _ = writeln!(text, "Instances not connected: {}", missing.join(", "));
+    }
     if let Some((at, error)) = speech.synthesizer.last_error() {
         let _ = writeln!(text, "Last speech error <t:{at}:R>: {error}");
     }

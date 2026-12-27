@@ -25,12 +25,13 @@ async fn stage() {
     ensure_crypto_provider();
     let config = Arc::new(Snapshot::new(config));
     logging::start(Arc::clone(&config));
-    let token = config.get().bot.token.clone();
     let store = Store::open(&config.get().storage.database).await.unwrap();
     let app = Arc::new(App::new(config, path, store).await.unwrap());
-    let http = HttpBuilder::new(token.expose())
-        .proxy(discord)
-        .ratelimiter_disabled(true)
-        .build();
+    let http = |token: &str| {
+        HttpBuilder::new(token)
+            .proxy(discord.clone())
+            .ratelimiter_disabled(true)
+            .build()
+    };
     gateway::run_with(app, http).await.unwrap();
 }

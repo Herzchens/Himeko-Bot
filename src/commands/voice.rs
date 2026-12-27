@@ -1,12 +1,10 @@
 //! Speech: joining, controlling the queue, and how messages are read.
 
-use std::sync::Arc;
-
 use std::time::Instant;
 
 use himeko_core::policy::{Effect, Feature, Rule, Scope, Subject, Target};
 use himeko_core::settings::{Attribution, Gender, Input, Speed};
-use serenity::all::{ChannelId, GetMessages};
+use serenity::all::{ChannelId, GetMessages, Permissions};
 
 use super::run;
 use crate::call::{Answer, Call, Failure, Reply};
@@ -14,7 +12,8 @@ use crate::config::Provider;
 use crate::registry::{Choice, Kind, Opt, Spec};
 use crate::speech::audio;
 use crate::speech::rooms::{
-    NotJoined, Request_, Room, Unheard, learn, listeners, own_channel, speakable,
+    Choice as Account, NotJoined, Request_, Room, Seat, Speech, learn, listeners, lost,
+    own_channel, speakable,
 };
 use crate::speech::session::order_at;
 
@@ -358,15 +357,47 @@ fn connecting(call: &Call) -> &'static str {
     )
 }
 
-fn room(call: &Call) -> Result<Room, Failure> {
-    call.app.speech.room(call.server()?.get()).ok_or_else(|| {
-        let server = call.actor.server;
-        let shown = server.and_then(|server| own_channel(&call.context, server.into()));
-        if shown.is_some() {
-            return Failure::refuse(connecting(call));
-        }
-        Failure::refuse(Unheard::NoRoom.text(call.locale))
-    })
+fn mentions(channels: impl IntoIterator<Item = u64>) -> String {
+    let all: Vec<String> = channels.into_iter().map(|id| format!("<#{id}>")).collect();
+    all.join(", ")
+}
+
+/// The room that is meant, and which account is there.
+fn room(call: &Call) -> Result<(Seat, Room), Failure> {
+    let server = call.server()?;
+    let speech = &call.app.speech;
+    let sits = voice_channel(call)?.map(ChannelId::get);
+    if let Some(found) = speech.meant(server, sits, call.actor.user) {
+        return Ok(found);
+    }
+    let rooms = speech.rooms_in(server);
+    if !rooms.is_empty() {
+        return Err(Failure::refuse(format!(
+            "{} {}. {}",
+            call.say(
+                "Mình đang ở nhiều kênh thoại:",
+                "I am in several voice channels:"
+            ),
+            mentions(rooms.iter().map(|room| room.channel)),
+            call.say(
+                "Bạn vào kênh cần dùng rồi gọi lại lệnh nhé.",
+                "Join the one you mean and use the command again.",
+            )
+        )));
+    }
+    let shown = speech.members(server).into_iter().any(|(account, _)| {
+        speech
+            .context(account)
+            .is_some_and(|context| own_channel(&context, server).is_some())
+    });
+    Err(Failure::refuse(if shown {
+        connecting(call)
+    } else {
+        call.say(
+            "Mình chưa ở kênh thoại nào. Dùng `/join` nhé.",
+            "I am not in a voice channel. Use `/join`.",
+        )
+    }))
 }
 
 /// The people in the caller's voice channel, without bots.
@@ -417,82 +448,139 @@ async fn join(call: &Call) -> Answer {
         ))
     })?;
     let speech = &call.app.speech;
-    let moving = speech.moving(server.get()).lock_owned();
-    let Ok(_moving) = tokio::time::timeout(std::time::Duration::from_secs(8), moving).await else {
-        return Err(Failure::refuse(connecting(call)));
+    let cache = &call.context.cache;
+    let movable = |room: &Room| {
+        room.owner == call.actor.user
+            || call.is_owner()
+            || cache
+                .guild(server)
+                .is_some_and(|guild| listeners(&guild, room.channel).is_empty())
     };
-    let mut dropped = 0;
-    if let Some(room) = speech.room(server.get()) {
-        dropped = room.session.queue().1.len();
-        if room.channel == channel.get() {
-            if room.lost {
-                return Err(Failure::refuse(crate::speech::rooms::lost(
-                    call.locale,
-                    room.channel,
-                )));
-            }
-            return Ok(Reply::text(
-                call.say("Mình đang ở đây rồi.", "I am here already."),
-            ));
-        }
-        let deserted = call
-            .context
-            .cache
-            .guild(server)
-            .is_some_and(|guild| listeners(&guild, room.channel).is_empty());
-        if room.owner != call.actor.user && !call.is_owner() && !deserted {
-            return Err(Failure::refuse(format!(
-                "{} <#{}>.",
-                call.say("Mình đang phục vụ người khác ở", "I am with others in"),
-                room.channel
-            )));
-        }
-    }
-    match speech
-        .join(
-            &call.app,
-            &call.context,
-            server,
-            channel,
-            call.actor.user,
-            call.channel.get(),
-        )
-        .await
-    {
-        Ok(channel) => {
-            let mut text = format!("{} <#{channel}>.", call.say("Mình đã vào", "I joined"));
-            if dropped > 0 {
-                text.push_str(&format!(
-                    " {} {dropped}.",
-                    call.say(
-                        "Số tin đang chờ đã bỏ:",
-                        "Waiting messages that were dropped:"
-                    )
+    // Whoever is not known here is let try: Discord has the last word.
+    let able = |user| {
+        let Some(guild) = cache.guild(server) else {
+            return true;
+        };
+        let (Some(member), Some(channel)) =
+            (guild.members.get(&user), guild.channels.get(&channel))
+        else {
+            return true;
+        };
+        let needed = Permissions::VIEW_CHANNEL | Permissions::CONNECT | Permissions::SPEAK;
+        guild.user_permissions_in(channel, member).contains(needed)
+    };
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    let (mut failed, mut without) = (None, Vec::new());
+    loop {
+        let (choice, reserved) = speech.reserve(server, channel.get(), &without, movable, able);
+        let seat = match (choice, &reserved) {
+            (Account::Here(account), _) => {
+                let room = speech.room(Seat { server, account });
+                if let Some(room) = room.filter(|room| room.lost) {
+                    return Err(Failure::refuse(lost(call.locale, room.channel)));
+                }
+                return Ok(Reply::text(
+                    call.say("Mình đang ở đây rồi.", "I am here already."),
                 ));
             }
-            Ok(Reply::text(text))
-        }
-        Err(error) => {
-            tracing::warn!(%server, %channel, %error, "cannot join");
-            if matches!(error, NotJoined::Late) {
-                return Err(Failure::refuse(call.say(
-                    "Máy chủ thoại của Discord không trả lời kịp. Bạn thử lại sau một lát nhé.",
-                    "Discord's voice server did not answer in time. Please try again in a moment.",
-                )));
+            (_, Some(reserved)) => reserved.seat,
+            (Account::Wait, _) if tokio::time::Instant::now() < until => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                continue;
             }
-            Err(Failure::refuse(call.say(
-                "Mình không vào được kênh đó. Hãy kiểm tra quyền Kết nối và Nói của mình.",
-                "I cannot join that channel. Please check my Connect and Speak permissions.",
-            )))
+            (choice, _) => {
+                if let Some(error) = failed {
+                    return Err(not_joined(call, &error));
+                }
+                return Err(Failure::refuse(match choice {
+                    Account::Busy(channels) => format!(
+                        "{} {}.",
+                        call.say("Mình đang phục vụ người khác ở", "I am with others in"),
+                        mentions(channels)
+                    ),
+                    _ => connecting(call).to_owned(),
+                }));
+            }
+        };
+        let moving = speech.moving(seat).lock_owned();
+        let Ok(_moving) = tokio::time::timeout_at(until, moving).await else {
+            return Err(Failure::refuse(connecting(call)));
+        };
+        let mut dropped = 0;
+        if let Some(room) = speech.room(seat) {
+            // She may have returned to a channel in the meantime.
+            if room.channel == channel.get() || !movable(&room) {
+                continue;
+            }
+            dropped = room.session.queue().1.len();
         }
+        let joined = speech
+            .join(
+                &call.app,
+                seat,
+                channel,
+                call.actor.user,
+                call.channel.get(),
+            )
+            .await;
+        let channel = match joined {
+            Ok(channel) => channel,
+            Err(error) => {
+                tracing::warn!(%server, account = seat.account, %channel, %error, "cannot join");
+                without.push(seat.account);
+                if without.len() == 3 {
+                    return Err(not_joined(call, &error));
+                }
+                failed = Some(error);
+                continue;
+            }
+        };
+        let mut text = format!("{} <#{channel}>", call.say("Mình đã vào", "I joined"));
+        if seat.account > 0
+            && let Some(context) = speech.context(seat.account)
+        {
+            let me = context.cache.current_user().id;
+            text.push_str(&format!(" {} <@{me}>", call.say("qua", "as")));
+        }
+        text.push('.');
+        if dropped > 0 {
+            text.push_str(&format!(
+                " {} {dropped}.",
+                call.say(
+                    "Số tin đang chờ đã bỏ:",
+                    "Waiting messages that were dropped:"
+                )
+            ));
+        }
+        return Ok(Reply::text(text));
     }
+}
+
+fn not_joined(call: &Call, error: &NotJoined) -> Failure {
+    Failure::refuse(if matches!(error, NotJoined::Late) {
+        call.say(
+            "Máy chủ thoại của Discord không trả lời kịp. Bạn thử lại sau một lát nhé.",
+            "Discord's voice server did not answer in time. Please try again in a moment.",
+        )
+    } else {
+        call.say(
+            "Mình không vào được kênh đó. Hãy kiểm tra quyền Kết nối và Nói của mình.",
+            "I cannot join that channel. Please check my Connect and Speak permissions.",
+        )
+    })
 }
 
 async fn leave(call: &Call) -> Answer {
     let server = call.server()?;
     let speech = &call.app.speech;
-    let _moving = speech.moving(server.get()).lock_owned().await;
-    let room = room(call)?;
+    let (seat, _) = room(call)?;
+    let _moving = speech.moving(seat).lock_owned().await;
+    // Somebody else may have sent her away in the meantime.
+    let Some(room) = speech.room(seat) else {
+        return Err(room(call)
+            .err()
+            .unwrap_or_else(|| Failure::refuse(connecting(call))));
+    };
     let owner_left = call.context.cache.guild(server).is_some_and(|guild| {
         !listeners(&guild, room.channel)
             .iter()
@@ -505,7 +593,7 @@ async fn leave(call: &Call) -> Answer {
             "Only whoever called me, a server manager or the bot owner can send me away.",
         )));
     }
-    speech.leave(&call.app, &call.context, server).await;
+    speech.leave(&call.app, seat).await;
     Ok(Reply::text(call.say(
         "Mình đi nhé, hẹn gặp lại.",
         "Goodbye, see you soon.",
@@ -513,7 +601,7 @@ async fn leave(call: &Call) -> Answer {
 }
 
 async fn hush(call: &Call) -> Answer {
-    let room = room(call)?;
+    let (_, room) = room(call)?;
     may_control(call, &room)?;
     let dropped = room.session.hush();
     let mut text = call.say("Mình im rồi.", "I am quiet now.").to_owned();
@@ -527,7 +615,7 @@ async fn hush(call: &Call) -> Answer {
 }
 
 async fn skip(call: &Call) -> Answer {
-    let room = room(call)?;
+    let (_, room) = room(call)?;
     let own = room
         .session
         .queue()
@@ -544,7 +632,7 @@ async fn skip(call: &Call) -> Answer {
 }
 
 async fn pause(call: &Call) -> Answer {
-    let room = room(call)?;
+    let (_, room) = room(call)?;
     may_control(call, &room)?;
     let changed = room.session.pause(true);
     Ok(Reply::text(if changed {
@@ -555,7 +643,7 @@ async fn pause(call: &Call) -> Answer {
 }
 
 async fn resume(call: &Call) -> Answer {
-    let room = room(call)?;
+    let (_, room) = room(call)?;
     may_control(call, &room)?;
     let changed = room.session.pause(false);
     Ok(Reply::text(if changed {
@@ -566,7 +654,7 @@ async fn resume(call: &Call) -> Answer {
 }
 
 async fn clear(call: &Call) -> Answer {
-    let room = room(call)?;
+    let (_, room) = room(call)?;
     may_control(call, &room)?;
     Ok(Reply::text(format!(
         "{} {}",
@@ -576,7 +664,7 @@ async fn clear(call: &Call) -> Answer {
 }
 
 async fn queue(call: &Call) -> Answer {
-    let room = room(call)?;
+    let (_, room) = room(call)?;
     let (current, waiting, paused) = room.session.queue();
     if current.is_none() && waiting.is_empty() {
         return Ok(Reply::text(
@@ -626,18 +714,19 @@ async fn say(call: &Call) -> Answer {
 }
 
 async fn speak(call: &Call, text: String) -> Answer {
+    let (seat, room) = room(call)?;
     let milliseconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| u64::try_from(time.as_millis()).unwrap_or(0));
     let request = Request_ {
-        server: call.actor.server,
+        server: seat.server,
         user: call.actor.user,
         name: call.user.display_name(),
         order: order_at(milliseconds),
         text,
         written: Instant::now(),
     };
-    match call.app.speech.say(&call.app, request).await? {
+    match call.app.speech.say(&call.app, &[room], request).await? {
         Ok(()) => Ok(Reply::text(call.say("Mình đọc đây.", "Reading it now."))),
         Err(unheard) => Err(Failure::refuse(unheard.text(call.locale))),
     }
@@ -654,8 +743,9 @@ async fn read_aloud(call: &Call) -> Answer {
         (Some(server), Some(channel)) => call
             .app
             .speech
-            .room(server)
-            .is_some_and(|room| room.channel == channel.get()),
+            .rooms_in(server.into())
+            .iter()
+            .any(|room| room.channel == channel.get()),
         _ => false,
     };
     if together {
@@ -1245,39 +1335,67 @@ async fn announce(call: &Call) -> Answer {
 
 async fn always(call: &Call) -> Answer {
     let (server, wanted) = (call.server()?, call.boolean("enabled"));
-    let settings = call
-        .app
+    let speech = &call.app.speech;
+    let settings = call.settings().await?;
+    let sits = voice_channel(call)?.map(ChannelId::get);
+    let rooms = speech.rooms_in(server);
+    let occupied: Vec<u64> = rooms.iter().map(|room| room.channel).collect();
+    // Where they sit, if something is set there already; else the room meant.
+    let here = sits.filter(|channel| settings.speech.stay.contains(channel));
+    let channel = match here {
+        Some(channel) => Some(channel),
+        None if rooms.is_empty() => sits,
+        None => Some(room(call)?.1.channel),
+    };
+    let Some(channel) = channel else {
+        if wanted == Some(false) || wanted.is_none() && settings.speech.always {
+            call.app
+                .change_server(server.get(), |settings| {
+                    settings.speech.always = false;
+                    settings.speech.stay.clear();
+                })
+                .await?;
+            return Ok(Reply::text(call.say(
+                "24/7: **tắt** ở mọi kênh thoại.",
+                "24/7: **off** in every voice channel.",
+            )));
+        }
+        return Err(Failure::refuse(call.say(
+            "Bạn vào kênh thoại cần treo rồi gọi lại lệnh nhé.",
+            "Join the voice channel in which I should stay and use the command again.",
+        )));
+    };
+    let on = wanted.unwrap_or(!settings.speech.stays(channel));
+    let present = occupied.contains(&channel);
+    call.app
         .change_server(server.get(), move |settings| {
-            settings.speech.always = wanted.unwrap_or(!settings.speech.always);
+            settings.speech.set_stay(channel, on, &occupied);
         })
         .await?;
-    let room = call.app.speech.room(server.get());
-    if !settings.speech.always {
+    if !on {
         // She may have been alone for long already.
-        let (app, context) = (Arc::clone(&call.app), call.context.clone());
-        tokio::spawn(async move { app.speech.look_around(&app, &context, server).await });
-        return Ok(Reply::text(call.say(
-            "24/7: **tắt**. Mình sẽ tự rời khi kênh thoại không còn ai trong một phút.",
-            "24/7: **off**. I leave once the voice channel has been empty for a minute.",
+        Speech::look_around(&call.app, server);
+        return Ok(Reply::text(format!(
+            "24/7 <#{channel}>: {}",
+            call.say(
+                "**tắt**. Mình sẽ tự rời khi kênh không còn ai trong một phút.",
+                "**off**. I leave once the channel has been empty for a minute.",
+            )
         )));
     }
-    let mut text = call
-        .say(
-            "24/7: **bật**. Mình ở lại cả khi không còn ai, và tự vào lại sau khi khởi động lại.",
-            "24/7: **on**. I stay even when nobody is left, and return after a restart.",
+    let mut text = format!(
+        "24/7 <#{channel}>: {}",
+        call.say(
+            "**bật**. Mình ở lại cả khi không còn ai, và tự vào lại sau khi khởi động lại.",
+            "**on**. I stay even when nobody is left, and return after a restart.",
         )
-        .to_owned();
-    text.push(' ');
-    match room {
-        Some(room) => text.push_str(&format!(
-            "{} <#{}>.",
-            call.say("Mình đang ở", "I am in"),
-            room.channel
-        )),
-        None => text.push_str(call.say(
+    );
+    if !present {
+        text.push(' ');
+        text.push_str(call.say(
             "Giờ bạn gọi mình vào kênh bằng `/join` nhé.",
-            "Now call me into a channel with `/join`.",
-        )),
+            "Now call me into the channel with `/join`.",
+        ));
     }
     Ok(Reply::text(text))
 }

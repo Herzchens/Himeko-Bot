@@ -42,6 +42,10 @@ At first only the owner may use speech and AI. `/add` opens both for a person, `
 3. A feature is open to all (blacklist mode) or only to allowed people (whitelist mode). Speech and AI are separate: `/bantts` does not affect AI, `/banai` does not affect speech.
 4. Himeko never does for somebody what Discord does not let them do.
 
+### Several voice channels at once
+
+A Discord bot can only be in one voice channel of a server. `bot.instances` takes the tokens of up to nine further bots, ten with the main one. Each needs an application of its own, without privileged intents, and has to be invited; the log shows an invitation link when it connects. People go on using the commands of the main bot: `/join` picks a free one, and `/skip`, `/shutup` or `/247` act on the one in your channel. Settings, voices and the dictionary are shared, queues are not.
+
 ### Conversation
 
 Conversations are off until you set `intelligence` and at least one provider: [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/) on the Workers Free plan, [Kado](https://kado.so/docs), or any service with the chat completions interface of OpenAI, such as [Vireonix](https://vireonix.ai/docs), [FreeAI](https://www.freeai.com) or your own [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi). `config.example.yml` shows each of them.

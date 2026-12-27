@@ -307,7 +307,7 @@ impl Store {
                 "mode",
                 "server_settings",
                 "prefix",
-                "room",
+                "seat",
                 "knowledge",
                 "activity",
                 "outbox",

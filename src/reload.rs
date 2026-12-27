@@ -52,6 +52,10 @@ fn compare(old: &Config, new: &mut Config) -> (Vec<&'static str>, Vec<&'static s
         waiting.push("bot.token");
         new.bot.token = old.bot.token.clone();
     }
+    if old.bot.instances != new.bot.instances {
+        waiting.push("bot.instances");
+        new.bot.instances = old.bot.instances.clone();
+    }
     if old.storage != new.storage {
         waiting.push("storage");
         new.storage = old.storage.clone();
