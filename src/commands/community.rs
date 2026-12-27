@@ -231,13 +231,19 @@ fn options(call: &Call, longest: usize) -> Result<Vec<String>, Failure> {
     Ok(options)
 }
 
-fn question(call: &Call) -> String {
-    call.text("question").unwrap_or_default().to_owned()
+fn question(call: &Call) -> Result<String, Failure> {
+    let text = call.text("question").unwrap_or_default().trim();
+    if text.is_empty() {
+        return Err(Failure::refuse(
+            call.say("Câu hỏi đang trống.", "The question is empty."),
+        ));
+    }
+    Ok(text.to_owned())
 }
 
 async fn poll(call: &Call) -> Answer {
     let body = Poll {
-        question: question(call),
+        question: question(call)?,
         options: options(call, 80)?,
         multiple: call.boolean("multiple").unwrap_or(false),
         role: call.role("role"),
@@ -250,18 +256,13 @@ async fn poll(call: &Call) -> Answer {
 }
 
 async fn native(call: &Call) -> Answer {
-    if question(call).trim().is_empty() {
-        return Err(Failure::refuse(
-            call.say("Câu hỏi đang trống.", "The question is empty."),
-        ));
-    }
     let answers = options(call, 55)?
         .into_iter()
         .map(|option| CreatePollAnswer::new().text(option))
         .collect();
     let hours = u64::try_from(call.integer("hours").unwrap_or(24)).unwrap_or(24);
     let mut poll = CreatePoll::new()
-        .question(question(call))
+        .question(question(call)?)
         .answers(answers)
         .duration(Duration::from_secs(hours * 3600));
     if call.boolean("multiple").unwrap_or(false) {
@@ -283,7 +284,7 @@ async fn poll_close(call: &Call) -> Answer {
 
 async fn vote(call: &Call) -> Answer {
     let body = Vote {
-        question: question(call),
+        question: question(call)?,
         role: call.role("role"),
         quorum: usize::try_from(call.integer("quorum").unwrap_or(1)).unwrap_or(1),
         approval: u8::try_from(call.integer("approval").unwrap_or(51)).unwrap_or(51),
@@ -388,8 +389,14 @@ async fn suggestion_status(call: &Call) -> Answer {
 }
 
 async fn giveaway(call: &Call) -> Answer {
+    let prize = call.text("prize").unwrap_or_default().trim();
+    if prize.is_empty() {
+        return Err(Failure::refuse(
+            call.say("Phần thưởng đang trống.", "The prize is empty."),
+        ));
+    }
     let body = Giveaway {
-        prize: call.text("prize").unwrap_or_default().to_owned(),
+        prize: prize.to_owned(),
         winners: usize::try_from(call.integer("winners").unwrap_or(1)).unwrap_or(1),
         role: call.role("role"),
         drawn: None,
