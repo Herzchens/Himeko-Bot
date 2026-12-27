@@ -232,7 +232,58 @@ pub async fn run(spec: &'static Spec, call: &Call) -> Answer {
     if spec.effect == Effect::Destroys && !call.confirmed {
         return Ok(ask(spec, call));
     }
-    (spec.run)(call).await
+    let answer = (spec.run)(call).await;
+    if answer.is_ok() && changes_access(spec) {
+        tracing::info!(
+            target: crate::logging::EVENTS,
+            command = spec.path,
+            by = call.actor.user,
+            server = call.actor.server,
+            with = given(&call.args),
+            "access or settings of the bot were changed"
+        );
+    }
+    answer
+}
+
+/// Whether the owner wants to know that somebody used it.
+fn changes_access(spec: &Spec) -> bool {
+    let root = spec.path.split(' ').next().unwrap_or(spec.path);
+    spec.effect != Effect::Reads
+        && matches!(
+            root,
+            "access"
+                | "add"
+                | "remove"
+                | "mode"
+                | "banai"
+                | "unbanai"
+                | "bantts"
+                | "unbantts"
+                | "pardon"
+                | "reload"
+                | "settings"
+        )
+}
+
+/// The arguments without anything people wrote: IDs, choices and numbers.
+fn given(args: &crate::call::Args) -> String {
+    let shown = args.iter().filter_map(|(name, arg)| {
+        let value = match arg {
+            Arg::Integer(value) => value.to_string(),
+            Arg::Boolean(value) => value.to_string(),
+            Arg::User(id) => format!("user {id}"),
+            Arg::Role(id) => format!("role {id}"),
+            Arg::Channel(id) => format!("channel {id}"),
+            // Choices are short words of the bot, but only a check could tell.
+            Arg::Text(value) if value.len() <= 20 && !value.contains(char::is_whitespace) => {
+                value.clone()
+            }
+            Arg::Text(_) | Arg::File(_) | Arg::Message(_) => return None,
+        };
+        Some(format!("{name}={value}"))
+    });
+    shown.collect::<Vec<_>>().join(", ")
 }
 
 /// Whether the caller may use the command here and now.

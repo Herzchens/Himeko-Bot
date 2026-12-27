@@ -445,7 +445,33 @@ pub struct Logging {
     /// A Discord webhook in a private channel. Empty switches it off.
     pub webhook_url: Secret,
     pub webhook_level: Severity,
+    /// Other levels for single modules, such as `speech` or `bulletin`.
+    pub webhook_modules: BTreeMap<String, ModuleLevel>,
 }
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ModuleLevel {
+    Off,
+    Info,
+    Warn,
+    Error,
+}
+
+/// The first part of what a log entry comes from. `events` are starts, stops,
+/// reloads and changes of who may do what.
+pub const MODULES: &[&str] = &[
+    "app",
+    "boards",
+    "bulletin",
+    "commands",
+    "events",
+    "gateway",
+    "intelligence",
+    "registry",
+    "reload",
+    "speech",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -491,6 +517,7 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), Error> {
+        let modules = &self.logging.webhook_modules;
         let rule = |fine: bool, why: &'static str| {
             if fine {
                 Ok(())
@@ -501,6 +528,10 @@ impl Config {
         rule(
             is_token(&self.bot.token),
             "bot.token is not a Discord bot token",
+        )?;
+        rule(
+            modules.keys().all(|name| MODULES.contains(&name.as_str())),
+            "logging.webhook_modules names a module that does not exist",
         )?;
         rule(
             self.bot.instances.len() <= MOST_INSTANCES,

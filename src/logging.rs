@@ -1,7 +1,8 @@
 //! The log, and a copy of what matters in a private Discord channel.
 //!
 //! The terminal or journal stays the primary log. The webhook gets warnings
-//! and errors of the bot itself, never messages people wrote.
+//! and errors of the bot itself, and what an owner wants to know in any case
+//! ([`EVENTS`]), never messages people wrote.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -16,7 +17,10 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::app::Snapshot;
 use crate::call::shorten;
-use crate::config::{Config, Severity};
+use crate::config::{Config, Logging, ModuleLevel, Severity};
+
+/// Target of starts, stops, reloads and changes of who may do what.
+pub const EVENTS: &str = "himeko_bot::events";
 
 const QUEUE: usize = 256;
 static SENT: AtomicU64 = AtomicU64::new(0);
@@ -56,7 +60,7 @@ impl<S: Subscriber> Layer<S> for Webhook {
         }
         let config = self.config.get();
         if config.logging.webhook_url.is_empty()
-            || !passes(*data.level(), config.logging.webhook_level)
+            || !passes(data.target(), *data.level(), &config.logging)
         {
             return;
         }
@@ -78,13 +82,26 @@ impl<S: Subscriber> Layer<S> for Webhook {
     }
 }
 
-fn passes(level: Level, wanted: Severity) -> bool {
-    level
-        <= match wanted {
+/// The part of the bot an entry comes from.
+fn module(target: &str) -> &str {
+    let inner = target.strip_prefix("himeko_bot::").unwrap_or("app");
+    inner.split("::").next().unwrap_or(inner)
+}
+
+fn passes(target: &str, level: Level, wanted: &Logging) -> bool {
+    let most = match wanted.webhook_modules.get(module(target)) {
+        Some(ModuleLevel::Off) => return false,
+        Some(ModuleLevel::Info) => Level::INFO,
+        Some(ModuleLevel::Warn) => Level::WARN,
+        Some(ModuleLevel::Error) => Level::ERROR,
+        None if target == EVENTS => Level::INFO,
+        None => match wanted.webhook_level {
             Severity::Info => Level::INFO,
             Severity::Warn => Level::WARN,
             Severity::Error => Level::ERROR,
-        }
+        },
+    };
+    level <= most
 }
 
 #[derive(Default)]
@@ -282,6 +299,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn modules_have_their_own_levels() {
+        let logging = |modules: &str| {
+            let file = format!(
+                "bot: {{token: a.b.c, owner_id: 1}}\nlogging: {{webhook_modules: {{{modules}}}}}\n"
+            );
+            Config::parse(&file).map(|config| config.logging)
+        };
+        let usual = logging("").unwrap();
+        assert!(passes("himeko_bot::speech::rooms", Level::WARN, &usual));
+        assert!(!passes("himeko_bot::speech::rooms", Level::INFO, &usual));
+        assert!(passes(EVENTS, Level::INFO, &usual), "in any case");
+        assert!(passes("himeko_store", Level::ERROR, &usual));
+
+        let chosen = logging("speech: off, bulletin: error, gateway: info, events: off").unwrap();
+        assert!(!passes("himeko_bot::speech::rooms", Level::ERROR, &chosen));
+        assert!(!passes("himeko_bot::bulletin", Level::WARN, &chosen));
+        assert!(passes("himeko_bot::bulletin", Level::ERROR, &chosen));
+        assert!(passes("himeko_bot::gateway", Level::INFO, &chosen));
+        assert!(!passes(EVENTS, Level::INFO, &chosen));
+
+        assert!(logging("speach: off").is_err(), "a misspelt module");
+    }
+
+    #[test]
     fn secrets_and_signed_addresses_are_taken_out() {
         let config = Config::parse(
             "bot: {token: aa.bb.cc, owner_id: 1}\nlogging: {webhook_url: 'https://discord.com/api/webhooks/1/hush'}\n",
@@ -362,6 +403,13 @@ mod tests {
 
     #[test]
     fn levels_are_compared_the_right_way() {
+        let passes = |level, webhook_level| {
+            let wanted = Logging {
+                webhook_level,
+                ..Logging::default()
+            };
+            passes("himeko_bot::speech", level, &wanted)
+        };
         assert!(passes(Level::ERROR, Severity::Warn) && passes(Level::WARN, Severity::Warn));
         assert!(!passes(Level::INFO, Severity::Warn) && passes(Level::INFO, Severity::Info));
     }

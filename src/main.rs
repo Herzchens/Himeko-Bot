@@ -70,7 +70,11 @@ async fn main() -> ExitCode {
     himeko_bot::ensure_crypto_provider();
     let config = Arc::new(Snapshot::new(config));
     logging::start(Arc::clone(&config));
+    tracing::info!(target: logging::EVENTS, version = env!("CARGO_PKG_VERSION"), "starting");
     let result = serve(config, path.clone()).await;
+    if result.is_ok() {
+        tracing::info!(target: logging::EVENTS, "stopped as asked");
+    }
     if let Err(error) = &result {
         tracing::error!(%error, "stopped");
     }

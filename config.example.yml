@@ -132,3 +132,9 @@ logging:
   webhook_url: ""
   # info, warn or error
   webhook_level: warn
+  # Another level for single modules, or off: app, boards, bulletin, commands,
+  # gateway, intelligence, registry, reload, speech and events. Events are
+  # starts, stops, reloads and changes of who may do what; they come at every
+  # level unless you say otherwise here.
+  webhook_modules: {}
+  # webhook_modules: {bulletin: error, speech: off}
