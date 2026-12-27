@@ -105,6 +105,7 @@ impl Router {
     pub fn route(&self, text: &str, dictionary: &Dictionary) -> Vec<Segment> {
         // Letters may arrive apart from their marks, for example from macOS.
         let text: String = text.nfc().collect();
+        let text = super::stretch::shorten(&text, dictionary);
         let mut segments = Vec::<Segment>::new();
         for part in dictionary.parts(&text) {
             match part {
@@ -342,6 +343,15 @@ fn evidence(piece: &Piece<'_>, dictionary: &Dictionary) -> Option<Language> {
     }
 }
 
+pub(super) fn is_english(word: &str) -> bool {
+    ENGLISH.contains(&word.to_lowercase().as_str())
+}
+
+/// Whether the spelling itself is Vietnamese, or may be.
+pub(super) fn is_vietnamese(word: &str) -> bool {
+    has_vietnamese_mark(word) || could_be_vietnamese(word)
+}
+
 fn has_vietnamese_mark(text: &str) -> bool {
     const MARKED: &str = "áàảãạăắằẳẵặâấầẩẫậéèẻẽẹêếềểễệíìỉĩịóòỏõọôốồổỗộơớờởỡợúùủũụưứừửữựýỳỷỹỵđ";
     text.chars().flat_map(char::to_lowercase).any(|c| {
@@ -508,6 +518,11 @@ mod tests {
                 (Vietnamese, "nha"),
             ],
         );
+    }
+
+    #[test]
+    fn a_word_drawn_out_is_still_that_word() {
+        check("koooo biếttttt", &[(Vietnamese, "không biết")]);
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub mod chunk;
 pub mod dictionary;
 pub mod filter;
 pub mod language;
+mod stretch;
 
 use unicode_segmentation::UnicodeSegmentation;
 
