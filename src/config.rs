@@ -159,7 +159,7 @@ pub struct Intelligence {
     pub enabled: bool,
     /// Services that may answer, by a name of the operator's choice.
     pub providers: BTreeMap<String, AiProvider>,
-    /// Requests a day, for one person and for everybody.
+    /// Requests a day, for one person and for everybody. 0 means no limit.
     pub daily_per_user: u32,
     pub daily_total: u32,
     /// Part of the daily total that only direct questions may use, in percent.
@@ -191,6 +191,25 @@ impl Default for Intelligence {
             allow: BTreeSet::new(),
             answers: BTreeMap::new(),
         }
+    }
+}
+
+impl Intelligence {
+    /// Whether one person has had all their requests of the day.
+    pub const fn is_used_up(&self, used: u32) -> bool {
+        self.daily_per_user != 0 && used >= self.daily_per_user
+    }
+
+    /// The same for everybody together. What nobody asked for has to leave the
+    /// reserve alone.
+    pub fn is_spent(&self, used: u32, unasked: bool) -> bool {
+        let reserve = if unasked {
+            self.reserve_percent.min(100)
+        } else {
+            0
+        };
+        let most = u64::from(self.daily_total) * u64::from(100 - reserve) / 100;
+        self.daily_total != 0 && u64::from(used) >= most
     }
 }
 
@@ -534,6 +553,28 @@ mod tests {
         assert_eq!(providers.len(), 5);
         assert!(providers.values().all(|provider| provider.enabled));
         assert!(!format!("{providers:?}").contains("\"k\""));
+    }
+
+    #[test]
+    fn the_file_sets_the_limits_and_zero_lifts_them() {
+        let limits = |text: &str| {
+            let file = format!("bot: {{token: a.b.c, owner_id: 1}}\nintelligence: {{{text}}}\n");
+            Config::parse(&file).unwrap().intelligence
+        };
+        let ai = limits("daily_per_user: 2, daily_total: 10, reserve_percent: 50");
+        assert!(!ai.is_used_up(1) && ai.is_used_up(2));
+        assert!(!ai.is_spent(4, true) && ai.is_spent(5, true));
+        assert!(!ai.is_spent(9, false) && ai.is_spent(10, false));
+
+        let none = limits("daily_per_user: 0, daily_total: 0");
+        assert!(!none.is_used_up(u32::MAX));
+        assert!(!none.is_spent(u32::MAX, true) && !none.is_spent(u32::MAX, false));
+
+        // A small total whose share rounds to nothing is no missing limit.
+        assert!(limits("daily_total: 1").is_spent(0, true));
+        assert!(limits("daily_total: 5, reserve_percent: 100").is_spent(0, true));
+        let huge = limits("daily_total: 4294967295, reserve_percent: 0");
+        assert!(!huge.is_spent(u32::MAX - 1, true) && huge.is_spent(u32::MAX, true));
     }
 
     #[test]

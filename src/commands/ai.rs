@@ -541,14 +541,20 @@ async fn usage(call: &Call) -> Answer {
         call.app.store.usage_of_all(day).await?,
     );
     let config = call.app.config.get();
+    let of = |used: u32, limit: u32| {
+        if limit == 0 {
+            let none = call.say("không giới hạn", "no limit");
+            format!("**{used}** ({none})")
+        } else {
+            format!("**{used}/{limit}**")
+        }
+    };
     Ok(Reply::text(format!(
-        "{} **{}/{}**\n{} **{}/{}**\n{} <t:{}:t>",
+        "{} {}\n{} {}\n{} <t:{}:t>",
         call.say("Lượt của bạn hôm nay:", "Your requests today:"),
-        own.requests,
-        config.intelligence.daily_per_user,
+        of(own.requests, config.intelligence.daily_per_user),
         call.say("Lượt chung:", "Everybody's requests:"),
-        all.requests,
-        config.intelligence.daily_total,
+        of(all.requests, config.intelligence.daily_total),
         call.say("Tính lại lúc", "Starts over at"),
         (day + 1) * 86_400
     )))

@@ -62,7 +62,10 @@ pub async fn report(app: &App, shard: ShardId) -> Result<String, himeko_store::E
         "Intelligence: {} · {}/{} requests, {} units today · {} answered, {} failed · answer {}",
         if ai.enabled { "on" } else { "off" },
         usage.requests,
-        ai.daily_total,
+        match ai.daily_total {
+            0 => "no limit".to_owned(),
+            limit => limit.to_string(),
+        },
         usage.units,
         app.intelligence.health.played.load(load),
         app.intelligence.health.failed.load(load),

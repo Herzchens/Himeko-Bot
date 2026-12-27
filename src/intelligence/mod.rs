@@ -650,12 +650,7 @@ impl Intelligence {
         };
         let own = call.app.store.usage(day, user).await.map_err(broken)?;
         let all = call.app.store.usage_of_all(day).await.map_err(broken)?;
-        let total = if unasked {
-            ai.daily_total * (100 - u32::from(ai.reserve_percent.min(100))) / 100
-        } else {
-            ai.daily_total
-        };
-        if all.requests >= total {
+        if ai.is_spent(all.requests, unasked) {
             return Err(call
                 .say(
                     "Hôm nay mình hết lượt trò chuyện chung rồi, mai nhé.",
@@ -663,7 +658,7 @@ impl Intelligence {
                 )
                 .to_owned());
         }
-        if own.requests >= ai.daily_per_user && !call.is_owner() {
+        if ai.is_used_up(own.requests) && !call.is_owner() {
             return Err(call
                 .say(
                     "Bạn dùng hết lượt trò chuyện hôm nay rồi, mai mình nói chuyện tiếp nhé.",

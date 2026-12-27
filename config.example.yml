@@ -84,7 +84,8 @@ intelligence:
   #     daily_requests: 500 # optional, for every kind
   #     data: [question, functions]
 
-  # Requests a day
+  # Requests to AI a day, for one person (the bot owner is exempt) and for
+  # everybody together. 0 means no limit. /reload applies a change at once.
   daily_per_user: 40
   daily_total: 300
   # Percent of the total kept for direct questions
