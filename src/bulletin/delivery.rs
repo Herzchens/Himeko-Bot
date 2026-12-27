@@ -227,7 +227,7 @@ async fn deliver(app: &App, context: &Context, job: Vec<Due>) -> Result<(), hime
                 .delivered(sent, channel, alone.then_some(message), now())
                 .await
         }
-        // It ended before anybody was told.
+        // It ended before anybody was told, or the server switched news off.
         Ok(None) => app.store.undelivered(ids, None).await,
         Err(error) => {
             let give_up = is_final(&error) || attempts + 1 >= MOST_ATTEMPTS;
@@ -252,6 +252,12 @@ fn is_final(error: &Failure) -> bool {
     )
 }
 
+/// Whether the server still wants news. Whoever gets them privately does not
+/// depend on a server.
+async fn is_wanted(app: &App, due: &Due) -> Result<bool, himeko_store::Error> {
+    Ok(due.user != 0 || app.server(due.server).await?.is_enabled(Feature::Bulletin))
+}
+
 async fn send(
     app: &App,
     context: &Context,
@@ -259,6 +265,9 @@ async fn send(
     at: i64,
 ) -> Result<Option<(u64, u64)>, Failure> {
     let first = &job[0];
+    if !is_wanted(app, first).await? {
+        return Ok(None);
+    }
     let locale = if first.user == 0 {
         app.server(first.server).await?.locale
     } else {
@@ -498,6 +507,37 @@ mod tests {
             starts: None,
             ends: Some(100),
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_switched_news_off_gets_none() {
+        let config = crate::config::Config::parse("bot: {token: a.b.c, owner_id: 1}\n").unwrap();
+        let app = App::new(
+            Arc::new(crate::app::Snapshot::new(config)),
+            "config.yml".into(),
+            himeko_store::Store::in_memory().await.unwrap(),
+        )
+        .await
+        .unwrap();
+        let due = |server, user| Due {
+            id: 1,
+            item: item(Category::News),
+            server,
+            user,
+            channel: 5,
+            urgent: true,
+            attempts: 0,
+            sent: None,
+        };
+        assert!(is_wanted(&app, &due(7, 0)).await.unwrap());
+        app.change_server(7, |settings| {
+            settings.disabled.insert(Feature::Bulletin.name().into());
+        })
+        .await
+        .unwrap();
+        assert!(!is_wanted(&app, &due(7, 0)).await.unwrap());
+        assert!(is_wanted(&app, &due(8, 0)).await.unwrap(), "another server");
+        assert!(is_wanted(&app, &due(0, 9)).await.unwrap(), "a person");
     }
 
     #[test]
