@@ -15,6 +15,7 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::app::Snapshot;
+use crate::call::shorten;
 use crate::config::{Config, Severity};
 
 const QUEUE: usize = 256;
@@ -28,8 +29,17 @@ pub fn state() -> (u64, u64) {
 }
 
 enum Message {
-    Line(String),
+    Entry(Entry),
     Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+/// One logged event, already without secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    level: Level,
+    target: &'static str,
+    message: String,
+    fields: Vec<(&'static str, String)>,
 }
 
 struct Webhook {
@@ -52,18 +62,17 @@ impl<S: Subscriber> Layer<S> for Webhook {
         }
         let mut text = Text::default();
         event.record(&mut text);
-        let line = format!(
-            "**{}** `{}` {}{}",
-            data.level(),
-            data.target(),
-            text.message,
-            text.fields
-        );
-        if self
-            .queue
-            .try_send(Message::Line(redact(&line, &config)))
-            .is_err()
-        {
+        let entry = Entry {
+            level: *data.level(),
+            target: data.target(),
+            message: redact(&text.message, &config),
+            fields: text
+                .fields
+                .into_iter()
+                .map(|(name, value)| (name, redact(&value, &config)))
+                .collect(),
+        };
+        if self.queue.try_send(Message::Entry(entry)).is_err() {
             DROPPED.fetch_add(1, Relaxed);
         }
     }
@@ -81,17 +90,58 @@ fn passes(level: Level, wanted: Severity) -> bool {
 #[derive(Default)]
 struct Text {
     message: String,
-    fields: String,
+    fields: Vec<(&'static str, String)>,
 }
 
 impl Visit for Text {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        let _ = if field.name() == "message" {
-            write!(self.message, "{value:?}")
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            value.clone_into(&mut self.message);
         } else {
-            write!(self.fields, " {}={value:?}", field.name())
-        };
+            self.fields.push((field.name(), value.to_owned()));
+        }
     }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.record_str(field, &format!("{value:?}"));
+    }
+}
+
+/// Different entries in one message. With the lengths below they stay under
+/// the 6000 characters Discord takes in all embeds of a message.
+const ENTRIES: usize = 6;
+const LONGEST_NAME: usize = 200;
+const LONGEST_VALUE: usize = 700;
+
+/// One embed for each entry, with how often it came if that was more than once.
+fn embeds(batch: &[(Entry, usize)], at: jiff::Timestamp) -> serde_json::Value {
+    let all: Vec<_> = batch
+        .iter()
+        .map(|(entry, times)| {
+            let (sign, colour) = match entry.level {
+                Level::ERROR => ("🔴", 0xED_42_45),
+                Level::WARN => ("🟡", 0xFE_E7_5C),
+                _ => ("🔵", 0x58_65_F2),
+            };
+            let mut title = shorten(&format!("{sign} {}", entry.message), LONGEST_NAME);
+            if *times > 1 {
+                let _ = write!(title, " ×{times}");
+            }
+            let mut text = String::new();
+            for (field, content) in &entry.fields {
+                let content = shorten(&content.replace('`', "'"), 300);
+                let _ = writeln!(text, "**{field}:** `{content}`");
+            }
+            serde_json::json!({
+                "title": title,
+                "description": shorten(text.trim_end(), LONGEST_VALUE),
+                "color": colour,
+                "footer": { "text": entry.target.trim_start_matches("himeko_bot::") },
+                "timestamp": at.to_string(),
+            })
+        })
+        .collect();
+    serde_json::json!({ "embeds": all, "allowed_mentions": { "parse": [] } })
 }
 
 /// Takes out the secrets of the configuration, and queries of addresses, which
@@ -157,7 +207,7 @@ async fn deliver(mut lines: mpsc::Receiver<Message>, config: Arc<Snapshot<Config
         .build()
         .unwrap_or_default();
     while let Some(first) = lines.recv().await {
-        let mut batch = String::new();
+        let mut batch: Vec<(Entry, usize)> = Vec::new();
         let mut count = 0;
         let mut waiting = Vec::new();
         let mut next = Some(first);
@@ -165,11 +215,12 @@ async fn deliver(mut lines: mpsc::Receiver<Message>, config: Arc<Snapshot<Config
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
             match next.take() {
-                Some(Message::Line(line)) => {
+                Some(Message::Entry(entry)) => {
                     count += 1;
-                    let line = crate::call::shorten(&line, 600);
-                    batch.push_str(&line);
-                    batch.push('\n');
+                    match batch.iter_mut().find(|(known, _)| *known == entry) {
+                        Some((_, times)) => *times += 1,
+                        None => batch.push((entry, 1)),
+                    }
                 }
                 Some(Message::Flush(done)) => {
                     waiting.push(done);
@@ -177,7 +228,7 @@ async fn deliver(mut lines: mpsc::Receiver<Message>, config: Arc<Snapshot<Config
                 }
                 None => break,
             }
-            if batch.chars().count() > 1300 {
+            if batch.len() == ENTRIES {
                 break;
             }
             next = tokio::time::timeout_at(deadline, lines.recv())
@@ -186,7 +237,7 @@ async fn deliver(mut lines: mpsc::Receiver<Message>, config: Arc<Snapshot<Config
                 .flatten();
         }
         if count > 0 {
-            let sent = send(&web, &config, &batch).await;
+            let sent = send(&web, &config, &embeds(&batch, jiff::Timestamp::now())).await;
             if sent { &SENT } else { &DROPPED }.fetch_add(count, Relaxed);
         }
         for done in waiting {
@@ -195,15 +246,14 @@ async fn deliver(mut lines: mpsc::Receiver<Message>, config: Arc<Snapshot<Config
     }
 }
 
-async fn send(web: &reqwest::Client, config: &Snapshot<Config>, text: &str) -> bool {
-    let body = serde_json::json!({ "content": text, "allowed_mentions": { "parse": [] } });
+async fn send(web: &reqwest::Client, config: &Snapshot<Config>, body: &serde_json::Value) -> bool {
     for attempt in 0..4_u32 {
         // Read every time: a reload may have replaced it.
         let address = config.get().logging.webhook_url.clone();
         if address.is_empty() {
             return false;
         }
-        let wait = match web.post(address.expose()).json(&body).send().await {
+        let wait = match web.post(address.expose()).json(body).send().await {
             Ok(answer) if answer.status().is_success() => return true,
             Ok(answer) if answer.status().as_u16() == 429 => {
                 let after = answer
@@ -243,6 +293,71 @@ mod tests {
             clean,
             "failed (secret) at https://cdn.discordapp.com/a.png?… ((secret)) why?"
         );
+    }
+
+    fn entry(level: Level, message: &str, fields: &[(&'static str, &str)]) -> Entry {
+        Entry {
+            level,
+            target: "himeko_bot::intelligence::router",
+            message: message.into(),
+            fields: fields.iter().map(|(n, v)| (*n, (*v).into())).collect(),
+        }
+    }
+
+    #[test]
+    fn every_entry_is_an_embed_and_discord_takes_them_all() {
+        let fields = [("provider", "vireonix"), ("error", "answered `502`")];
+        let warning = entry(Level::WARN, "no answer", &fields);
+        let error = entry(Level::ERROR, "stopped", &[]);
+        let body = embeds(&[(warning, 2), (error, 1)], jiff::Timestamp::UNIX_EPOCH);
+        assert!(body.get("content").is_none());
+        let (first, second) = (&body["embeds"][0], &body["embeds"][1]);
+        assert_eq!(first["title"], "🟡 no answer ×2");
+        assert_eq!(first["color"], 0xFE_E7_5C);
+        assert_eq!(first["timestamp"], "1970-01-01T00:00:00Z");
+        assert_eq!(first["footer"]["text"], "intelligence::router");
+        assert_eq!(
+            first["description"],
+            "**provider:** `vireonix`\n**error:** `answered '502'`"
+        );
+        assert_eq!(second["title"], "🔴 stopped");
+        assert_eq!(second["color"], 0xED_42_45);
+
+        let long = "x".repeat(5000);
+        let all = [("a", long.as_str()), ("b", &long), ("c", &long)];
+        let batch = vec![(entry(Level::WARN, &long, &all), 1000); ENTRIES];
+        let body = embeds(&batch, jiff::Timestamp::UNIX_EPOCH);
+        let mut total = 0;
+        for embed in body["embeds"].as_array().unwrap() {
+            let length = |part: &serde_json::Value| part.as_str().unwrap().chars().count();
+            assert!(length(&embed["title"]) <= 256);
+            total += length(&embed["title"])
+                + length(&embed["description"])
+                + length(&embed["footer"]["text"]);
+        }
+        assert!(total < 5900, "{total}");
+    }
+
+    /// Needs `HIMEKO_LIVE_CONFIG`, and writes to the webhook in that file.
+    #[tokio::test]
+    #[ignore = "writes to Discord"]
+    async fn live_webhook() {
+        crate::ensure_crypto_provider();
+        let path = std::env::var("HIMEKO_LIVE_CONFIG").unwrap();
+        let config = Snapshot::new(Config::load(path.as_ref()).unwrap());
+        let fields = [
+            ("provider", "example"),
+            ("error", "the service answered 502"),
+        ];
+        let batch = [
+            (
+                entry(Level::WARN, "no answer (test of the log channel)", &fields),
+                2,
+            ),
+            (entry(Level::INFO, "nothing is wrong", &[]), 1),
+        ];
+        let body = embeds(&batch, jiff::Timestamp::now());
+        assert!(send(&reqwest::Client::new(), &config, &body).await);
     }
 
     #[test]
