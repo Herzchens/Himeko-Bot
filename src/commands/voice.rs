@@ -32,8 +32,8 @@ const INPUTS: &[Choice] = &[
     ("linked", "Các kênh đã liên kết", "Linked channels"),
     (
         "combined",
-        "Mọi kênh mà người nghe đều xem được",
-        "Any channel all listeners can read",
+        "Kênh đã liên kết và mọi kênh mà người nghe đều xem được",
+        "Linked channels and any channel all listeners can read",
     ),
 ];
 const ATTRIBUTIONS: &[Choice] = &[
@@ -1197,6 +1197,11 @@ async fn input(call: &Call) -> Answer {
     Ok(Reply::text(text))
 }
 
+/// Whether linked channels are read in this mode.
+const fn reads_linked(input: Input) -> bool {
+    matches!(input, Input::Linked | Input::Combined)
+}
+
 async fn link(call: &Call) -> Answer {
     let channel = call.channel_arg("channel").unwrap_or_default();
     let settings = call
@@ -1212,7 +1217,7 @@ async fn link(call: &Call) -> Answer {
             call.say("Tối đa 50 kênh.", "At most 50 channels."),
         ));
     }
-    if settings.speech.input != Input::Linked {
+    if !reads_linked(settings.speech.input) {
         return Ok(Reply::text(format!(
             "{} <#{channel}>. {}",
             call.say("Đã liên kết", "Linked"),
@@ -1243,8 +1248,8 @@ async fn unlink(call: &Call) -> Answer {
     let mut text = format!("{} <#{channel}>.", call.say("Đã bỏ liên kết", "Unlinked"));
     if settings.speech.input == Input::Combined {
         text.push_str(call.say(
-            " Mình vẫn đọc kênh này vì đang đọc mọi kênh mà người nghe xem được. Muốn chỉ đọc kênh đã liên kết, dùng `/speech input`.",
-            " I still read it, because I read every channel the listeners can see. To read linked channels only, use `/speech input`.",
+            " Mình chỉ còn đọc kênh này khi mọi người nghe đều xem được nó. Muốn chỉ đọc kênh đã liên kết, dùng `/speech input`.",
+            " I now read it only while every listener can see it. To read linked channels only, use `/speech input`.",
         ));
     }
     Ok(Reply::text(text))
@@ -1418,4 +1423,23 @@ async fn rejoin(call: &Call) -> Answer {
             "Off: after a restart you have to use `/join`, unless `/247` is on.",
         )
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Listeners may hear a channel that they cannot see, so whoever links it
+    /// has to be told in every mode in which that happens.
+    #[test]
+    fn linking_says_when_a_channel_is_read() {
+        let read = [
+            Input::Manual,
+            Input::VoiceChat,
+            Input::Linked,
+            Input::Combined,
+        ]
+        .map(reads_linked);
+        assert_eq!(read, [false, false, true, true]);
+    }
 }
