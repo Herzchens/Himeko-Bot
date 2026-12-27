@@ -1327,13 +1327,13 @@ async fn announce(call: &Call) -> Answer {
         .await?;
     Ok(Reply::text(if on {
         call.say(
-            "Đã bật: mình đọc ra ai vừa điều khiển việc đọc.",
-            "On: I say aloud who controls the reading.",
+            "Đã bật: khi ai đó dùng lệnh của bot khác, mình đọc “đã dùng một lệnh”.",
+            "On: when somebody uses a command of another bot, I say “used a command”.",
         )
     } else {
         call.say(
-            "Đã tắt: mình không đọc ra ai vừa điều khiển việc đọc.",
-            "Off: I do not say aloud who controls the reading.",
+            "Đã tắt: mình bỏ qua lệnh dành cho bot khác.",
+            "Off: I skip commands meant for other bots.",
         )
     }))
 }
