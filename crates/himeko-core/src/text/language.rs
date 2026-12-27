@@ -105,7 +105,7 @@ impl Router {
     pub fn route(&self, text: &str, dictionary: &Dictionary) -> Vec<Segment> {
         // Letters may arrive apart from their marks, for example from macOS.
         let text: String = text.nfc().collect();
-        let text = super::stretch::shorten(&text, dictionary);
+        let text = super::number::spell(&super::stretch::shorten(&text, dictionary));
         let mut segments = Vec::<Segment>::new();
         for part in dictionary.parts(&text) {
             match part {
