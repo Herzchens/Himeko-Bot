@@ -137,7 +137,14 @@ async fn rounds(
         turn.internal, turn.context
     ))];
     messages.extend(turn.history);
-    messages.push(Message::User(turn.question, turn.pictures));
+    let question = match guard::without_pasted_orders(&turn.question) {
+        Some(left) => {
+            untrusted = true;
+            left
+        }
+        None => turn.question,
+    };
+    messages.push(Message::User(question, turn.pictures));
     *request = Request {
         messages,
         functions: turn.functions,
