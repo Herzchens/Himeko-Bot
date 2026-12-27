@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use himeko_core::policy::{Effect, Feature, Rule, Scope, Subject, Target};
 use himeko_core::settings::{Attribution, Gender, Input, Speed};
-use serenity::all::{ChannelId, GetMessages, Permissions};
+use serenity::all::{ChannelId, GetMessages, Permissions, User};
 
 use super::run;
 use crate::call::{Answer, Call, Failure, Reply};
@@ -710,18 +710,25 @@ fn not_silenced(call: &Call) -> Result<(), Failure> {
 async fn say(call: &Call) -> Answer {
     not_silenced(call)?;
     let text = call.text("text").unwrap_or_default();
-    speak(call, crate::speech::plain(text)).await
+    speak(call, &call.user, crate::speech::plain(text)).await
 }
 
-async fn speak(call: &Call, text: String) -> Answer {
+/// Reads the words of `author` for whoever asks.
+async fn speak(call: &Call, author: &User, text: String) -> Answer {
     let (seat, room) = room(call)?;
+    let member = seat.server.member(&call.context, author.id).await;
+    // Webhooks and people who left are no members.
+    let name = member
+        .as_ref()
+        .map_or_else(|_| author.display_name(), |member| member.display_name());
     let milliseconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| u64::try_from(time.as_millis()).unwrap_or(0));
     let request = Request_ {
         server: seat.server,
         user: call.actor.user,
-        name: call.user.display_name(),
+        author: author.id.get(),
+        name,
         order: order_at(milliseconds),
         text,
         written: Instant::now(),
@@ -749,7 +756,7 @@ async fn read_aloud(call: &Call) -> Answer {
         _ => false,
     };
     if together {
-        return speak(call, text).await;
+        return speak(call, &message.author, text).await;
     }
     let settings = call.settings().await?;
     let pieces = match call

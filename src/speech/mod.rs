@@ -153,6 +153,7 @@ mod measurements {
                     let said = Said {
                         order,
                         user: 1,
+                        author: 1,
                         preview: String::new(),
                         pieces,
                         name: None,

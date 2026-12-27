@@ -59,7 +59,10 @@ pub struct Said {
     /// Discord's ID of the message, which grows with time. Events are handled
     /// side by side, so messages may arrive here in another order.
     pub order: u64,
+    /// Who had it read. That may be the words of somebody else.
     pub user: u64,
+    /// Whose words they are.
+    pub author: u64,
     /// Shown in the queue.
     pub preview: String,
     pub pieces: Vec<Piece>,
@@ -384,7 +387,7 @@ impl Session {
             state.current = None;
             if heard {
                 state.last = Some(Heard {
-                    user: item.said.user,
+                    user: item.said.author,
                     ended: self.started.elapsed().as_secs(),
                 });
             }
@@ -410,7 +413,7 @@ impl Session {
                 state.attribution,
                 state.silence,
                 state.last,
-                item.said.user,
+                item.said.author,
                 now,
             )
         };
@@ -612,6 +615,7 @@ mod tests {
         Said {
             order: ORDER.fetch_add(1, SeqCst) as u64,
             user,
+            author: user,
             preview: texts.concat(),
             pieces: texts.iter().map(|text| piece(text)).collect(),
             name: Some(piece(&format!("name{user}"))),
@@ -787,6 +791,21 @@ mod tests {
         let mut expected = expected.to_vec();
         expected.push(sum("d"));
         assert_eq!(room.heard(3000).await, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_author_is_named_and_not_who_asked() {
+        let room = room(Attribution::OnChange);
+        room.session.say(said(1, &["a"])).unwrap();
+        let theirs = Said {
+            author: 2,
+            name: Some(piece("name2")),
+            ..said(1, &["b"])
+        };
+        room.session.say(theirs).unwrap();
+        room.session.say(said(1, &["c"])).unwrap();
+        let expected = ["name1", "a", "name2", "b", "name1", "c"].map(sum);
+        assert_eq!(room.heard(5000).await, expected);
     }
 
     #[tokio::test(start_paused = true)]

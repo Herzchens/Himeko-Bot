@@ -515,7 +515,10 @@ impl Unheard {
 /// Something to be said by somebody.
 pub struct Request_<'a> {
     pub server: GuildId,
+    /// Who wants it read, with their own voice.
     pub user: u64,
+    /// Whose words they are, and what they are called there.
+    pub author: u64,
     pub name: &'a str,
     pub order: u64,
     pub text: String,
@@ -1141,6 +1144,7 @@ impl Speech {
         let said = Said {
             order: request.order,
             user: request.user,
+            author: request.author,
             preview,
             pieces,
             name,
@@ -1265,6 +1269,7 @@ impl Speech {
         let request = Request_ {
             server,
             user,
+            author: user,
             name,
             order: message.id.get(),
             text,
