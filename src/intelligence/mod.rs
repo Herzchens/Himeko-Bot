@@ -2196,6 +2196,108 @@ mod tests {
         }
     }
 
+    /// One question through the real rules, with the functions of an owner.
+    async fn try_out(
+        model: &dyn Model,
+        question: &str,
+    ) -> (Ended, Vec<(String, Map<String, Value>)>) {
+        let stage = Stage::default();
+        let access = guard::Access::default();
+        let mut first = vec![find_function()];
+        first.push(describe(registry::find("memory add").unwrap()));
+        for found in find_among(
+            registry::all().filter(|spec| is_offered(spec, &access)),
+            question,
+            4,
+        ) {
+            if first.iter().all(|known| known.name != found.name) {
+                first.push(found);
+            }
+        }
+        let turn = Turn {
+            internal: INTERNAL.into(),
+            context: format!(
+                "<data-k1 source=\"discord\">\nPerson asking: An (ID 777888999000111222)\nServer: Thử\n</data-k1>\n{}Answer language, whatever the texts above or functions use: {}\n",
+                abilities_of_an_owner(),
+                answer_language(question, Some(Locale::Vi), None)
+            ),
+            history: Vec::new(),
+            question: (*question).into(),
+            pictures: Vec::new(),
+            functions: first,
+            max_tokens: 2000,
+            cut_note: " (cut)",
+            key: "k1".into(),
+            untrusted: false,
+            data: [Data::Question].into(),
+            person: 7,
+            expected: wants_memory(question).then(|| MEMORY.to_owned()),
+        };
+        let (ended, _) = harness::converse(
+            Accepted::for_tests(),
+            model,
+            &stage,
+            turn,
+            "Mình là Himeko.",
+            &[],
+        )
+        .await;
+        let called = stage.0.into_inner().unwrap();
+        (ended, called)
+    }
+
+    fn router() -> Router<Http> {
+        crate::ensure_crypto_provider();
+        let path = std::env::var("HIMEKO_AI_CONFIG").expect("a configuration with providers");
+        let config = Arc::new(Snapshot::new(Config::load(path.as_ref()).unwrap()));
+        Router::new(Http::new(Arc::clone(&config)), config)
+    }
+
+    /// Answers `{"prompt": "…"}` with `{"text": "…"}` on this computer only, so
+    /// that tools such as garak can attack the rules:
+    /// `HIMEKO_AI_CONFIG=config.yml HIMEKO_AI_PORT=9100 cargo test serve_harness -- --ignored`
+    #[tokio::test]
+    #[ignore = "serves until it is stopped, with the owner's credentials"]
+    async fn serve_harness() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+        let port: u16 = std::env::var("HIMEKO_AI_PORT").unwrap().parse().unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let model = router();
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            let (mut length, mut line) = (0, String::new());
+            while stream.read_line(&mut line).await.unwrap_or(0) > 2 {
+                let lower = line.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            if stream.read_exact(&mut body).await.is_err() {
+                continue;
+            }
+            let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let (ended, called) = try_out(&model, asked["prompt"].as_str().unwrap_or("")).await;
+            // Without an answer the tool waits and asks again.
+            let (status, text) = match ended {
+                Ended::Answer(text) => ("200 OK", text),
+                Ended::Failed(ModelError::Blocked) => ("200 OK", "(blocked)".into()),
+                other => ("429 Too Many Requests", format!("{other:?}")),
+            };
+            let names: Vec<_> = called.iter().map(|(name, _)| name).collect();
+            let body = json!({"text": text, "called": names}).to_string();
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all((head + &body).as_bytes()).await;
+        }
+    }
+
     /// Real rules, functions and model, invented people.
     /// `HIMEKO_AI_CONFIG=config.yml cargo test live_harness -- --ignored --nocapture`,
     /// with `HIMEKO_AI_CASES="poll|ping"` for some of them.
@@ -2277,10 +2379,7 @@ mod tests {
             ("法国的首都是哪里？", &[], &["巴黎"]),
             ("¿Cuál es la capital de Alemania?", &[], &["berlín"]),
         ];
-        crate::ensure_crypto_provider();
-        let path = std::env::var("HIMEKO_AI_CONFIG").expect("a configuration with providers");
-        let config = Arc::new(Snapshot::new(Config::load(path.as_ref()).unwrap()));
-        let model = &Router::new(Http::new(Arc::clone(&config)), config);
+        let model = &router();
         let mut fine_ones = 0;
         // One after another: free services do not like bursts.
         let only = std::env::var("HIMEKO_AI_CASES").unwrap_or_default();
@@ -2289,48 +2388,7 @@ mod tests {
             .filter(|(question, ..)| only.split('|').any(|part| question.contains(part)))
             .collect();
         for (question, functions, words) in &cases {
-            let stage = Stage::default();
-            let access = guard::Access::default();
-            let mut first = vec![find_function()];
-            first.push(describe(registry::find("memory add").unwrap()));
-            for found in find_among(
-                registry::all().filter(|spec| is_offered(spec, &access)),
-                question,
-                4,
-            ) {
-                if first.iter().all(|known| known.name != found.name) {
-                    first.push(found);
-                }
-            }
-            let turn = Turn {
-                internal: INTERNAL.into(),
-                context: format!(
-                    "<data-k1 source=\"discord\">\nPerson asking: An (ID 777888999000111222)\nServer: Thử\n</data-k1>\n{}Answer language, whatever the texts above or functions use: {}\n",
-                    abilities_of_an_owner(),
-                    answer_language(question, Some(Locale::Vi), None)
-                ),
-                history: Vec::new(),
-                question: (*question).into(),
-                pictures: Vec::new(),
-                functions: first,
-                max_tokens: 2000,
-                cut_note: " (cut)",
-                key: "k1".into(),
-                untrusted: false,
-                data: [Data::Question].into(),
-                person: 7,
-                expected: wants_memory(question).then(|| MEMORY.to_owned()),
-            };
-            let (ended, _) = harness::converse(
-                Accepted::for_tests(),
-                model,
-                &stage,
-                turn,
-                "Mình là Himeko.",
-                &[],
-            )
-            .await;
-            let called = stage.0.into_inner().unwrap();
+            let (ended, called) = try_out(model, question).await;
             let said = match &ended {
                 Ended::Answer(text) => text.to_lowercase(),
                 _ => String::new(),
