@@ -358,7 +358,7 @@ impl AiProvider {
             _ if !self.models.is_empty() => self.models.clone(),
             ProviderKind::Cloudflare => vec![
                 model("@cf/google/gemma-4-26b-a4b-it", 60, true),
-                model("@cf/zai-org/glm-4.7-flash", 50, false),
+                model("@cf/zai-org/glm-4.7-flash", 20, false),
             ],
             ProviderKind::Kado => vec![model("kado", 50, true)],
             ProviderKind::Compatible => Vec::new(),
