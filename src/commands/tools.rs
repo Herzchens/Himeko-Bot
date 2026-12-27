@@ -432,18 +432,32 @@ fn plain(text: &str) -> String {
     himeko_core::greeting::escape(text)
 }
 
+/// Each item and its weight, if somebody gave any. One without a weight counts
+/// once.
+fn weights(items: &[String]) -> Option<Vec<(String, u32)>> {
+    let weight = |text: &str| {
+        let text = text.trim();
+        let whole = text.parse().ok();
+        whole.or_else(|| text.parse::<f64>().is_ok().then_some(0))
+    };
+    let mut any = false;
+    let read = items
+        .iter()
+        .map(|item| {
+            let given = item
+                .rsplit_once('=')
+                .and_then(|(name, given)| Some((name.trim().to_owned(), weight(given)?)));
+            any |= given.is_some();
+            given.unwrap_or_else(|| (item.clone(), 1))
+        })
+        .collect();
+    any.then_some(read)
+}
+
 async fn choice(call: &Call) -> Answer {
     let items = list(call.text("items").unwrap_or_default());
     let count = usize::try_from(call.integer("count").unwrap_or(1)).unwrap_or(1);
-    let weighted: Option<Vec<(String, u32)>> = items
-        .iter()
-        .map(|item| {
-            item.rsplit_once('=').and_then(|(name, weight)| {
-                Some((name.trim().to_owned(), weight.trim().parse().ok()?))
-            })
-        })
-        .collect();
-    let chosen = match weighted.filter(|items| !items.is_empty()) {
+    let chosen = match weights(&items) {
         Some(items) if count == 1 => vec![
             lottery::weighted(&mut rand::rng(), &items)
                 .map_err(|error| refused(call, &error))?
@@ -601,6 +615,26 @@ mod tests {
         for wrong in ["", "25:00", "tối nay", "12:60", "2026-02-30 10:00"] {
             assert!(parse(wrong, today).is_none(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn a_weight_may_be_left_out() {
+        let read = |items: &[&str]| {
+            let items: Vec<String> = items.iter().map(|item| (*item).to_owned()).collect();
+            weights(&items).map(|items| {
+                items
+                    .into_iter()
+                    .map(|(name, weight)| format!("{name}*{weight}"))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            read(&["pizza = 3", "bún", "phở=2"]).unwrap(),
+            ["pizza*3", "bún*1", "phở*2"]
+        );
+        assert_eq!(read(&["bún", "a=b"]), None, "nothing is weighted");
+        // Refused when it is drawn, because a weight is a whole number.
+        assert_eq!(read(&["a=1.5", "b=-1"]).unwrap(), ["a*0", "b*0"]);
     }
 
     #[test]
