@@ -733,7 +733,7 @@ mod tests {
 
     #[test]
     fn the_rules_survive_the_filter() {
-        let rules = super::super::INTERNAL;
+        let rules = super::super::instruction::INTERNAL;
         assert_eq!(guard::redact(rules, &[]), rules);
     }
 
