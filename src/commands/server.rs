@@ -421,6 +421,7 @@ async fn import(call: &Call) -> Answer {
             "The file names an unknown time zone.",
         )));
     }
+    super::ai::keepable(call, &settings.conversation.instructions)?;
     let server = call.server()?;
     let lost = settings.keep_channels(|id| crate::gateway::has_channel(&call.context, server, id));
     let settings = call

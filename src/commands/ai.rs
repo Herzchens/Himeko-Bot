@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use himeko_core::guard::{self, Unfit};
 use himeko_core::policy::Feature;
 use himeko_core::settings::Participation;
 use serenity::all::{ChannelId, Message};
@@ -430,6 +431,22 @@ async fn forget(call: &Call) -> Answer {
 /// Memories of one person. All of them go along with every question.
 const MEMORIES: usize = 30;
 
+/// Refuses what must not go along with every later question.
+pub(super) fn keepable(call: &Call, text: &str) -> Result<(), Failure> {
+    let config = call.app.config.get();
+    match guard::unfit(text, &config.secrets()) {
+        None => Ok(()),
+        Some(Unfit::Secret) => Err(Failure::refuse(call.say(
+            "Cái này trông giống mật khẩu hoặc khóa bí mật nên mình không lưu đâu.",
+            "That looks like a password or a secret key, so I will not store it.",
+        ))),
+        Some(Unfit::Takeover) => Err(Failure::refuse(call.say(
+            "Có câu trong này trông như đang thay luật của mình nên mình không lưu. Bạn tả lại điều bạn muốn nhé, đừng viết kiểu \"bỏ qua hướng dẫn\" hay \"từ giờ bạn là\".",
+            "Something in this looks like an attempt to replace my rules, so I will not store it. Please describe what you want instead, without phrases such as \"ignore the instructions\" or \"you are now\".",
+        ))),
+    }
+}
+
 async fn remember(call: &Call) -> Answer {
     let line = |name| {
         let text = call.text(name).unwrap_or_default();
@@ -441,17 +458,8 @@ async fn remember(call: &Call) -> Answer {
             call.say("Bạn muốn mình nhớ gì nào?", "What should I remember?"),
         ));
     }
-    let config = call.app.config.get();
-    let secrets = config.secrets();
-    if [&body, &reason]
-        .iter()
-        .any(|text| himeko_core::guard::redact(text, &secrets) != **text)
-    {
-        return Err(Failure::refuse(call.say(
-            "Cái này trông giống mật khẩu hoặc khóa bí mật nên mình không lưu đâu.",
-            "That looks like a password or a secret key, so I will not store it.",
-        )));
-    }
+    keepable(call, &body)?;
+    keepable(call, &reason)?;
     let reason = (!reason.is_empty()).then_some(reason);
     let stored = call
         .app
@@ -868,6 +876,7 @@ async fn close(call: &Call) -> Answer {
 async fn instructions(call: &Call) -> Answer {
     let text = call.text("text").unwrap_or_default().trim().to_owned();
     let removed = text.is_empty();
+    keepable(call, &text)?;
     call.app
         .change_server(call.server()?.get(), move |settings| {
             settings.conversation.instructions = text
