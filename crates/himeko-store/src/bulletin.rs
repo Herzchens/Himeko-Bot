@@ -254,12 +254,21 @@ fn due(connection: &Connection, now: i64, limit: usize) -> Result<Vec<Due>> {
          WHERE done = 0 AND due <= ?1 ORDER BY urgent DESC, due, outbox.id LIMIT ?2",
     )?;
     let mut rows = query.query(params![now, limit])?;
-    let mut due = Vec::new();
+    let (mut due, mut broken) = (Vec::new(), Vec::new());
     while let Some(row) = rows.next()? {
+        let id = row.get(0)?;
         let body: String = row.get(1)?;
+        let item = match serde_json::from_str(&body) {
+            Ok(item) => item,
+            Err(error) => {
+                tracing::error!(id, %error, "a stored piece of news cannot be read and is not sent");
+                broken.push(id);
+                continue;
+            }
+        };
         due.push(Due {
-            id: row.get(0)?,
-            item: serde_json::from_str(&body)?,
+            id,
+            item,
             server: row.get(2)?,
             user: row.get(3)?,
             channel: row.get(4)?,
@@ -267,6 +276,11 @@ fn due(connection: &Connection, now: i64, limit: usize) -> Result<Vec<Due>> {
             attempts: row.get(6)?,
             sent: row.get(7)?,
         });
+    }
+    drop(rows);
+    // It would come back every time and keep everybody else waiting.
+    for id in broken {
+        connection.execute("UPDATE outbox SET done = 1 WHERE id = ?1", [id])?;
     }
     Ok(due)
 }
@@ -578,6 +592,36 @@ mod tests {
         );
         store.unsubscribe(0, 1, ANY.into(), None).await.unwrap();
         assert_eq!(store.due_messages(5000, 10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn news_that_cannot_be_read_keeps_nobody_waiting() {
+        let store = Store::in_memory().await.unwrap();
+        subscribe(&store, 1, ANY, ANY, Delivery::Instant).await;
+        store
+            .record_news(found(vec![item("A", None), item("B", None)], Some(0), 1000))
+            .await
+            .unwrap();
+        store
+            .write(|tx| {
+                tx.execute("UPDATE bulletin SET body = '{' WHERE identity = 'A'", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let due = store.due_messages(1000, 10).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].item.identity, "B");
+        store
+            .delivered(
+                vec![(due[0].id, due[0].item.fingerprint())],
+                77,
+                Some(88),
+                1002,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.next_message().await.unwrap(), None);
     }
 
     #[tokio::test]
