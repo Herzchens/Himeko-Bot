@@ -1233,36 +1233,14 @@ impl Speech {
             skipped("nothing to say");
             return Ok(());
         }
-        let verdict = {
-            let mut watches = lock(&self.watches);
-            let now = crate::app::now();
-            if watches.len() > 2000 {
-                watches.retain(|_, watch| !watch.is_stale(now));
-            }
-            watches.entry((server.get(), user)).or_default().hear(
-                now,
-                &message.content,
-                &text,
-                &Limits::default(),
-            )
-        };
+        let verdict = self.flood(server, user, &message.content, &text);
         if verdict != Verdict::Fine {
             skipped("too much at once");
         }
         match verdict {
             Verdict::Fine => {}
             Verdict::Warned | Verdict::TooLong => {
-                let warning = if verdict == Verdict::TooLong {
-                    locale.pick(
-                        "Bạn gửi nhiều chữ quá nên mình đọc không kịp, mình bỏ qua tin này. Đợi khoảng 20 giây rồi nhắn tiếp nhé.",
-                        "That is more text than I can read in time, so I skipped this message. Wait about 20 seconds.",
-                    )
-                } else {
-                    locale.pick(
-                        "Bạn gửi quá nhanh hoặc lặp lại quá nhiều nên mình bỏ qua bớt. Tiếp tục thì mình sẽ tạm ngừng đọc cho bạn.",
-                        "You are sending too fast or repeating too much, so I am skipping some. If it goes on, I will stop reading yours for a while.",
-                    )
-                };
+                let warning = warning(verdict, locale);
                 tell(
                     context,
                     message.channel_id.get(),
@@ -1304,6 +1282,36 @@ impl Speech {
         Ok(())
     }
 
+    /// Notes what somebody wants read, and tells whether it is too much. What
+    /// they write and what they ask for by command count together.
+    pub fn flood(&self, server: GuildId, user: u64, raw: &str, spoken: &str) -> Verdict {
+        let mut watches = lock(&self.watches);
+        let now = crate::app::now();
+        if watches.len() > 2000 {
+            watches.retain(|_, watch| !watch.is_stale(now));
+        }
+        watches
+            .entry((server.get(), user))
+            .or_default()
+            .hear(now, raw, spoken, &Limits::default())
+    }
+
+    /// Stops reading for somebody, unless they own the bot.
+    pub async fn penalize(
+        &self,
+        app: &App,
+        user: u64,
+    ) -> Result<Option<Record>, himeko_store::Error> {
+        if app.policy.get().is_owner(user) {
+            return Ok(None);
+        }
+        let clean = i64::from(app.config.get().speech.clean_days) * 86_400;
+        let record = app.store.offend(user, crate::app::now(), clean).await?;
+        lock(&self.sanctions).insert(user, record);
+        self.silence(None, user);
+        Ok(Some(record))
+    }
+
     async fn punish(
         &self,
         app: &App,
@@ -1312,13 +1320,9 @@ impl Speech {
         locale: Locale,
     ) -> Result<(), crate::call::Failure> {
         let user = message.author.id.get();
-        if app.policy.get().is_owner(user) {
+        let Some(record) = self.penalize(app, user).await? else {
             return Ok(());
-        }
-        let clean = i64::from(app.config.get().speech.clean_days) * 86_400;
-        let record = app.store.offend(user, crate::app::now(), clean).await?;
-        lock(&self.sanctions).insert(user, record);
-        self.silence(None, user);
+        };
         let text = locale.pick(
             "spam nên mình ngừng đọc tin của bạn; mình sẽ đọc lại",
             "was flooding, so I stopped reading their messages; I will start again",
@@ -1330,6 +1334,21 @@ impl Speech {
         )
         .await;
         Ok(())
+    }
+}
+
+/// What whoever wants too much read is told the first time.
+pub const fn warning(verdict: Verdict, locale: Locale) -> &'static str {
+    if matches!(verdict, Verdict::TooLong) {
+        locale.pick(
+            "Bạn gửi nhiều chữ quá nên mình đọc không kịp, mình bỏ qua tin này. Đợi khoảng 20 giây rồi nhắn tiếp nhé.",
+            "That is more text than I can read in time, so I skipped this message. Wait about 20 seconds.",
+        )
+    } else {
+        locale.pick(
+            "Bạn gửi quá nhanh hoặc lặp lại quá nhiều nên mình bỏ qua bớt. Tiếp tục thì mình sẽ tạm ngừng đọc cho bạn.",
+            "You are sending too fast or repeating too much, so I am skipping some. If it goes on, I will stop reading yours for a while.",
+        )
     }
 }
 
@@ -1544,6 +1563,29 @@ mod tests {
         assert_eq!(left(), [seat(7, 0), seat(7, 1), seat(8, 0)], "a helper");
         speech.removed(&app, GuildId::new(7), 0).await;
         assert_eq!(left(), [seat(8, 0)], "the main account");
+    }
+
+    #[tokio::test]
+    async fn who_asks_for_too_much_is_warned_and_then_silenced() {
+        let config = crate::config::Config::parse("bot: {token: a.b.c, owner_id: 1}\n").unwrap();
+        let app = App::new(
+            Arc::new(crate::app::Snapshot::new(config)),
+            "config.yml".into(),
+            himeko_store::Store::in_memory().await.unwrap(),
+        )
+        .await
+        .unwrap();
+        let speech = &app.speech;
+        let ask = |server| speech.flood(GuildId::new(server), 5, "mua đi", "mua đi");
+        for _ in 0..Limits::default().repeats {
+            assert_eq!(ask(7), Verdict::Fine);
+        }
+        assert_eq!(ask(8), Verdict::Fine, "another server");
+        assert_eq!((ask(7), ask(7)), (Verdict::Warned, Verdict::Flooding));
+        assert!(speech.penalize(&app, 5).await.unwrap().is_some());
+        assert!(speech.is_silenced(5).is_some());
+        assert!(speech.penalize(&app, 1).await.unwrap().is_none());
+        assert!(speech.is_silenced(1).is_none(), "the owner of the bot");
     }
 
     #[test]

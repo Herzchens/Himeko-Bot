@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use himeko_core::flood::Verdict;
 use himeko_core::policy::{Effect, Feature, Rule, Scope, Subject, Target};
 use himeko_core::settings::{Attribution, Gender, Input, Speed};
 use serenity::all::{ChannelId, GetMessages, Permissions, User};
@@ -13,7 +14,7 @@ use crate::registry::{Choice, Kind, Opt, Spec};
 use crate::speech::audio;
 use crate::speech::rooms::{
     Choice as Account, NotJoined, Request_, Room, Seat, Speech, learn, listeners, lost,
-    own_channel, speakable,
+    own_channel, speakable, warning,
 };
 use crate::speech::session::order_at;
 
@@ -716,6 +717,17 @@ async fn say(call: &Call) -> Answer {
 /// Reads the words of `author` for whoever asks.
 async fn speak(call: &Call, author: &User, text: String) -> Answer {
     let (seat, room) = room(call)?;
+    let speech = &call.app.speech;
+    if !call.is_owner() {
+        match speech.flood(seat.server, call.actor.user, &text, &text) {
+            Verdict::Fine => {}
+            Verdict::Flooding => {
+                speech.penalize(&call.app, call.actor.user).await?;
+                not_silenced(call)?;
+            }
+            verdict => return Err(Failure::refuse(warning(verdict, call.locale))),
+        }
+    }
     let member = seat.server.member(&call.context, author.id).await;
     // Webhooks and people who left are no members.
     let name = member
