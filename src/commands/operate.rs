@@ -27,7 +27,7 @@ pub const COMMANDS: &[Spec] = &[
 ];
 
 async fn reload(call: &Call) -> Answer {
-    match crate::reload::reload(&call.app).await {
+    match crate::reload::reload(&call.app, call.locale).await {
         Ok(report) => Ok(Reply::text(report)),
         // The message never holds a value from the file.
         Err(error) => Err(Failure::refuse(format!(
@@ -42,6 +42,6 @@ async fn reload(call: &Call) -> Answer {
 
 async fn diagnostics(call: &Call) -> Answer {
     Ok(Reply::text(
-        crate::diagnostics::report(&call.app, call.context.shard_id).await?,
+        crate::diagnostics::report(&call.app, call.context.shard_id, call.locale).await?,
     ))
 }

@@ -1,5 +1,7 @@
 //! Applying a changed configuration while the bot runs.
 
+use himeko_core::settings::Locale;
+
 use crate::app::App;
 use crate::config::{self, Config};
 
@@ -12,7 +14,7 @@ pub enum Error {
 }
 
 /// Everything is read and checked first, and only then put in place.
-pub async fn reload(app: &App) -> Result<String, Error> {
+pub async fn reload(app: &App, locale: Locale) -> Result<String, Error> {
     let _one_at_a_time = app.changing.lock().await;
     let old = app.config.get();
     let mut new = Config::load(&app.config_path)?;
@@ -37,11 +39,15 @@ pub async fn reload(app: &App) -> Result<String, Error> {
             names.join(", ")
         }
     };
-    Ok(format!(
-        "Reloaded: rules, dictionary\nChanged: {}\nNeeds a restart: {}",
-        list(&changed),
-        list(&waiting)
-    ))
+    let (changed, waiting) = (list(&changed), list(&waiting));
+    Ok(match locale {
+        Locale::Vi => {
+            format!("Đã nạp lại: quyền, từ điển\nĐã đổi: {changed}\nCần khởi động lại: {waiting}")
+        }
+        Locale::En => {
+            format!("Reloaded: rules, dictionary\nChanged: {changed}\nNeeds a restart: {waiting}")
+        }
+    })
 }
 
 /// What differs, and what only a restart can change. The latter keeps its old
@@ -106,18 +112,23 @@ mod tests {
             "bot: {token: x.y.z, owner_id: 2}\nspeech: {provider: edge}\n",
         )
         .unwrap();
-        let report = reload(&app).await.unwrap();
+        let report = reload(&app, Locale::En).await.unwrap();
         assert!(
             report.contains("Changed: bot.owner_id, speech")
                 && report.contains("restart: bot.token"),
             "{report}"
         );
         assert!(!report.contains("x.y.z"));
+        let again = reload(&app, Locale::Vi).await.unwrap();
+        assert!(
+            again.contains("Đã đổi: —") && again.contains("khởi động lại: bot.token"),
+            "{again}"
+        );
         assert_eq!(app.config.get().bot.token.expose(), "a.b.c");
         assert!(app.policy.get().is_owner(2) && !app.policy.get().is_owner(1));
 
         std::fs::write(&path, "bot: {token: broken, owner_id: 3}\n").unwrap();
-        assert!(reload(&app).await.is_err());
+        assert!(reload(&app, Locale::En).await.is_err());
         assert!(app.policy.get().is_owner(2));
         assert_eq!(app.config.get().bot.owner_id, 2);
     }

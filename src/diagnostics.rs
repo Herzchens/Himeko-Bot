@@ -2,11 +2,18 @@
 
 use std::fmt::Write as _;
 
+use himeko_core::settings::Locale;
 use serenity::all::ShardId;
 
 use crate::app::App;
 
-pub async fn report(app: &App, shard: ShardId) -> Result<String, himeko_store::Error> {
+pub async fn report(
+    app: &App,
+    shard: ShardId,
+    locale: Locale,
+) -> Result<String, himeko_store::Error> {
+    let say = |vi, en| locale.pick(vi, en);
+    let (on, off) = (say("bật", "on"), say("tắt", "off"));
     let started = std::time::Instant::now();
     app.store.check().await?;
     let checked = started.elapsed().as_millis();
@@ -18,8 +25,9 @@ pub async fn report(app: &App, shard: ShardId) -> Result<String, himeko_store::E
         |time| format!("{} ms", time.as_millis()),
     );
     let mut text = format!(
-        "Himeko {} · up {}d {}h {}m\n",
+        "Himeko {} · {} {}d {}h {}m\n",
         crate::commands::version(),
+        say("đã chạy", "up"),
         up / 86_400,
         up % 86_400 / 3600,
         up % 3600 / 60
@@ -27,19 +35,37 @@ pub async fn report(app: &App, shard: ShardId) -> Result<String, himeko_store::E
     let process = process();
     let _ = writeln!(
         text,
-        "Memory {} · threads {} · CPU time {}",
-        process.0, process.1, process.2
+        "{} {} · {} {} · {} {}",
+        say("Bộ nhớ", "Memory"),
+        process.0,
+        say("luồng", "threads"),
+        process.1,
+        say("thời gian CPU", "CPU time"),
+        process.2
     );
     let shards = match app.shards.get() {
         Some(manager) => manager.runners.lock().await.len(),
         None => 0,
     };
-    let _ = writeln!(text, "Gateway: {shards} shard(s), heartbeat {heartbeat}");
-    let _ = writeln!(text, "Database: ok, checked in {checked} ms");
     let _ = writeln!(
         text,
-        "Rules {} · words {}",
+        "Gateway: {shards} shard, {} {heartbeat}",
+        say("nhịp", "heartbeat")
+    );
+    let _ = writeln!(
+        text,
+        "{} {checked} ms",
+        say(
+            "Cơ sở dữ liệu: ổn, kiểm tra trong",
+            "Database: ok, checked in"
+        )
+    );
+    let _ = writeln!(
+        text,
+        "{} {} · {} {}",
+        say("Luật truy cập", "Rules"),
         app.policy.get().rules().len(),
+        say("từ điển", "words"),
         app.dictionary.get().len()
     );
     let speech = &app.speech;
@@ -47,11 +73,16 @@ pub async fn report(app: &App, shard: ShardId) -> Result<String, himeko_store::E
     let load = std::sync::atomic::Ordering::Relaxed;
     let _ = writeln!(
         text,
-        "Speech: {:?} · {} channel(s) · {} read, {} failed · first sound {wait}",
+        "{}: {:?} · {} {} · {} {}, {} {} · {} {wait}",
+        say("Giọng nói", "Speech"),
         speech.synthesizer.provider(),
         speech.rooms().len(),
+        say("kênh thoại", "channel(s)"),
         speech.health.played.load(load),
+        say("tin đã đọc", "read"),
         speech.health.failed.load(load),
+        say("lỗi", "failed"),
+        say("tiếng đầu tiên", "first sound"),
     );
     let missing: Vec<String> = app
         .config
@@ -62,31 +93,48 @@ pub async fn report(app: &App, shard: ShardId) -> Result<String, himeko_store::E
         .map(|(account, _)| account.to_string())
         .collect();
     if !missing.is_empty() {
-        let _ = writeln!(text, "Instances not connected: {}", missing.join(", "));
+        let _ = writeln!(
+            text,
+            "{} {}",
+            say("Instance chưa kết nối:", "Instances not connected:"),
+            missing.join(", ")
+        );
     }
     if let Some((at, error)) = speech.synthesizer.last_error() {
-        let _ = writeln!(text, "Last speech error <t:{at}:R>: {error}");
+        let _ = writeln!(
+            text,
+            "{} <t:{at}:R>: {error}",
+            say("Lỗi giọng nói gần nhất", "Last speech error")
+        );
     }
     let ai = &config.intelligence;
     let _ = writeln!(
         text,
-        "Intelligence: {} · {}/{} requests, {} units today · {} answered, {} failed · answer {}",
-        if ai.enabled { "on" } else { "off" },
+        "Intelligence: {} · {} {}/{}, {} units · {} {}, {} {} · {} {}",
+        if ai.enabled { on } else { off },
+        say("lượt hôm nay", "requests today"),
         usage.requests,
         match ai.daily_total {
-            0 => "no limit".to_owned(),
+            0 => say("không giới hạn", "no limit").to_owned(),
             limit => limit.to_string(),
         },
         usage.units,
         app.intelligence.health.played.load(load),
+        say("câu đã trả lời", "answered"),
         app.intelligence.health.failed.load(load),
+        say("lỗi", "failed"),
+        say("trả lời trong", "answer"),
         waits(&app.intelligence.health),
     );
     for line in app.intelligence.providers() {
         let _ = writeln!(text, "{}", crate::call::shorten(&line, 160));
     }
     if let Some((at, error)) = app.intelligence.last_error() {
-        let _ = writeln!(text, "Last AI error <t:{at}:R>: {error}");
+        let _ = writeln!(
+            text,
+            "{} <t:{at}:R>: {error}",
+            say("Lỗi AI gần nhất", "Last AI error")
+        );
     }
     let (working, failing) = app.bulletin.health();
     let times = app
@@ -95,17 +143,26 @@ pub async fn report(app: &App, shard: ShardId) -> Result<String, himeko_store::E
         .await?;
     let _ = writeln!(
         text,
-        "Bulletin: {} · {working} source(s) ok, failing: {} · {}",
-        if config.bulletin.enabled { "on" } else { "off" },
+        "{}: {} · {working} {}: {} · {}",
+        say("Tin game", "Bulletin"),
+        if config.bulletin.enabled { on } else { off },
+        say("nguồn ổn, đang lỗi", "source(s) ok, failing"),
         if failing.is_empty() {
-            "none".to_owned()
+            say("không có", "none").to_owned()
         } else {
             crate::call::shorten(&failing.join(", "), 300)
         },
         crate::bulletin::delivery::latency(&times),
     );
     let log = crate::logging::state();
-    let _ = write!(text, "Log webhook: {} sent, {} dropped", log.0, log.1);
+    let _ = write!(
+        text,
+        "Webhook log: {} {}, {} {}",
+        log.0,
+        say("đã gửi", "sent"),
+        log.1,
+        say("bị bỏ", "dropped")
+    );
     Ok(text)
 }
 
