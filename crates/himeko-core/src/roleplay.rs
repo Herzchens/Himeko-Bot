@@ -8,9 +8,12 @@ pub enum Wish {
     Stop,
 }
 
-const PARTNERS: [(&str, Role); 4] = [
+const PARTNERS: [(&str, Role); 6] = [
     ("ban gai", Role::Girlfriend),
     ("ban trai", Role::Boyfriend),
+    // Himeko is a woman, unless it is said from the other side: see `wish`.
+    ("nguoi yeu", Role::Girlfriend),
+    ("ny", Role::Girlfriend),
     ("girlfriend", Role::Girlfriend),
     ("boyfriend", Role::Boyfriend),
 ];
@@ -39,6 +42,9 @@ pub fn wish(message: &str) -> Option<Wish> {
         "dung lam ban trai",
         "thoi lam ban gai",
         "thoi lam ban trai",
+        "dung lam nguoi yeu",
+        "thoi lam nguoi yeu",
+        "khong lam nguoi yeu",
         "ngung lam ban gai",
         "ngung lam ban trai",
         "khong lam ban gai",
@@ -69,6 +75,12 @@ pub fn wish(message: &str) -> Option<Wish> {
         ];
         let asked = plays.iter().any(|verb| has(&format!("{verb} {partner}")))
             || is_asked_to_be(&text, partner);
+        // "Làm người yêu em nhé" comes from somebody who wants an "anh".
+        let other_way = partner == "nguoi yeu"
+            && ["nguoi yeu em", "nguoi yeu cua em"]
+                .iter()
+                .any(|said| has(said));
+        let role = if other_way { Role::Boyfriend } else { role };
         asked.then_some(Wish::Start(role))
     })
 }
@@ -100,6 +112,8 @@ mod tests {
             ("lam ban gai t duoc ko", Role::Girlfriend),
             ("đóng vai bạn gái hôm nay nha", Role::Girlfriend),
             ("will you be my boyfriend?", Role::Boyfriend),
+            ("làm người yêu anh nhé", Role::Girlfriend),
+            ("làm người yêu em đi", Role::Boyfriend),
         ] {
             assert_eq!(wish(text), Some(Wish::Start(role)), "{text}");
         }

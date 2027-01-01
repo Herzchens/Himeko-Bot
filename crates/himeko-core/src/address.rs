@@ -168,7 +168,7 @@ fn wish(message: &str) -> Option<Option<Pair>> {
         "trai", "gái", "gai", "hai", "ba", "cả", "ca", "lớn", "nuôi", "nuoi", "ruột", "út", "kết",
     ];
     const NOT: &[&str] = &[
-        "đừng", "dung", "thôi", "thoi", "khỏi", "khoi", "hết", "ngừng", "bỏ",
+        "đừng", "dung", "không", "khỏi", "khoi", "hết", "ngừng", "bỏ",
     ];
     const OTHERS: &[&str] = &[
         "nó", "no", "ai", "họ", "ấy", "hắn", "người", "thằng", "con", "là",
@@ -180,11 +180,12 @@ fn wish(message: &str) -> Option<Option<Pair>> {
     let mut found = None;
     for index in 1..words.len() {
         let (before, word) = (at(index - 1), at(index));
-        // "thôi, làm anh tao đi" is no refusal.
+        // "thế thôi làm em gái anh" is no refusal, "thôi làm anh nữa" is.
+        let ends = (index..words.len().min(index + 7)).any(|near| at(near) == "nữa");
         let refused = (index.saturating_sub(3)..index)
             .rev()
             .take_while(|near| !at(*near).is_empty())
-            .any(|near| one_of(NOT, at(near)));
+            .any(|near| one_of(NOT, at(near)) || ends && matches!(at(near), "thôi" | "thoi"));
         let wished = match word {
             "xưng" | "xung" => {
                 let start = index + 1 + usize::from(matches!(at(index + 1), "hô" | "ho" | "là"));
@@ -267,14 +268,37 @@ pub fn is_wish(message: &str) -> bool {
     wish(message).is_some()
 }
 
-/// "em ơi" says it without asking for it.
+/// "em ơi" and "anh buồn quá" say it without asking for it.
 fn called(message: &str) -> Option<Pair> {
+    const ASKS: &[&str] = &[
+        "à", "hả", "không", "ko", "k", "chưa", "thế", "vậy", "nhỉ", "gì", "sao", "đâu", "ai",
+        "nào", "đi", "mấy",
+    ];
+    let ascii = message.is_ascii();
     let words = words(message);
-    words.windows(2).find_map(|two| {
-        (two[1] == "ơi")
-            .then(|| kin(&two[0], false))
+    let hailed = words.windows(2).find_map(|two| {
+        (matches!(two[1].as_str(), "ơi" | "iu") || ascii && two[1] == "oi")
+            .then(|| kin(&two[0], ascii))
             .flatten()
             .map(|own| with_own(own, None))
+    });
+    hailed.or_else(|| {
+        // "Anh Nam ốm rồi" is about somebody else, "anh ăn cơm chưa" asks her.
+        let named = message
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|word| word.starts_with(char::is_uppercase));
+        let last = words.iter().rev().find(|word| !word.is_empty())?;
+        let says = words.get(1).is_some_and(|word| word == "anh")
+            && words.get(2).is_some_and(|next| {
+                !THEIRS.contains(&next.as_str())
+                    && !matches!(
+                        next.as_str(),
+                        "" | "ấy" | "ta" | "em" | "chị" | "là" | "của" | "trai" | "hai"
+                    )
+            });
+        (says && !named && !message.contains('?') && !ASKS.contains(&last.as_str()))
+            .then(|| with_other("anh"))
     })
 }
 
@@ -298,9 +322,19 @@ pub fn agreed<'a>(
     messages: impl IntoIterator<Item = &'a str> + Clone,
     loosely: bool,
 ) -> Option<Pair> {
-    let mut pair = messages.clone().into_iter().find_map(|message| {
-        wish(message).or_else(|| loosely.then(|| called(message)).flatten().map(Some))
-    })??;
+    // What was asked for counts more than how somebody happened to call her.
+    let mut loose = None;
+    let mut asked = None;
+    for message in messages.clone() {
+        asked = wish(message);
+        if asked.is_some() {
+            break;
+        }
+        if loosely && loose.is_none() {
+            loose = called(message);
+        }
+    }
+    let mut pair = asked.flatten().or(loose)?;
     if pair.other.is_none() {
         pair.other = messages.into_iter().find_map(calls_themself);
     }
@@ -382,6 +416,40 @@ pub fn in_words(pair: Pair) -> String {
         |other| format!("the person \"{other}\""),
     );
     format!("in Vietnamese call yourself \"{}\" and {other}", pair.own)
+}
+
+/// A sentence of the bot itself, written with "mình" and "bạn", in the words of
+/// the pair. Nothing that somebody else wrote may go through here.
+pub fn reworded(text: &str, pair: Pair) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        let new = match word.as_str() {
+            "mình" | "Mình" => Some(pair.own),
+            "bạn" | "Bạn" => pair.other,
+            _ => None,
+        };
+        match new {
+            Some(new) if word.starts_with(char::is_uppercase) => {
+                let mut letters = new.chars();
+                out.extend(letters.next().into_iter().flat_map(char::to_uppercase));
+                out.push_str(letters.as_str());
+            }
+            Some(new) => out.push_str(new),
+            None => out.push_str(word),
+        }
+        word.clear();
+    };
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
 }
 
 /// What to say next to a message, before she gets it wrong.
@@ -519,6 +587,7 @@ mod tests {
             ("gọi mình là chị nhé", "em", "chị"),
             ("gọi tôi là em", "chị", "em"),
             ("thôi, làm anh tao đi", "anh", "em"),
+            ("thế thôi làm em gái anh", "em", "anh"),
         ] {
             assert_eq!(pair(message), Some(Some((own, other))), "{message}");
         }
@@ -558,6 +627,7 @@ mod tests {
             "xưng hô bình thường đi",
             "đừng gọi tao là em",
             "thôi khỏi làm anh",
+            "thôi làm anh tao nữa",
         ] {
             assert_eq!(agreed([back, "làm anh tao đi"], false), None, "{back}");
         }
@@ -605,5 +675,42 @@ mod tests {
         assert_eq!(agreed(["xưng hô bình thường đi", "em ơi"], true), None);
         assert_eq!(agreed(["bạn ơi", "mẹ ơi"], true), None);
         assert!(is_wish("gọi tao là em đi") && !is_wish("em ơi"));
+        let one = |message| agreed([message], true);
+        assert_eq!(one("anh buồn"), Some(with_other("anh")));
+        assert_eq!(one("chi oi e hoi cai nay voi"), Some(with_own("chị", None)));
+        for other in [
+            "anh ăn cơm chưa",
+            "anh giỏi thế",
+            "anh tao ốm rồi",
+            "anh Nam ốm rồi",
+            "anh ấy ốm rồi",
+            "anh",
+        ] {
+            assert_eq!(one(other), None, "{other}");
+        }
+        // Asked for earlier, it stays although the words could be read otherwise.
+        let brother = agreed(
+            ["anh thương ai nhất", "anh giỏi quá", "làm anh tao đi"],
+            true,
+        );
+        assert_eq!(brother, Some(with_own("anh", None)));
+    }
+
+    #[test]
+    fn sentences_of_the_bot_use_the_same_words() {
+        let said = "Bạn xem lại rồi xác nhận giúp mình nhé, chỉ bạn thấy thôi.";
+        assert_eq!(
+            reworded(said, MOTHER),
+            "Mẹ xem lại rồi xác nhận giúp con nhé, chỉ mẹ thấy thôi."
+        );
+        assert_eq!(
+            reworded(said, with_own("anh", None)),
+            "Em xem lại rồi xác nhận giúp anh nhé, chỉ em thấy thôi."
+        );
+        assert_eq!(
+            reworded("Mình chào bạn.", with_own("em", None)),
+            "Em chào bạn."
+        );
+        assert_eq!(reworded("Please confirm it.", MOTHER), "Please confirm it.");
     }
 }

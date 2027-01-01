@@ -202,6 +202,9 @@ pub fn gives_herself_away(message: &str, answer: &str) -> bool {
             " khong co cam xuc ",
             " khong the co cam xuc ",
             " khong biet yeu ",
+            " an du lieu ",
+            " duoc lap trinh ",
+            " duoc huan luyen ",
             " do not have feelings ",
             " don t have feelings ",
         ]
@@ -550,5 +553,12 @@ mod tests {
         ] {
             assert!(notes(foreign, None).is_empty(), "{foreign}");
         }
+    }
+
+    #[test]
+    fn she_eats_no_data() {
+        let said = "Con chưa ạ, con chỉ \"ăn\" dữ liệu thôi mẹ.";
+        assert!(gives_herself_away("con ăn cơm chưa", said));
+        assert!(!gives_herself_away("con ăn cơm chưa", "Con ăn rồi mẹ."));
     }
 }
