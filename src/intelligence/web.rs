@@ -178,11 +178,35 @@ impl Search {
     }
 }
 
+/// Whether a page from last week is too old to answer a question.
+pub fn is_of_today(query: &str) -> bool {
+    let query = query.to_lowercase();
+    [
+        "hôm nay",
+        "giá vàng",
+        "giá xăng",
+        "tỷ giá",
+        "tỉ giá",
+        "thời tiết",
+        "tỉ số",
+        "tỷ số",
+        "weather",
+        "score",
+        "today",
+    ]
+    .iter()
+    .any(|sign| query.contains(sign))
+}
+
 fn request(kind: SearchKind, query: &str) -> (&'static str, Value) {
     match kind {
         SearchKind::Tavily => (
             "https://api.tavily.com/search",
-            json!({"query": query, "max_results": CANDIDATES, "search_depth": "basic"}),
+            if is_of_today(query) {
+                json!({"query": query, "max_results": CANDIDATES, "search_depth": "basic", "time_range": "week"})
+            } else {
+                json!({"query": query, "max_results": CANDIDATES, "search_depth": "basic"})
+            },
         ),
         SearchKind::Exa => (
             "https://api.exa.ai/search",

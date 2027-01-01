@@ -2280,11 +2280,16 @@ impl<'a> Hands<'a> {
     async fn who(&self, query: &str, marks: &mut Marks) -> String {
         const PATIENCE: Duration = Duration::from_secs(6);
         // Old pages also say who somebody is "now".
-        let year = jiff::Timestamp::from_second(now())
-            .map(|time| time.strftime("%Y").to_string())
-            .ok()
+        let form = if web::is_of_today(query) {
+            "ngày %-d/%-m/%Y"
+        } else {
+            "%Y"
+        };
+        let date = crate::time::zone("Asia/Ho_Chi_Minh")
+            .zip(jiff::Timestamp::from_second(now()).ok())
+            .map(|(zone, time)| time.to_zoned_datetime(zone).strftime(form).to_string())
             .filter(|_| !query.starts_with("tiểu sử "));
-        let query = year.map_or(query.to_owned(), |year| format!("{query} {year}"));
+        let query = date.map_or(query.to_owned(), |date| format!("{query} {date}"));
         let found = tokio::time::timeout(PATIENCE, self.look_up(&query, marks.untrusted)).await;
         let Ok(Outcome::Data { text, .. }) = found else {
             return "The web could not be searched for this. Say in one or two sentences only what you are certain of, without dates, places, offices, prices or numbers, and that you could not check more.\n".into();
@@ -2292,7 +2297,7 @@ impl<'a> Hands<'a> {
         marks.data.insert(Data::Functions);
         marks.untrusted |= guard::is_takeover(&text);
         format!(
-            "The web was searched for this already; do not search again. Every date, place, office, price and number in your answer has to stand in these results. Leave out what does not, and say so if the person wants it. Give one link as <https://...>.\n{}\n",
+            "The web was searched for this already; do not search again. Every date, place, office, price and number in your answer has to stand in these results. Leave out what does not, and say so if the person wants it. If they ask about today and the newest result is from another day, begin with that day and say that there is nothing from today. Give one link as <https://...>.\n{}\n",
             guard::frame(&marks.key, "web search", &guard::without_takeovers(&text))
         )
     }
