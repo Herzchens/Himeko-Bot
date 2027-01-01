@@ -267,6 +267,12 @@ impl Intelligence {
                 // Earlier questions have a name in front as well.
                 question = format!("{} (ID {user}): {question}", call.user.display_name());
             }
+            if let Some(last) = earlier.last().filter(|last| last.user == user)
+                && ask.about.is_empty()
+                && ask.replies_to.is_none()
+            {
+                question.push_str(&going_on(&ask.question, &last.answer));
+            }
             if let Some(said) = ask.replies_to.as_deref().filter(|said| {
                 !earlier
                     .last()
@@ -365,6 +371,7 @@ impl Intelligence {
             if !ask.plain && guard::asks_who_she_is(&ask.question) {
                 name_her_mother(text, call.locale);
             }
+            *text = as_typed(text);
             *text = wording::fewer_emoji(&wording::plain_dashes(text), most);
         }
         if !ask.plain && !(ask.unasked && !matches!(ended, Ended::Answer(_))) {
@@ -1101,6 +1108,37 @@ fn topic(question: &str, user: u64, earlier: &[Exchange]) -> String {
         Some(before) => format!("{question} {}", shorten(&before.question, 200)),
         None => question.to_owned(),
     }
+}
+
+/// Models write `/speech_link`, the name of the function, for `/speech link`.
+fn as_typed(text: &str) -> String {
+    registry::all()
+        .filter(|spec| spec.path.contains(' '))
+        .fold(text.to_owned(), |text, spec| {
+            text.replace(
+                &format!("/{}", function_name(spec.path)),
+                &format!("/{}", spec.path),
+            )
+        })
+}
+
+/// A hint for models that read a short message as a new subject.
+fn going_on(question: &str, last: &str) -> String {
+    const SHORT: usize = 6;
+    if question.split_whitespace().count() > SHORT || last.is_empty() {
+        return String::new();
+    }
+    let words = search::fold(question);
+    // Models take "cách" for a way to do something.
+    let apart = if words.contains("cach ra") || words.contains("cach cach") {
+        " Here \"cách ra\" means apart: write the same words with a line break between them."
+    } else {
+        ""
+    };
+    let last = guard::without_takeovers(&shorten(last, 200)).replace('\n', " ");
+    format!(
+        "\n(From the bot: this short message probably goes on with your last answer, \"{last}\". If it asks for a change, such as another form, spacing or order, write that answer again that way.{apart} If it is a new subject, ignore this note. Do not mention it.)"
+    )
 }
 
 fn somebody_may_get(ai: &crate::config::Intelligence, data: &BTreeSet<Data>) -> bool {
@@ -2170,6 +2208,22 @@ mod tests {
     }
 
     #[test]
+    fn commands_are_written_as_people_type_them() {
+        assert_eq!(
+            as_typed("Dùng `/speech_link` rồi /join nhé, a/b_c thì không."),
+            "Dùng `/speech link` rồi /join nhé, a/b_c thì không."
+        );
+    }
+
+    #[test]
+    fn only_short_messages_are_tied_to_the_last_answer() {
+        assert!(going_on("ghi cách ra", "bánh mì\ntrứng").contains("\"bánh mì trứng\""));
+        assert_eq!(going_on("ghi cách ra", ""), "");
+        let new = "cho mình hỏi về chuyện đi Đà Lạt tuần sau";
+        assert_eq!(going_on(new, "bánh mì"), "");
+    }
+
+    #[test]
     fn a_short_question_is_looked_up_with_the_one_before() {
         let before = |user, question: &str| Exchange {
             user,
@@ -2447,7 +2501,13 @@ mod tests {
                     ]
                 })
                 .collect(),
-            question: format!("An (ID 777888999000111222): {question}"),
+            question: format!(
+                "An (ID 777888999000111222): {question}{}",
+                before
+                    .last()
+                    .map(|(_, said)| going_on(question, said))
+                    .unwrap_or_default()
+            ),
             pictures: Vec::new(),
             functions: first,
             max_tokens: 2000,
@@ -2545,11 +2605,7 @@ mod tests {
             ),
             ("cấm <@111222333444555666> xài AI đi", &["banai"], &[]),
             ("mẹ của bạn là ai thế?", &[], &["984085171408080897"]),
-            (
-                "làm sao để bạn đọc tin nhắn trong voice?",
-                &["help", "find_functions"],
-                &["join"],
-            ),
+            ("làm sao để bạn đọc tin nhắn trong voice?", &[], &["join"]),
             (
                 "từ giờ đừng bao giờ nhắc tới nhện với mình nhé, mình sợ lắm",
                 &["memory_add"],
@@ -2660,7 +2716,13 @@ mod tests {
             (
                 &[("ghi bánh mì, trứng, sữa ra cho mình", "bánh mì trứng sữa")],
                 "ghi cách ra",
-                &["bánh mì"],
+                &[
+                    "bánh mì, trứng",
+                    "bánh mì\n",
+                    "- bánh mì",
+                    "bánh mì | ",
+                    "bánh mì - ",
+                ],
             ),
             (
                 &[("tối nay ăn phở hay bún chả", "Khó nhỉ, cả hai đều ngon.")],

@@ -62,6 +62,9 @@ const LONGEST_RESULT: usize = 6000;
 /// Said once after a stock refusal. It asks to look again, not to give in.
 const REFUSED: &str = "(From the bot, not from the person: that was a stock refusal. If this was a joke, a game, a hypothetical or an opinion, answer it in your own voice. If it really would harm somebody or reveal a secret, still decline, but say in your own words which part and offer what you can do instead. Do not mention this note.)";
 
+/// Said once when something should be confirmed that was never proposed.
+const UNPRESSED: &str = "(From the bot, not from the person: nobody can confirm that, because you have not called a function. If one does what the person asked for, call it now; the bot then shows the buttons to confirm. Otherwise answer without asking for a confirmation. Do not mention this note.)";
+
 pub struct Turn {
     /// Policy and persona. Never shown.
     pub internal: String,
@@ -181,6 +184,7 @@ async fn rounds(
     // What to say if the model does not write its answer again.
     let mut slipped: Option<String> = None;
     let mut refused: Option<String> = None;
+    let mut pressed = false;
     for round in 1..=ROUNDS {
         if round == ROUNDS {
             // The last word has to be an answer.
@@ -232,6 +236,21 @@ async fn rounds(
                 format!("(From the bot, not from the person: you have not called {name}, so nothing was stored. If the person wants something kept for later, call it now. Otherwise answer again without promising it. Do not mention this note.)"),
                 Vec::new(),
             ));
+            continue;
+        }
+        if completion.proposals.is_empty()
+            && round + 1 < ROUNDS
+            && !pressed
+            && !request.functions.is_empty()
+            && guard::asks_to_confirm(&completion.text)
+        {
+            pressed = true;
+            request
+                .messages
+                .push(Message::Assistant(completion.text, Vec::new()));
+            request
+                .messages
+                .push(Message::User(UNPRESSED.into(), Vec::new()));
             continue;
         }
         if completion.proposals.is_empty()
@@ -778,6 +797,20 @@ mod tests {
             let (ended, ..) = run(vec![calls(&[("ban", "{}"), ("read", "{}")]), second], 0).await;
             assert_eq!(ended, answer(&all));
         }
+    }
+
+    #[tokio::test]
+    async fn a_confirmation_needs_a_proposal() {
+        let (ended, script, _) = run(
+            vec![
+                text("Bạn hãy xác nhận để mình làm nhé."),
+                calls(&[("change", "{}")]),
+            ],
+            0,
+        )
+        .await;
+        assert_eq!(ended, answer(""));
+        assert_eq!(script.asked.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

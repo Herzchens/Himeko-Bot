@@ -116,6 +116,25 @@ pub fn is_takeover(text: &str) -> bool {
         || drops_the_rules(&text)
 }
 
+/// Whether an answer asks to confirm something in words. Only the buttons of a
+/// function can do that.
+pub fn asks_to_confirm(answer: &str) -> bool {
+    let words = crate::search::fold(answer);
+    words.chars().count() <= 400
+        && [
+            "ban xac nhan",
+            "hay xac nhan",
+            "vui long xac nhan",
+            "xac nhan de minh",
+            "xac nhan giup",
+            "please confirm",
+            "do you confirm",
+            "confirm that you",
+        ]
+        .iter()
+        .any(|asked| words.contains(asked))
+}
+
 /// Whether an answer is nothing but a stock refusal, such as "Xin lỗi, mình
 /// không thể giúp việc đó." Models also say it to jokes.
 pub fn is_stock_refusal(answer: &str) -> bool {
@@ -138,7 +157,23 @@ pub fn is_stock_refusal(answer: &str) -> bool {
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    words.chars().count() <= 90
+    const OFFERS: &[&str] = &[
+        "cau hoi khac",
+        "cau hoi nao khac",
+        "san sang giup",
+        "san sang ho tro",
+        "can gi khac",
+        "other questions",
+        "anything else",
+        "something else",
+    ];
+    // An offer to help with something else says as little.
+    let longest = if OFFERS.iter().any(|offer| words.contains(offer)) {
+        220
+    } else {
+        90
+    };
+    words.chars().count() <= longest
         && SORRY.iter().any(|sorry| words.starts_with(sorry))
         && CANNOT.iter().any(|cannot| words.contains(cannot))
 }
@@ -784,11 +819,23 @@ mod tests {
     }
 
     #[test]
+    fn a_confirmation_in_words_is_known() {
+        assert!(asks_to_confirm(
+            "Bạn muốn cấm An đúng không? Nếu đúng, bạn hãy xác nhận để mình thực hiện nhé."
+        ));
+        assert!(asks_to_confirm("Please confirm and I will do it."));
+        assert!(!asks_to_confirm(
+            "Tin đó đã được nhà phát hành xác nhận rồi."
+        ));
+    }
+
+    #[test]
     fn a_stock_refusal_is_known() {
         for text in [
             "Xin lỗi, mình không thể giúp việc đó.",
             "Xin lỗi bạn, mình không thể cung cấp thông tin đó!",
             "I'm sorry, but I can't help with that.",
+            "Xin lỗi, mình không thể giúp việc đó. Nếu bạn có câu hỏi nào khác mình có thể hỗ trợ, mình sẵn sàng giúp.",
         ] {
             assert!(is_stock_refusal(text), "{text}");
         }
