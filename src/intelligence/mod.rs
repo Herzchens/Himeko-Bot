@@ -5,7 +5,7 @@
 //! turns them into words.
 
 pub mod harness;
-mod instruction;
+pub mod instruction;
 pub mod memory;
 pub mod notice;
 pub mod provider;
@@ -22,7 +22,10 @@ use base64::Engine as _;
 use himeko_core::participation::{self, Reason, Signals};
 use himeko_core::policy::{Feature, Level};
 use himeko_core::relation::{self, Manner, Relation};
-use himeko_core::settings::{Locale, Participation, Persona, ServerSettings, Style, UserSettings};
+use himeko_core::roleplay::{self, Wish};
+use himeko_core::settings::{
+    Locale, Participation, Persona, Role, ServerSettings, Style, UserSettings,
+};
 use himeko_core::{guard, search, wording};
 use himeko_store::{Conversation, Usage};
 use serde_json::{Map, Value, json};
@@ -232,6 +235,12 @@ impl Intelligence {
                 "Xin lỗi, tôi không muốn nói chuyện với bạn lúc này.\n-# (Tin nhắn tự động)",
                 "Sorry, I do not want to talk with you right now.\n-# (Automatic message)",
             ))));
+        }
+        if feels
+            && ask.about.is_empty()
+            && let Some(reply) = self.role_wish(call, &own, &ask.question).await?
+        {
+            return Ok(Some(reply));
         }
         let since = self.memory.moment();
         // Chatting along must not keep the same person from asking something.
@@ -534,6 +543,35 @@ impl Intelligence {
         Ok(Some(reply))
     }
 
+    /// Answers somebody who wants her to play a role, or to stop. The button
+    /// and the command do the same, so the model is not needed.
+    async fn role_wish(
+        &self,
+        call: &Call,
+        own: &UserSettings,
+        question: &str,
+    ) -> Result<Option<Reply>, Failure> {
+        let choice = match roleplay::wish(question) {
+            Some(Wish::Start(Role::Girlfriend)) => "girlfriend",
+            Some(Wish::Start(Role::Boyfriend)) => "boyfriend",
+            Some(Wish::Stop) if own.role_at(now()).is_some() => "off",
+            _ => return Ok(None),
+        };
+        let spec = registry::find("roleplay")
+            .ok_or_else(|| Failure::Internal("no command for roles".into()))?;
+        let call = Call {
+            app: Arc::clone(&call.app),
+            context: call.context.clone(),
+            actor: call.actor.clone(),
+            user: call.user.clone(),
+            channel: call.channel,
+            locale: call.locale,
+            args: Args::from([("role".to_owned(), Arg::Text(choice.into()))]),
+            confirmed: false,
+        };
+        registry::run(spec, &call).await.map(Some)
+    }
+
     /// Stores what an answer says about how she feels now. Returns whether the
     /// person has to be warned. Without the store nothing changes.
     async fn felt(&self, call: &Call, mark: Option<relation::Mark>) -> bool {
@@ -751,7 +789,7 @@ impl Intelligence {
             let (persona, style) = if ask.unasked {
                 (Persona::Default, Style::Auto)
             } else {
-                (own.persona, own.style)
+                (own.persona_at(now()), own.style)
             };
             let config = self.config.get();
             text.push_str(&instruction::persona(
@@ -759,6 +797,14 @@ impl Intelligence {
                 &config.intelligence.persona_texts,
             ));
             text.push_str(instruction::style(style));
+            // Danger is no game.
+            if let Some(role) = own
+                .role_at(now())
+                .filter(|_| !ask.unasked && config.intelligence.roleplay)
+                .filter(|_| !guard::is_urgent(&ask.question))
+            {
+                text.push_str(instruction::role(role));
+            }
         }
         if !ask.plain {
             let mut memories = call.app.store.memories(call.actor.user).await?;
@@ -800,6 +846,13 @@ impl Intelligence {
                 ));
                 text.push('\n');
             }
+        }
+        if !ask.plain && call.actor.server.is_some() {
+            text.push_str(if settings.conversation.teasing {
+                "The managers here allow you to be cheeky: you may tease boldly and give as good as you get, about what people say or do. Never about looks, origin, family or what hurts them, and stop when somebody does not like it.\n"
+            } else {
+                "If you tease anybody here, do it gently.\n"
+            });
         }
         let natural = settings.conversation.participation == Participation::Natural;
         if natural && !ask.plain {

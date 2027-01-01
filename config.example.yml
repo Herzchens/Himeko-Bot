@@ -115,6 +115,10 @@ intelligence:
   # How Himeko talks in servers with `/conversation mode natural`: tone, how far
   # teasing may go, examples. Empty means the built-in way. /reload applies it.
   chat_style: ""
+  # Whether people may ask her to play their girlfriend or boyfriend until the day
+  # ends. They confirm that they are 18. Check first that Discord and the services
+  # under providers allow it.
+  roleplay: false
   # A directory with files such as cold.md or older-sister.md that replace the
   # built-in words of a persona (/persona lists them). /reload reads them again.
   personas: ""

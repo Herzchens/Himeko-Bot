@@ -38,6 +38,7 @@ This list is made from the command table by a test. Options in `[ ]` may be left
 | `/memory remove id` | Delete something Himeko remembers about you | Everyone |
 | `/memory clear` | Delete everything Himeko remembers about you | Everyone |
 | `/persona [name] [style]` | Choose how Himeko behaves and words things with you | Everyone |
+| `/roleplay role` | Have Himeko play your girlfriend or boyfriend until the day ends (18+) | Everyone |
 | `/usage` | Your AI use today | Everyone |
 
 ## Assistance
@@ -179,6 +180,7 @@ This list is made from the command table by a test. Options in `[ ]` may be left
 | `/speech rejoin enabled` | Return after a lost connection or a restart | Server |
 | `/banai user [everywhere]` | Ban somebody from AI | Server |
 | `/unbanai user [everywhere]` | Lift an AI ban | Server |
+| `/conversation teasing enabled` | Let Himeko be cheeky in this server | Server |
 | `/conversation mode mode` | When Himeko speaks up | Server |
 | `/conversation open channel` | Let Himeko speak up in a channel | Server |
 | `/conversation close channel` | Himeko only answers when addressed there | Server |

@@ -148,6 +148,14 @@ impl Persona {
     }
 }
 
+/// Whom Himeko plays for somebody who asked for it. Only ever for a while.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Girlfriend,
+    Boyfriend,
+}
+
 /// How answers are worded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -363,6 +371,8 @@ pub struct ConversationSettings {
     pub channels: BTreeSet<u64>,
     /// Added to the persona for this server.
     pub instructions: String,
+    /// Whether she may be cheeky here and not only tease gently.
+    pub teasing: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -570,6 +580,25 @@ pub struct UserSettings {
     pub terms: u32,
     pub persona: Persona,
     pub style: Style,
+    /// The role and when it ends.
+    pub role: Option<(Role, i64)>,
+}
+
+impl UserSettings {
+    pub fn role_at(&self, now: i64) -> Option<Role> {
+        self.role
+            .filter(|(_, until)| *until > now)
+            .map(|(role, _)| role)
+    }
+
+    /// Nobody young and no brother or sister ever plays somebody's partner.
+    pub fn persona_at(&self, now: i64) -> Persona {
+        if self.role_at(now).is_some() && self.persona.is_minor_or_family() {
+            Persona::Default
+        } else {
+            self.persona
+        }
+    }
 }
 
 #[cfg(test)]
@@ -593,6 +622,24 @@ mod tests {
         assert!(old.stays(9));
         old.set_stay(1, false, &[1, 2]);
         assert!(!old.stays(1) && old.stays(2) && !old.stays(9));
+    }
+
+    #[test]
+    fn a_role_ends_and_is_never_played_by_a_young_persona() {
+        for persona in Persona::ALL {
+            let user = UserSettings {
+                persona,
+                role: Some((Role::Girlfriend, 100)),
+                ..UserSettings::default()
+            };
+            assert!(!user.persona_at(99).is_minor_or_family());
+            assert_eq!(user.role_at(100), None);
+            assert_eq!(user.persona_at(100), persona);
+        }
+        assert!(
+            Persona::TeenMale.is_minor_or_family() && Persona::YoungerSister.is_minor_or_family()
+        );
+        assert!(!Persona::AdultFemale.is_minor_or_family());
     }
 
     #[test]

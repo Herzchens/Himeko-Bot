@@ -197,6 +197,8 @@ pub struct Intelligence {
     pub keep_conversations_days: u16,
     /// How she talks where she chats like a member. Empty means the built-in way.
     pub chat_style: String,
+    /// Whether adults may ask her to play their partner for a day.
+    pub roleplay: bool,
     /// A directory with files such as `cold.md` that replace the built-in words
     /// of a persona. Empty means none.
     pub personas: PathBuf,
@@ -222,6 +224,7 @@ impl Default for Intelligence {
             reserve_percent: 50,
             keep_conversations_days: 0,
             chat_style: String::new(),
+            roleplay: false,
             personas: PathBuf::new(),
             persona_texts: BTreeMap::new(),
             deny: BTreeSet::new(),

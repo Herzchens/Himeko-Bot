@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use himeko_core::guard::{self, Unfit};
 use himeko_core::policy::Feature;
-use himeko_core::settings::{Participation, Persona, Style, UserSettings};
+use himeko_core::settings::{Participation, Persona, Role, Style, UserSettings};
 use serenity::all::{ChannelId, Message};
 
 use super::run;
@@ -34,6 +34,11 @@ const PERSONAS: &[Choice] = &[
     ("energetic", "Nhiệt huyết, hoạt bát", "Energetic"),
     ("lazy", "Lười biếng, ung dung", "Lazy"),
     ("dramatic", "Kịch tính, khoa trương", "Dramatic"),
+];
+const ROLES: &[Choice] = &[
+    ("girlfriend", "Bạn gái", "Girlfriend"),
+    ("boyfriend", "Bạn trai", "Boyfriend"),
+    ("off", "Dừng nhập vai", "Stop"),
 ];
 const WORDINGS: &[Choice] = &[
     ("auto", "Tự điều chỉnh", "Automatic"),
@@ -208,6 +213,18 @@ pub const COMMANDS: &[Spec] = &[
     .changes()
     .private(),
     Spec::new(
+        "roleplay",
+        Feature::Intelligence,
+        "Nhờ Himeko nhập vai bạn gái hoặc bạn trai tới hết ngày (từ 18 tuổi)",
+        "Have Himeko play your girlfriend or boyfriend until the day ends (18+)",
+        run!(roleplay),
+    )
+    .options(&[Opt::new("role", Kind::Text(12), "Vai", "Role")
+        .required()
+        .choices(ROLES)])
+    .changes()
+    .by_hand(),
+    Spec::new(
         "usage",
         Feature::Intelligence,
         "Lượt AI bạn đã dùng hôm nay",
@@ -299,6 +316,13 @@ pub const COMMANDS: &[Spec] = &[
         run!(unban),
     )
     .options(&[USER, EVERYWHERE]),
+    setting(
+        "conversation teasing",
+        "Cho phép Himeko cà khịa trong máy chủ",
+        "Let Himeko be cheeky in this server",
+        run!(teasing),
+    )
+    .options(&[Opt::new("enabled", Kind::Boolean, "Bật?", "On?").required()]),
     setting(
         "conversation mode",
         "Khi nào Himeko lên tiếng",
@@ -836,6 +860,63 @@ fn saved(call: &Call) -> Reply {
     Reply::text(call.say("Đã lưu.", "Saved."))
 }
 
+/// Starting asks for the age first, every time.
+async fn roleplay(call: &Call) -> Answer {
+    let role = match call.text("role") {
+        Some("girlfriend") => Role::Girlfriend,
+        Some("boyfriend") => Role::Boyfriend,
+        _ => {
+            call.app
+                .change_user(call.actor.user, |user: &mut UserSettings| user.role = None)
+                .await?;
+            return Ok(Reply::text(call.say(
+                "Mình dừng nhập vai rồi nhé.",
+                "I have stopped playing the role.",
+            )));
+        }
+    };
+    if !call.app.config.get().intelligence.roleplay {
+        return Err(Failure::refuse(call.say(
+            "Chủ bot chưa bật nhập vai.",
+            "The bot owner has not switched on roleplay.",
+        )));
+    }
+    if call.actor.user == crate::intelligence::instruction::MOTHER {
+        return Err(Failure::refuse(call.say(
+            "Mẹ của Himeko không dùng vai này được.",
+            "Himeko's mother cannot use this role.",
+        )));
+    }
+    let own = call.app.user(call.actor.user).await?;
+    if Accepted::by(&own).is_none() {
+        return Err(Failure::Terms);
+    }
+    if !call.confirmed {
+        let spec = crate::registry::find("roleplay")
+            .ok_or_else(|| Failure::Internal("no command for roles".into()))?;
+        let mut reply = crate::registry::ask(spec, call);
+        reply.content = format!(
+            "{}\n{}",
+            call.say(
+                "Chỉ dành cho người từ 18 tuổi. Bấm xác nhận nghĩa là bạn đã đủ 18 tuổi. Đây chỉ là trò nhập vai, tự tắt khi hết ngày; nói \"dừng nhập vai\" để tắt sớm.",
+                "For people who are 18 or older. By confirming you say that you are. It is only a game and ends with the day; say \"stop roleplay\" to end it sooner.",
+            ),
+            reply.content,
+        );
+        return Ok(reply);
+    }
+    let until = crate::time::end_of_day(own.timezone.as_deref(), now());
+    call.app
+        .change_user(call.actor.user, move |user: &mut UserSettings| {
+            user.role = Some((role, until));
+        })
+        .await?;
+    Ok(Reply::text(format!(
+        "{} <t:{until}:t>.",
+        call.say("Được, mình nhập vai tới", "All right, until")
+    )))
+}
+
 /// Without anything to change it shows what is set.
 async fn persona(call: &Call) -> Answer {
     let chosen = call.text("name").and_then(Persona::from_id);
@@ -887,6 +968,26 @@ async fn mode(call: &Call) -> Answer {
         ));
     }
     Ok(reply)
+}
+
+async fn teasing(call: &Call) -> Answer {
+    let on = call.boolean("enabled").unwrap_or_default();
+    call.app
+        .change_server(call.server()?.get(), move |settings| {
+            settings.conversation.teasing = on
+        })
+        .await?;
+    Ok(Reply::text(if on {
+        call.say(
+            "Từ giờ mình được cà khịa ở máy chủ này.",
+            "I may be cheeky in this server from now on.",
+        )
+    } else {
+        call.say(
+            "Từ giờ mình chỉ trêu nhẹ ở máy chủ này.",
+            "I will only tease gently in this server from now on.",
+        )
+    }))
 }
 
 async fn open(call: &Call) -> Answer {

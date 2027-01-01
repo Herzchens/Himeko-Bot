@@ -11,6 +11,7 @@ pub mod participation;
 pub mod policy;
 pub mod prefix;
 pub mod relation;
+pub mod roleplay;
 pub mod sanction;
 pub mod search;
 pub mod settings;

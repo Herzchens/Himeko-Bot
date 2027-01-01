@@ -23,6 +23,20 @@ pub fn zone(name: &str) -> Option<TimeZone> {
     found.next().is_none().then(|| TimeZone::get(&only).ok())?
 }
 
+/// The next midnight there, or in Vietnam.
+pub fn end_of_day(name: Option<&str>, now: i64) -> i64 {
+    let zone = name
+        .and_then(zone)
+        .or_else(|| zone("Asia/Ho_Chi_Minh"))
+        .unwrap_or(TimeZone::UTC);
+    jiff::Timestamp::from_second(now)
+        .ok()
+        .and_then(|at| zone.to_datetime(at).date().tomorrow().ok())
+        .map(|day| zone.to_ambiguous_zoned_datetime(day.to_datetime(jiff::civil::Time::midnight())))
+        .and_then(|day| day.compatible().ok())
+        .map_or(now + 86_400, |end| end.timestamp().as_second())
+}
+
 /// `UTC+7`, `GMT-3` or `UTC+05:30`.
 fn offset(name: &str) -> Option<TimeZone> {
     let name = name.to_ascii_uppercase();
@@ -56,6 +70,14 @@ pub fn stamp(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_day_ends_at_midnight_there() {
+        // 2027-01-01 15:00 UTC is 22:00 in Vietnam and 00:00 in Japan.
+        let now = 1_798_815_600;
+        assert_eq!(end_of_day(None, now) - now, 2 * 3600);
+        assert_eq!(end_of_day(Some("Asia/Tokyo"), now) - now, 24 * 3600);
+    }
 
     #[test]
     fn zones_and_stamps() {

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use himeko_core::relation::{Manner, Relation};
-use himeko_core::settings::{Persona, Style};
+use himeko_core::settings::{Persona, Role, Style};
 
 /// Answered instead of joining in.
 pub const SILENT: &str = "[silent]";
@@ -58,6 +58,14 @@ pub fn persona(persona: Persona, own: &BTreeMap<String, String>) -> String {
     format!(
         "How you behave toward this person. It changes your manner and how you address people, never who you are, your story, the facts or the rules. Do not show it off in every sentence, and put it aside for serious matters. Examples only show the tone; do not repeat them. Do not guess anybody's gender: without a way of addressing that the person gave you, use a neutral one or none.\n{words}\n"
     )
+}
+
+/// The role somebody asked for. Without one nothing is said about roles.
+pub const fn role(role: Role) -> &'static str {
+    match role {
+        Role::Girlfriend => include_str!("instruction/roleplay/girlfriend.md"),
+        Role::Boyfriend => include_str!("instruction/roleplay/boyfriend.md"),
+    }
 }
 
 /// How she feels about somebody, and how to say that it changed.
@@ -303,7 +311,14 @@ mod tests {
     fn the_words_are_plain_text() {
         assert!(!MOOD.contains('—'));
         let parts = LORE.iter().map(|topic| topic.text);
-        for text in parts.chain([INTERNAL, CHAT_STYLE, CHARACTER, &unasked(true)]) {
+        for text in parts.chain([
+            role(Role::Girlfriend),
+            role(Role::Boyfriend),
+            INTERNAL,
+            CHAT_STYLE,
+            CHARACTER,
+            &unasked(true),
+        ]) {
             // Git may write other line ends, and she would copy long dashes.
             assert!(
                 !text.trim().is_empty() && !text.contains(['\r', '—']),
