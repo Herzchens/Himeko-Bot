@@ -152,7 +152,13 @@ fn is_chat(message: &str, words: &[String], text: &str) -> bool {
         "make",
         "help",
     ];
-    (1..=12).contains(&words.len())
+    // The words above are Vietnamese and English. What cannot be read here may
+    // well be a question.
+    let readable = message
+        .chars()
+        .all(|c| !c.is_alphabetic() || c < '\u{250}' || ('\u{1e00}'..'\u{1f00}').contains(&c));
+    readable
+        && (1..=12).contains(&words.len())
         && !message.contains(['<', '`', '/', '\n'])
         && !text.contains(" la ai ")
         && !message
@@ -418,5 +424,16 @@ mod tests {
         assert_eq!(smoothed("Ừ. :)", "vui :D", ["Chào. :)"]), "Ừ. :)");
         assert_eq!(smoothed("Haha :))", "x", ["Chào. :)"]), "Haha :))");
         assert_eq!(smoothed(":)", "x", ["Chào. :)"]), ":)");
+    }
+
+    #[test]
+    fn what_cannot_be_read_here_is_not_called_chat() {
+        for foreign in [
+            "フランスの首都はどこですか？",
+            "كم الساعة الآن في طوكيو؟",
+            "Какая столица Франции?",
+        ] {
+            assert!(notes(foreign, None).is_empty(), "{foreign}");
+        }
     }
 }
