@@ -145,9 +145,17 @@ fn parse(inside: &str) -> Option<Mark> {
 pub fn take_mark(text: &mut String) -> Option<Mark> {
     let mut found = None;
     let mut cut = false;
-    while let Some(start) = text.to_ascii_lowercase().find(MARK) {
+    // Models also write it in other brackets.
+    let first = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        ["[", "<", "(", "{"]
+            .iter()
+            .filter_map(|open| text.find(&MARK.replace('[', open)))
+            .min()
+    };
+    while let Some(start) = first(text) {
         let line = text[start..].find('\n').unwrap_or(text.len() - start);
-        let (inside, end) = match text[start..start + line].find(']') {
+        let (inside, end) = match text[start..start + line].find([']', '>', ')', '}']) {
             Some(end) => (&text[start + MARK.len()..start + end], end + 1),
             None => (&text[start + MARK.len()..start + line], line),
         };
@@ -439,6 +447,9 @@ mod tests {
         }
         let mut odd = "Ừ.\n[mood: ???]".to_owned();
         assert_eq!(take_mark(&mut odd), None);
+        let mut other = "Python 3.15 nhé.\n\n<mood: none>".to_owned();
+        assert_eq!(take_mark(&mut other), None);
+        assert_eq!(other, "Python 3.15 nhé.");
         assert_eq!(odd, "Ừ.");
         let mut unchanged = "Ừ.\n[mood: none]".to_owned();
         assert_eq!(take_mark(&mut unchanged), None);
