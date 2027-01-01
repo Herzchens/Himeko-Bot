@@ -3,7 +3,7 @@
 //! Their names are chosen by people, so they are data like any other text. Their
 //! IDs are left out: models take them for the ID of a person or a channel.
 
-use crate::text::filter::{custom_emoji, link};
+use crate::text::filter::{custom_emoji, custom_emoji_id, link};
 use crate::wording;
 
 const LABELS: [&str; 3] = ["emoji", "sticker", "GIF"];
@@ -85,6 +85,33 @@ pub fn in_words(text: &str) -> String {
         rest = &rest[used..];
     }
     out
+}
+
+/// The ID of the first custom emoji.
+pub fn first_emoji(text: &str) -> Option<u64> {
+    text.match_indices('<')
+        .find_map(|(at, _)| custom_emoji_id(&text[at..]).map(|(_, _, id)| id))
+}
+
+pub fn has_gif_link(text: &str) -> bool {
+    text.match_indices("http").any(|(at, _)| {
+        link(&text[at..], text[..at].chars().next_back())
+            .is_some_and(|used| gif(&text[at..at + used]).is_some())
+    })
+}
+
+/// Whether looking at it would help: there is nothing else, or the question is
+/// about it.
+pub fn is_worth_a_look(text: &str) -> bool {
+    const ABOUT: &[&str] = &[
+        "gi", "sao", "nghia", "thay", "nhin", "xem", "day", "kia", "ai", "what", "mean", "look",
+        "who", "this",
+    ];
+    is_all(text)
+        || has_any(text)
+            && crate::search::fold(&without(text))
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| ABOUT.contains(&word))
 }
 
 /// A message with what is attached to it. `files` are the names of its GIFs.
@@ -252,6 +279,15 @@ mod tests {
             assert!(!is_all(text), "{text}");
         }
         assert_eq!(without("im đi [emoji: meo]"), "im đi");
+    }
+
+    #[test]
+    fn a_look_is_taken_when_it_matters() {
+        assert!(is_worth_a_look("[emoji: x]") && is_worth_a_look("[GIF] là gì vậy"));
+        assert!(!is_worth_a_look("mai đi chơi nha [emoji: x]") && !is_worth_a_look("là gì"));
+        let text = "a <b <:x:15> https://tenor.com/view/meo-gif-1";
+        assert_eq!(first_emoji(text), Some(15));
+        assert!(has_gif_link(text) && !has_gif_link("https://example.com/a.png"));
     }
 
     #[test]

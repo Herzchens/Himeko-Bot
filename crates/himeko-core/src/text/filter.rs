@@ -229,6 +229,10 @@ fn angle<'a>(rest: &'a str, users: &[(u64, String)]) -> Option<(usize, Spoken<'a
 
 /// `<:name:id>` or `<a:name:id>` at the start: how long it is, and its name.
 pub(crate) fn custom_emoji(rest: &str) -> Option<(usize, &str)> {
+    custom_emoji_id(rest).map(|(used, name, _)| (used, name))
+}
+
+pub(crate) fn custom_emoji_id(rest: &str) -> Option<(usize, &str, u64)> {
     let body = &rest.strip_prefix('<')?[..rest.find('>')? - 1];
     let emoji = body.strip_prefix("a:").or_else(|| body.strip_prefix(':'))?;
     let (name, id) = emoji.split_once(':')?;
@@ -236,7 +240,8 @@ pub(crate) fn custom_emoji(rest: &str) -> Option<(usize, &str)> {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'~' | b'-'));
-    (is_id(id) && named).then_some((body.len() + 2, name))
+    let id = id.parse().ok()?;
+    named.then_some((body.len() + 2, name, id))
 }
 
 fn is_id(text: &str) -> bool {

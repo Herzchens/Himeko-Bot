@@ -105,7 +105,12 @@ pub async fn attachment(
     if url.scheme() != "https"
         || !matches!(
             url.host_str(),
-            Some("cdn.discordapp.com" | "media.discordapp.net")
+            Some(
+                "cdn.discordapp.com"
+                    | "media.discordapp.net"
+                    | "images-ext-1.discordapp.net"
+                    | "images-ext-2.discordapp.net"
+            )
         )
     {
         return Err(Error::NotPublic);

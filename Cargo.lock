@@ -240,6 +240,12 @@ version = "1.5.1"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
 
 [[package]]
+name = "byteorder-lite"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
+
+[[package]]
 name = "bytes"
 version = "1.12.2"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
@@ -323,6 +329,12 @@ dependencies = [
 name = "cmov"
 version = "0.5.4"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
+
+[[package]]
+name = "color_quant"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 
 [[package]]
 name = "combine"
@@ -667,6 +679,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fdeflate"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
+dependencies = [
+ "simd-adler32",
+]
+
+[[package]]
 name = "ff"
 version = "0.14.0"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
@@ -686,7 +707,7 @@ version = "1.1.11"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
 dependencies = [
  "crc32fast",
- "miniz_oxide",
+ "miniz_oxide 0.9.1",
  "zlib-rs",
 ]
 
@@ -847,6 +868,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "color_quant",
+ "weezl",
+]
+
+[[package]]
 name = "granit-parser"
 version = "3.1.1"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
@@ -918,6 +949,7 @@ dependencies = [
  "himeko-core",
  "himeko-store",
  "hmac",
+ "image",
  "jiff",
  "msedge-tts",
  "quick-xml",
@@ -1209,6 +1241,21 @@ source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f289
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+]
+
+[[package]]
+name = "image"
+version = "0.25.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
+dependencies = [
+ "bytemuck",
+ "byteorder-lite",
+ "color_quant",
+ "gif",
+ "moxcms",
+ "num-traits",
+ "png",
 ]
 
 [[package]]
@@ -1565,6 +1612,16 @@ source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f289
 
 [[package]]
 name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+ "simd-adler32",
+]
+
+[[package]]
+name = "miniz_oxide"
 version = "0.9.1"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
 dependencies = [
@@ -1580,6 +1637,16 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "moxcms"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191"
+dependencies = [
+ "num-traits",
+ "pxfm",
 ]
 
 [[package]]
@@ -1788,6 +1855,19 @@ version = "0.3.34"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
 
 [[package]]
+name = "png"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
+dependencies = [
+ "bitflags",
+ "crc32fast",
+ "fdeflate",
+ "flate2",
+ "miniz_oxide 0.8.9",
+]
+
+[[package]]
 name = "poly1305"
 version = "0.9.1"
 source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f2892bdf5ee42702df5#430fb0fc3900979d232e3f2892bdf5ee42702df5"
@@ -1878,6 +1958,12 @@ source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f289
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "pxfm"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "740e594f0899d249fa3a476bb2bdb6e1854ab64aa7729113a19b16db138a0a1c"
 
 [[package]]
 name = "quick-xml"
@@ -3335,6 +3421,12 @@ source = "git+https://github.com/Herzchens/Arsenal?rev=430fb0fc3900979d232e3f289
 dependencies = [
  "rustls-pki-types",
 ]
+
+[[package]]
+name = "weezl"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "winapi-util"

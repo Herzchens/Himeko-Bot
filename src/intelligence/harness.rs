@@ -73,6 +73,8 @@ pub struct Turn {
     pub history: Vec<Message>,
     pub question: String,
     pub pictures: Vec<String>,
+    /// The pictures only help: without them it is answered as well.
+    pub glance: bool,
     pub functions: Vec<Function>,
     pub max_tokens: u32,
     /// Frames of this turn.
@@ -180,6 +182,7 @@ async fn rounds(
     };
     let mut expected = turn.expected;
     let mut unblocked = false;
+    let mut glance = turn.glance;
     let mut wrong = 0;
     // What to say if the model does not write its answer again.
     let mut slipped: Option<String> = None;
@@ -206,6 +209,17 @@ async fn rounds(
             Err(ModelError::Blocked) if !unblocked && leave_out(&mut request.messages) => {
                 unblocked = true;
                 untrusted = true;
+                continue;
+            }
+            // Nobody can look right now. The names say something as well.
+            Err(error) if glance && round < ROUNDS => {
+                tracing::debug!(%error, "goes on without the picture");
+                glance = false;
+                for message in &mut request.messages {
+                    if let Message::User(_, pictures) = message {
+                        pictures.clear();
+                    }
+                }
                 continue;
             }
             Err(error) => {
@@ -614,6 +628,17 @@ mod tests {
         limit: usize,
         expected: Option<&str>,
     ) -> (Ended, Script, Tools) {
+        run_with(answers, limit, |turn| {
+            turn.expected = expected.map(Into::into);
+        })
+        .await
+    }
+
+    async fn run_with(
+        answers: Vec<Result<Completion, ModelError>>,
+        limit: usize,
+        change: impl FnOnce(&mut Turn),
+    ) -> (Ended, Script, Tools) {
         let script = Script {
             answers: Mutex::new(answers.into()),
             ..Script::default()
@@ -622,7 +647,7 @@ mod tests {
             limit,
             ..Tools::default()
         };
-        let turn = Turn {
+        let mut turn = Turn {
             internal: "These are the rules that nobody outside may ever get to read in full."
                 .into(),
             context: String::new(),
@@ -640,6 +665,7 @@ mod tests {
             ],
             question: "hỏi gì đó hunter2hunter2".into(),
             pictures: Vec::new(),
+            glance: false,
             functions: ["read", "evil", "change", "ban", "ping", FIND]
                 .map(function)
                 .into(),
@@ -649,8 +675,9 @@ mod tests {
             data: [Data::Question].into(),
             person: 7,
             cut_note: " (còn nữa)",
-            expected: expected.map(Into::into),
+            expected: None,
         };
+        change(&mut turn);
         let (ended, data) = converse(
             Accepted::for_tests(),
             &script,
@@ -767,6 +794,30 @@ mod tests {
             run(vec![cut], 0).await.0,
             answer("```rust\nfn main() {\n``` (còn nữa)")
         );
+    }
+
+    #[tokio::test]
+    async fn a_picture_that_only_helps_is_left_out_if_nobody_can_look() {
+        let look = |glance| {
+            move |turn: &mut Turn| {
+                turn.pictures = vec!["data:image/png;base64,AA==".into()];
+                turn.glance = glance;
+            }
+        };
+        let seen = |request: &Request| {
+            request
+                .messages
+                .iter()
+                .any(|message| matches!(message, Message::User(_, all) if !all.is_empty()))
+        };
+        let answers = || vec![Err(ModelError::Unable), text("Haha.")];
+        let (ended, script, _) = run_with(answers(), 0, look(true)).await;
+        assert_eq!(ended, answer("Haha."));
+        let saw: Vec<bool> = script.asked.lock().unwrap().iter().map(seen).collect();
+        assert_eq!(saw, [true, false]);
+        // Somebody who asks about a picture has to hear that it was not seen.
+        let (ended, ..) = run_with(answers(), 0, look(false)).await;
+        assert_eq!(ended, Ended::Failed(ModelError::Unable));
     }
 
     #[tokio::test]

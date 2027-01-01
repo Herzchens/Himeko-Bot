@@ -11,8 +11,9 @@ use super::run;
 use super::voice::{EVERYWHERE, USER, set_ban};
 use crate::app::now;
 use crate::call::{Answer, Call, Failure, Reply, shorten};
+use crate::intelligence::look::pictures;
 use crate::intelligence::terms::Accepted;
-use crate::intelligence::{Ask, gather, may_read, pictures};
+use crate::intelligence::{Ask, gather, may_read};
 use crate::registry::{Choice, Kind, Opt, Spec};
 
 const PERSONAS: &[Choice] = &[
@@ -448,8 +449,8 @@ async fn picture(call: &Call) -> Result<Vec<String>, Failure> {
     let pictures = pictures(&call.app, &[*file]).await;
     if pictures.is_empty() {
         return Err(Failure::refuse(call.say(
-            "Mình chỉ xem được ảnh PNG, JPEG hoặc WebP dưới 4 MB.",
-            "I can only look at PNG, JPEG or WebP pictures under 4 MB.",
+            "Mình chỉ xem được ảnh PNG, JPEG, WebP hoặc GIF dưới 4 MB.",
+            "I can only look at PNG, JPEG, WebP or GIF pictures under 4 MB.",
         )));
     }
     Ok(pictures)

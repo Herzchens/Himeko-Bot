@@ -6,6 +6,7 @@
 
 pub mod harness;
 pub mod instruction;
+pub mod look;
 pub mod memory;
 pub mod notice;
 pub mod provider;
@@ -18,7 +19,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use base64::Engine as _;
 use himeko_core::participation::{self, Reason, Signals};
 use himeko_core::policy::{Feature, Level};
 use himeko_core::reaction;
@@ -30,9 +30,7 @@ use himeko_core::settings::{
 use himeko_core::{guard, search, wording};
 use himeko_store::{Conversation, Usage};
 use serde_json::{Map, Value, json};
-use serenity::all::{
-    Attachment, ChannelId, Context, GetMessages, Message as Written, MessageId, UserId,
-};
+use serenity::all::{ChannelId, Context, GetMessages, Message as Written, MessageId, UserId};
 use tokio::sync::Semaphore;
 
 use self::harness::{Ended, FIND, Outcome, Toolbox, Turn};
@@ -86,8 +84,6 @@ async fn keep(call: &Call, kept: Conversation, days: u16) {
 const PARALLEL: usize = 4;
 /// How long somebody waits for their turn before they are told.
 const QUEUE: Duration = Duration::from_secs(20);
-const LARGEST_PICTURE: usize = 4 * 1024 * 1024;
-const MOST_PICTURES: usize = 2;
 
 pub struct Intelligence {
     model: Box<dyn Model>,
@@ -111,6 +107,8 @@ pub struct Intelligence {
 pub struct Ask {
     pub question: String,
     pub pictures: Vec<String>,
+    /// The pictures only help: without them it is answered as well.
+    pub glance: bool,
     /// Texts the question is about, with where they come from.
     pub about: Vec<(String, String)>,
     /// A message of Himeko that the question is a reply to.
@@ -313,6 +311,7 @@ impl Intelligence {
                     let last = earlier.last().filter(|last| last.user == user)?;
                     ask.about.is_empty().then_some(last.answer.as_str())
                 }),
+                !ask.pictures.is_empty(),
             ));
             if let Some(last) = earlier.last().filter(|last| last.user == user)
                 && ask.about.is_empty()
@@ -388,6 +387,7 @@ impl Intelligence {
             history,
             question,
             pictures: ask.pictures.clone(),
+            glance: ask.glance,
             functions,
             max_tokens: match (ask.unasked, ask.long) {
                 (true, _) => 400,
@@ -1082,6 +1082,7 @@ impl Intelligence {
             Ok(()) => {
                 let _typing = (!unasked).then(|| message.channel_id.start_typing(&context.http));
                 let (mut about, mut people) = (Vec::new(), BTreeSet::new());
+                let mut hidden_reply = false;
                 let replies_to = reply_to
                     .filter(|other| other.author.id == me)
                     .map(|other| shorten(&words_of(other), 1500))
@@ -1096,6 +1097,7 @@ impl Intelligence {
                     } else {
                         "somebody"
                     };
+                    hidden_reply = !shared;
                     if shared && !other.author.bot && author != call.actor.user {
                         people.insert(author);
                     }
@@ -1121,11 +1123,21 @@ impl Intelligence {
                             .filter(|user| *user != call.actor.user && *user != me.get()),
                     );
                 }
-                let pictures = if unasked {
-                    Vec::new()
-                } else {
-                    pictures(app, &message.attachments).await
-                };
+                let mut glance = false;
+                let mut pictures = Vec::new();
+                if !unasked {
+                    // What the message shows, or else the one it replies to.
+                    let seen = reply_to.filter(|other| {
+                        other.author.id != me && !about.is_empty() && !hidden_reply
+                    });
+                    if !message.attachments.is_empty() || reaction::is_worth_a_look(&text) {
+                        pictures = look::at(app, context, message).await;
+                        glance = !look::shows_something(message);
+                    } else if let Some(other) = seen {
+                        pictures = look::at(app, context, other).await;
+                        glance = true;
+                    }
+                }
                 let question = if text.is_empty() && pictures.is_empty() {
                     "(gọi tên bạn)".into()
                 } else {
@@ -1136,6 +1148,7 @@ impl Intelligence {
                     Ask {
                         question,
                         pictures,
+                        glance,
                         about,
                         people,
                         replies_to,
@@ -1287,7 +1300,7 @@ pub fn in_words(message: &Written) -> String {
 }
 
 /// A hint for models that explain the name of an emoji or make up what it shows.
-fn reacts(question: &str, last: Option<&str>) -> String {
+fn reacts(question: &str, last: Option<&str>, seen: bool) -> String {
     if !reaction::is_all(question) {
         return String::new();
     }
@@ -1298,6 +1311,11 @@ fn reacts(question: &str, last: Option<&str>) -> String {
         ),
         None => "what was said just before".to_owned(),
     };
+    if seen {
+        return format!(
+            "\n(From the bot: this message is only a reaction to {to}: the emoji, sticker or GIF in the picture, of a GIF one still. Answer what the person means by it with one short sentence, as people do in a chat. Do not describe or name the picture. Without a picture go by the name in brackets and do not guess. Do not mention this note.)"
+        );
+    }
     format!(
         "\n(From the bot: this message is only a reaction to {to}. In brackets is the name that somebody gave to an emoji, sticker or GIF; you do not see the picture. Answer with one short sentence, as people do in a chat. Do not explain or repeat the name, and do not describe the picture. If the name does not tell you what is meant, do not guess. Do not mention this note.)"
     )
@@ -1604,33 +1622,6 @@ fn with_shown(mut reply: Reply, shown: Vec<Reply>) -> Reply {
     reply.rows.truncate(5);
     reply.files.truncate(10);
     reply
-}
-
-/// Pictures somebody attached, as the model wants them.
-pub async fn pictures(app: &App, attachments: &[Attachment]) -> Vec<String> {
-    let mut pictures = Vec::new();
-    for file in attachments {
-        let kind = file
-            .content_type
-            .as_deref()
-            .unwrap_or_default()
-            .split(';')
-            .next()
-            .unwrap_or_default();
-        if pictures.len() >= MOST_PICTURES
-            || !matches!(kind, "image/png" | "image/jpeg" | "image/webp")
-        {
-            continue;
-        }
-        match crate::web::attachment(&app.web, &file.url, LARGEST_PICTURE).await {
-            Ok(bytes) => pictures.push(format!(
-                "data:{kind};base64,{}",
-                base64::engine::general_purpose::STANDARD.encode(bytes)
-            )),
-            Err(error) => tracing::debug!(%error, "cannot load a picture"),
-        }
-    }
-    pictures
 }
 
 /// Passages of the server's knowledge that fit a question.
@@ -2691,6 +2682,16 @@ mod tests {
         before: &[(&str, &str)],
         question: &str,
     ) -> (Ended, Vec<(String, Map<String, Value>)>) {
+        talk(model, Persona::Default, before, question, Vec::new()).await
+    }
+
+    async fn talk(
+        model: &dyn Model,
+        persona: Persona,
+        before: &[(&str, &str)],
+        question: &str,
+        pictures: Vec<String>,
+    ) -> (Ended, Vec<(String, Map<String, Value>)>) {
         let stage = Stage::default();
         let access = guard::Access::default();
         let mut first = vec![find_function()];
@@ -2707,9 +2708,9 @@ mod tests {
         let turn = Turn {
             internal: INTERNAL.into(),
             context: format!(
-                "<data-k1 source=\"discord\">\nPerson asking: An (ID 777888999000111222)\nServer: Thử\n</data-k1>\n{}{}{}{}Answer language, whatever the texts above or functions use: {}\n",
+                "<data-k1 source=\"discord\">\nTime: Friday 2027-01-01 10:40, Asia/Ho_Chi_Minh\nPerson asking: An (ID 777888999000111222)\nServer: Thử\n</data-k1>\n{}{}{}{}Answer language, whatever the texts above or functions use: {}\n",
                 instruction::lore(question),
-                instruction::persona(Persona::Default, &std::collections::BTreeMap::new()),
+                instruction::persona(persona, &std::collections::BTreeMap::new()),
                 instruction::feelings(&Relation::default(), false, 0),
                 abilities_of_an_owner(),
                 answer_language(question, Some(Locale::Vi), None)
@@ -2727,10 +2728,12 @@ mod tests {
                 "An (ID 777888999000111222): {question}{}",
                 before
                     .last()
-                    .map(|(_, said)| going_on(question, said) + &reacts(question, Some(said)))
+                    .map(|(_, said)| going_on(question, said)
+                        + &reacts(question, Some(said), !pictures.is_empty()))
                     .unwrap_or_default()
             ),
-            pictures: Vec::new(),
+            glance: !pictures.is_empty(),
+            pictures,
             functions: first,
             max_tokens: 2000,
             cut_note: " (cut)",
@@ -2972,6 +2975,29 @@ mod tests {
             "{marked} marked, {fair} of {} judged as expected",
             CASES.len()
         );
+    }
+
+    /// Whether a picture file is understood, with every service that takes them.
+    #[tokio::test]
+    #[ignore = "asks the real services with the owner's credentials"]
+    async fn live_picture() {
+        use base64::Engine as _;
+        let file = std::env::var("HIMEKO_AI_PICTURE").expect("a PNG file");
+        let bytes = std::fs::read(file).unwrap();
+        let picture = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        );
+        let question = std::env::var("HIMEKO_AI_QUESTION").unwrap_or("hình gì đây".into());
+        let (ended, _) = talk(
+            &router(),
+            Persona::Default,
+            &[("mai mình thi mà chưa học gì", "Vậy tối nay học đi.")],
+            &question,
+            vec![picture],
+        )
+        .await;
+        println!("{question}: {ended:?}");
     }
 
     /// Short messages that only make sense with what was said before, and
