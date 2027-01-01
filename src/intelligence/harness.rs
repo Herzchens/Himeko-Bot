@@ -114,7 +114,7 @@ pub struct Turn {
     /// Discord ID of who asks.
     pub person: u64,
     /// Told below an answer whose end is missing.
-    pub cut_note: &'static str,
+    pub cut_note: String,
     /// The function this is about. An answer without it is questioned once.
     pub expected: Option<String>,
 }
@@ -337,7 +337,7 @@ async fn rounds(
             } else {
                 let mut text = completion.text;
                 if completion.cut {
-                    text = crate::call::shorten_markdown(&text, usize::MAX) + turn.cut_note;
+                    text = crate::call::shorten_markdown(&text, usize::MAX) + &turn.cut_note;
                 }
                 if guard::has_other_scripts(&text)
                     && (slipped.is_some() || !invited(&request.messages))
@@ -720,7 +720,7 @@ mod tests {
             untrusted: false,
             data: [Data::Question].into(),
             person: 7,
-            cut_note: " (còn nữa)",
+            cut_note: " (còn nữa)".into(),
             expected: None,
         };
         change(&mut turn);

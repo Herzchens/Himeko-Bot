@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use himeko_core::address::reworded;
 use himeko_core::policy::Actor;
 use himeko_core::settings::Locale;
 use serenity::all::{
@@ -23,6 +24,7 @@ use crate::boards::{self, Pressed};
 use crate::call::{Answer, Arg, Args, Call, Failure, Reply};
 use crate::commands::reception::greet;
 use crate::confirm::{Pending, Refused};
+use crate::intelligence::instruction;
 use crate::registry::{self, Spec};
 use crate::speech::rooms::{Seat, Speech};
 
@@ -471,6 +473,7 @@ impl Handler {
         let actor = actor(from.user, from.server, from.member);
         let locale = locale(&self.app, actor.user, actor.server, from.client).await?;
         Ok(Call {
+            address: instruction::address_of(actor.user),
             app: Arc::clone(&self.app),
             context,
             actor,
@@ -721,6 +724,10 @@ impl Handler {
                     "Yêu cầu này đã hết hạn hoặc đã dùng rồi. Bạn nhắn lại cho mình nhé.",
                     "This request has expired or was used already. Please ask me again.",
                 );
+                let text = match instruction::address_of(user) {
+                    Some(pair) if fallback == Locale::Vi => reworded(text, pair),
+                    _ => text.to_owned(),
+                };
                 return click
                     .create_response(
                         &http,

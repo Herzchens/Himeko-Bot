@@ -13,7 +13,7 @@ use serenity::all::{
 };
 
 use crate::app::App;
-use crate::call::{Answer, Arg, Call, Failure, Reply};
+use crate::call::{Answer, Arg, Args, Call, Failure, Reply};
 use crate::commands;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,7 +395,7 @@ pub fn ask(spec: &'static Spec, call: &Call) -> Reply {
     };
     let text = format!(
         "{}\n**/{}** — {}{}{warning}",
-        call.say("Bạn xác nhận chứ?", "Do you confirm this?"),
+        call.say_to("Bạn xác nhận chứ?", "Do you confirm this?"),
         spec.path,
         call.locale.pick(spec.vi, spec.en),
         described(spec, call),
@@ -423,6 +423,33 @@ pub fn ask(spec: &'static Spec, call: &Call) -> Reply {
 /// The longest text that a confirmation shows directly.
 const SHOWN: usize = 300;
 
+/// Whether everything that a confirmation would show was just said by the person
+/// themself, so that there is nothing left to hide.
+pub fn was_said(spec: &Spec, args: &Args, message: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        himeko_core::search::fold(text)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let said = words(message);
+    args.iter().all(|(name, arg)| match arg {
+        Arg::User(id) | Arg::Role(id) | Arg::Channel(id) => said.contains(&id.to_string()),
+        Arg::Text(value) => {
+            let option = spec.options.iter().find(|option| option.name == name);
+            let listed = option.is_some_and(|one| {
+                one.choices
+                    .iter()
+                    .any(|(choice, ..)| *choice == value.as_str())
+            });
+            listed || words(value).iter().all(|word| said.contains(word))
+        }
+        Arg::Integer(_) | Arg::Boolean(_) => true,
+        Arg::File(_) | Arg::Message(_) => false,
+    })
+}
+
 /// Says in public only that there is something to confirm. What it is shows up
 /// for whoever asked once they click.
 pub fn ask_quietly(spec: &'static Spec, call: &Call) -> Reply {
@@ -433,14 +460,17 @@ pub fn ask_quietly(spec: &'static Spec, call: &Call) -> Reply {
         spec.path,
         call.args.clone(),
     );
-    Reply::text(call.say(
-        "Bạn xem lại và xác nhận giúp mình nhé, chỉ mình bạn thấy thôi.",
+    Reply::text(call.say_to(
+        "Bạn bấm xem lại rồi xác nhận giúp mình nhé, chỉ bạn thấy thôi.",
         "Please look at this and confirm it. Only you will see it.",
     ))
     .row(CreateActionRow::Buttons(vec![
         CreateButton::new(format!("confirm:show:{key:x}"))
             .label(call.say("Xem và xác nhận", "Look and confirm"))
             .style(ButtonStyle::Primary),
+        CreateButton::new(format!("confirm:no:{key:x}"))
+            .label(call.say("Hủy", "Cancel"))
+            .style(ButtonStyle::Secondary),
     ]))
 }
 
@@ -607,7 +637,10 @@ pub fn check(spec: &Spec, call: &Call) -> Result<(), String> {
             (Kind::Text(longest), Arg::Text(value)) => {
                 value.chars().count() <= usize::from(longest)
                     && (option.choices.is_empty()
-                        || option.choices.iter().any(|(choice, ..)| choice == value))
+                        || option
+                            .choices
+                            .iter()
+                            .any(|(choice, ..)| *choice == value.as_str()))
             }
             (Kind::Integer(low, high), Arg::Integer(value)) => (low..=high).contains(value),
             (Kind::Boolean, Arg::Boolean(_))
@@ -692,6 +725,18 @@ mod tests {
             assert!(find(root).is_none() || below == 1, "{root}");
         }
         assert!(for_discord().len() > 5);
+    }
+
+    #[test]
+    fn only_what_the_person_said_is_confirmed_in_public() {
+        let ban = find("bantts").unwrap();
+        let args = Args::from([("user".to_owned(), Arg::User(7))]);
+        assert!(was_said(ban, &args, "<@1> bantts <@7> cho mẹ"));
+        assert!(!was_said(ban, &args, "tắt tiếng nó đi"));
+        let poll = find("poll create").unwrap();
+        let args = Args::from([("question".to_owned(), Arg::Text("Tối nay ăn gì?".into()))]);
+        assert!(was_said(poll, &args, "tạo poll tối nay ăn gì: lẩu, nướng"));
+        assert!(!was_said(poll, &args, "tạo poll đi"));
     }
 
     #[test]

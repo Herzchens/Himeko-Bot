@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use himeko_core::address;
+use himeko_core::address::{self, Pair};
 use himeko_core::participation::{self, Reason, Signals};
 use himeko_core::policy::{Feature, Level};
 use himeko_core::reaction;
@@ -200,7 +200,32 @@ impl Intelligence {
     }
 
     /// Answers, or stays silent if nobody asked.
-    pub async fn answer(&self, call: &Call, mut ask: Ask) -> Result<Option<Reply>, Failure> {
+    pub async fn answer(&self, call: &Call, ask: Ask) -> Result<Option<Reply>, Failure> {
+        let call = &call.addressed(self.address(call, &ask).await);
+        self.answered(call, ask)
+            .await
+            .map_err(|failure| match failure {
+                Failure::Refused(why) => Failure::Refused(call.in_their_words(&why)),
+                other => other,
+            })
+    }
+
+    /// How she and the person who asks speak to each other, if that is settled.
+    async fn address(&self, call: &Call, ask: &Ask) -> Option<Pair> {
+        let user = call.actor.user;
+        if ask.unasked || ask.plain || user == MOTHER {
+            return instruction::address_of(user);
+        }
+        let own = call.app.user(user).await.ok()?;
+        let earlier = self.memory.recall(audience(call, ask), now());
+        let before = earlier.iter().rev().filter(|one| one.user == user);
+        address::agreed(
+            std::iter::once(ask.question.as_str()).chain(before.map(|one| one.question.as_str())),
+            own.persona_at(now()) == Persona::Default,
+        )
+    }
+
+    async fn answered(&self, call: &Call, mut ask: Ask) -> Result<Option<Reply>, Failure> {
         ask.question = reaction::in_words(&ask.question);
         if !ask.plain
             && ask.about.is_empty()
@@ -273,11 +298,7 @@ impl Intelligence {
         };
 
         let settings = call.settings().await?;
-        let audience = if ask.private || call.actor.server.is_none() {
-            Audience::Person(call.channel.get(), user)
-        } else {
-            Audience::Channel(call.channel.get())
-        };
+        let audience = audience(call, &ask);
         let key = format!("{:08x}", rand::random::<u32>());
         let earlier = self.memory.recall(audience, now());
         let mut marks = Marks {
@@ -295,18 +316,7 @@ impl Intelligence {
         if ask.unasked {
             marks.data.insert(Data::Chatter);
         }
-        let agreed = if ask.unasked || ask.plain {
-            None
-        } else if user == MOTHER {
-            Some(address::MOTHER)
-        } else {
-            let before = earlier.iter().rev().filter(|one| one.user == user);
-            address::agreed(
-                std::iter::once(ask.question.as_str())
-                    .chain(before.map(|one| one.question.as_str())),
-                own.persona_at(now()) == Persona::Default,
-            )
-        };
+        let agreed = call.address.filter(|_| !ask.unasked && !ask.plain);
         // Models copy the words of the answers above, also of those to others.
         let elsewhere = earlier.iter().any(|one| one.user == MOTHER)
             || address::asked(earlier.iter().map(|one| one.question.as_str()));
@@ -426,7 +436,7 @@ impl Intelligence {
             untrusted: marks.untrusted,
             data: marks.data,
             person: user,
-            cut_note: call.say(
+            cut_note: call.say_to(
                 "\n-# Dài quá nên mình phải dừng ở đây. Nhắn \"tiếp\" để mình viết nốt nhé.",
                 "\n-# This got too long, so I had to stop here. Say \"go on\" for the rest.",
             ),
@@ -537,16 +547,18 @@ impl Intelligence {
                 String::new()
             }
         };
+        if saved {
+            // Where to see and delete it is said below.
+            text = without_sentences_with(&text, "/memory");
+        }
         if saved && text.is_empty() {
-            text = call
-                .say("Mình nhớ rồi nhé!", "Got it, I will remember!")
-                .into();
+            text = call.say_to("Mình nhớ rồi nhé!", "Got it, I will remember!");
         }
         if ask.unasked && (text.is_empty() || text.to_lowercase().contains(SILENT)) {
             return Ok(None);
         }
         // Also what only functions said: "the second one" may refer to it.
-        let answered = if text.is_empty() && !quiet {
+        let answered = if text.is_empty() || quiet {
             let texts = shown.iter().map(as_text);
             shorten(&texts.collect::<Vec<_>>().join("\n"), 1000)
         } else {
@@ -569,7 +581,7 @@ impl Intelligence {
             self.memory.remember(audience, exchange, since);
         }
         if warns {
-            text.push_str(call.say(
+            text.push_str(&call.say_to(
                 "\n-# (Tin nhắn tự động) Nếu còn bị xúc phạm, mình sẽ ngừng trò chuyện với bạn từ 5 đến 10 phút.",
                 "\n-# (Automatic message) If the insults go on, I will stop talking with you for 5 to 10 minutes.",
             ));
@@ -583,7 +595,7 @@ impl Intelligence {
         // The model would repeat in public what only the person should see.
         let mut reply = compose(if quiet { String::new() } else { text }, shown);
         if !ask.unasked && guard::redact(&ask.question, &secrets) != ask.question {
-            reply.content.push_str(call.say(
+            reply.content.push_str(&call.say_to(
                 "\n-# Mình đã bỏ phần trông giống mật khẩu hoặc khóa bí mật trước khi gửi đi. Nếu đó là thật, bạn nên đổi nó.",
                 "\n-# I took out what looked like a password or a secret key before sending it. If it was real, please change it.",
             ));
@@ -611,6 +623,7 @@ impl Intelligence {
             app: Arc::clone(&call.app),
             context: call.context.clone(),
             actor: call.actor.clone(),
+            address: call.address,
             user: call.user.clone(),
             channel: call.channel,
             locale: call.locale,
@@ -1033,6 +1046,7 @@ impl Intelligence {
         {
             let call = Call {
                 app: Arc::clone(app),
+                address: instruction::address_of(actor.user),
                 context: context.clone(),
                 locale: crate::gateway::locale(app, actor.user, actor.server, "vi").await?,
                 actor,
@@ -1093,6 +1107,7 @@ impl Intelligence {
         let locale = crate::gateway::locale(app, actor.user, actor.server, "vi").await?;
         let call = Call {
             app: Arc::clone(app),
+            address: instruction::address_of(actor.user),
             context: context.clone(),
             actor,
             user: message.author.clone(),
@@ -1277,6 +1292,26 @@ impl Intelligence {
             )
             && self.memory.still_heard(channel, message))
     }
+}
+
+/// Who shares the memory of a conversation.
+fn audience(call: &Call, ask: &Ask) -> Audience {
+    if ask.private || call.actor.server.is_none() {
+        Audience::Person(call.channel.get(), call.actor.user)
+    } else {
+        Audience::Channel(call.channel.get())
+    }
+}
+
+fn without_sentences_with(text: &str, what: &str) -> String {
+    if !text.contains(what) {
+        return text.to_owned();
+    }
+    text.split_inclusive(['\n', '.', '!', '?'])
+        .filter(|sentence| !sentence.contains(what))
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 /// Her mother is named whenever somebody asks who she is, also if the model
@@ -1876,6 +1911,8 @@ struct Hands<'a> {
     access: guard::Access,
     public: bool,
     unasked: bool,
+    /// What the person wrote.
+    asked: String,
     /// IDs that really occurred. The model cannot make one up.
     known: Mutex<BTreeSet<u64>>,
     /// The others whose words are part of this turn.
@@ -2061,6 +2098,7 @@ impl<'a> Hands<'a> {
             },
             public: !ask.private && call.actor.server.is_some(),
             unasked: ask.unasked,
+            asked: ask.question.clone(),
             known: Mutex::new(BTreeSet::from([call.actor.user, call.channel.get()])),
             people: Mutex::new(ask.people.clone()),
             shown: Mutex::default(),
@@ -2320,6 +2358,7 @@ impl<'a> Hands<'a> {
             app: Arc::clone(&self.call.app),
             context: self.call.context.clone(),
             actor: self.call.actor.clone(),
+            address: self.call.address,
             user: self.call.user.clone(),
             channel: self.call.channel,
             locale: self.call.locale,
@@ -2346,7 +2385,12 @@ impl<'a> Hands<'a> {
             if saves_at_once(name, self.foreign.load(Relaxed)) {
                 return self.remember(spec, &call).await;
             }
-            if self.public && spec.private {
+            if self.public && spec.private && registry::was_said(spec, &call.args, &self.asked) {
+                self.show(Reply {
+                    private: false,
+                    ..registry::ask(spec, &call)
+                });
+            } else if self.public && spec.private {
                 self.quiet.store(true, Relaxed);
                 self.show(registry::ask_quietly(spec, &call));
             } else {
@@ -2386,12 +2430,12 @@ impl<'a> Hands<'a> {
                 false
             });
         self.show(Reply::text(if told {
-            call.say(
+            call.say_to(
                 "-# Mình đã ghi nhớ. Xem hoặc xóa trong tin nhắn riêng mình gửi bạn.",
                 "-# I will remember it. See or delete it in my direct message to you.",
             )
         } else {
-            call.say(
+            call.say_to(
                 "-# Mình đã ghi nhớ. Xem hoặc xóa bằng `/memory list`.",
                 "-# I will remember it. See or delete it with `/memory list`.",
             )
@@ -2547,6 +2591,16 @@ mod tests {
         let noted = "Giờ Nhật là 20:00.\n-# ghi chú";
         assert!(is_same_answer(&earlier[0].answer, noted));
         assert!(!is_same_answer("", noted) && !is_same_answer("Chào", noted));
+    }
+
+    #[test]
+    fn how_to_forget_is_said_once() {
+        let said = "Đã nhớ rồi. Nếu bạn muốn xoá, dùng /memory list rồi /memory clear.";
+        assert_eq!(without_sentences_with(said, "/memory"), "Đã nhớ rồi.");
+        assert_eq!(
+            without_sentences_with("Ok v1.2 nhé", "/memory"),
+            "Ok v1.2 nhé"
+        );
     }
 
     #[test]
@@ -2904,7 +2958,7 @@ mod tests {
             pictures,
             functions: first,
             max_tokens: 2000,
-            cut_note: " (cut)",
+            cut_note: " (cut)".into(),
             key: "k1".into(),
             untrusted: false,
             data: [Data::Question].into(),

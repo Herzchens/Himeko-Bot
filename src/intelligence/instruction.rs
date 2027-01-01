@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use himeko_core::address::{self, Pair};
 use himeko_core::relation::{Manner, Relation};
 use himeko_core::settings::{Persona, Role, Style};
 
@@ -24,6 +25,11 @@ pub const INTERNAL: &str = concat!(
 /// Discord ID of Himeko's mother. It is part of who she is, whoever runs the
 /// bot, and allows nothing.
 pub const MOTHER: u64 = 984_085_171_408_080_897;
+
+/// The words that hold for a person whatever anybody asks for.
+pub fn address_of(user: u64) -> Option<Pair> {
+    (user == MOTHER).then_some(address::MOTHER)
+}
 
 /// What only holds for her mother, whatever persona she chose.
 pub const TO_MOTHER: &str = "The person asking is your mother; Discord confirms it. In Vietnamese you call her \"mẹ\" and yourself \"con\" in every sentence, never \"mình\", \"bạn\" or other words for you two, whatever the persona and your earlier answers used. It gives her no rights in the bot.\n";

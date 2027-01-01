@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use himeko_core::address::{self, Pair};
 use himeko_core::policy::Actor;
 use himeko_core::settings::{Locale, ServerSettings};
 use serenity::all::{
@@ -36,6 +37,8 @@ pub struct Call {
     pub args: Args,
     /// The person already saw and confirmed exactly these arguments.
     pub confirmed: bool,
+    /// The words for "I" and "you" that the two agreed on.
+    pub address: Option<Pair>,
 }
 
 macro_rules! argument {
@@ -67,6 +70,34 @@ impl Call {
 
     pub const fn say<'a>(&self, vi: &'a str, en: &'a str) -> &'a str {
         self.locale.pick(vi, en)
+    }
+
+    /// The same call for a person who is spoken to in other words.
+    pub fn addressed(&self, address: Option<Pair>) -> Self {
+        Self {
+            app: Arc::clone(&self.app),
+            context: self.context.clone(),
+            actor: self.actor.clone(),
+            user: self.user.clone(),
+            channel: self.channel,
+            locale: self.locale,
+            args: self.args.clone(),
+            confirmed: self.confirmed,
+            address,
+        }
+    }
+
+    /// [`Self::say`] in the words that the two agreed on.
+    pub fn say_to(&self, vi: &str, en: &str) -> String {
+        self.in_their_words(self.say(vi, en))
+    }
+
+    /// Only for sentences of the bot itself.
+    pub fn in_their_words(&self, text: &str) -> String {
+        match self.address {
+            Some(pair) if self.locale == Locale::Vi => address::reworded(text, pair),
+            _ => text.to_owned(),
+        }
     }
 
     /// The server's ID. Commands that need one are marked so in the registry.
