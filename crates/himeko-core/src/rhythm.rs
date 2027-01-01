@@ -235,7 +235,9 @@ pub fn notes(message: &str, last: Option<&str>) -> Vec<&'static str> {
     let words = words(message);
     let text = format!(" {} ", words.join(" "));
     let mut notes = Vec::new();
-    if is_small_talk(&words) {
+    if asks_what_she_can_do(&text) {
+        notes.push("They ask what you can do: tell it as a person would, two or three things in plain words and one or two sentences. No list, no names of functions or commands, nothing about how you work.");
+    } else if is_small_talk(&words) {
         notes.push("They only make small talk: a few words are enough, no advice and no question.");
     } else if asks_to_choose(&text) {
         notes.push("They want your own choice: name one of them first and give one reason, not both sides and not \"it depends\".");
@@ -248,6 +250,83 @@ pub fn notes(message: &str, last: Option<&str>) -> Vec<&'static str> {
         notes.push("Your last answer ended with a question, so do not end this one with a question again, unless you cannot answer without it.");
     }
     notes
+}
+
+fn asks_what_she_can_do(text: &str) -> bool {
+    [
+        " lam duoc gi ",
+        " lam duoc nhung gi ",
+        " lam dc gi ",
+        " lam dc nhung gi ",
+        " lam gi duoc ",
+        " biet lam gi ",
+        " biet lam nhung gi ",
+        " co the lam gi ",
+        " co the lam nhung gi ",
+        " giup duoc gi ",
+        " giup duoc nhung gi ",
+        " giup dc gi ",
+        " co chuc nang gi ",
+        " chuc nang gi ",
+        " tinh nang gi ",
+        " what can you do ",
+    ]
+    .iter()
+    .any(|asked| text.contains(asked))
+        && ![" toi ", " minh ", " tao ", " bay gio "]
+            .iter()
+            .any(|me| text.starts_with(me))
+}
+
+/// Whether an answer tells how she is built: functions that she calls.
+pub fn shows_the_machinery(message: &str, answer: &str) -> bool {
+    const ABOUT: &[&str] = &[
+        "code",
+        "ham",
+        "function",
+        "python",
+        "rust",
+        "javascript",
+        "js",
+        "java",
+        "c",
+        "excel",
+        "toan",
+        "trinh",
+        "api",
+        "bug",
+    ];
+    if words(message)
+        .iter()
+        .any(|word| ABOUT.contains(&word.as_str()))
+    {
+        return false;
+    }
+    let said = format!(" {} ", words(answer).join(" "));
+    [
+        " goi ham ",
+        " cac ham ",
+        " ham tim kiem ",
+        " ham tuong ung ",
+        " dung ham ",
+        " cong cu noi bo ",
+        " call a function ",
+        " call the function ",
+        " calling a function ",
+        " function call ",
+    ]
+    .iter()
+    .any(|told| said.contains(told))
+        || answer.contains("khối ```")
+}
+
+/// Without a fence at the end that closes nothing.
+pub fn without_stray_fence(text: &str) -> &str {
+    let end = text.trim_end();
+    match end.strip_suffix("```") {
+        Some(before) if text.matches("```").count() % 2 == 1 => before.trim_end(),
+        _ => text,
+    }
 }
 
 fn is_an_offer(sentence: &str) -> bool {
@@ -424,6 +503,42 @@ mod tests {
         assert_eq!(smoothed("Ừ. :)", "vui :D", ["Chào. :)"]), "Ừ. :)");
         assert_eq!(smoothed("Haha :))", "x", ["Chào. :)"]), "Haha :))");
         assert_eq!(smoothed(":)", "x", ["Chào. :)"]), ":)");
+    }
+
+    #[test]
+    fn she_talks_about_herself_as_a_person_does() {
+        for asked in [
+            "m làm được gì",
+            "bạn biết làm những gì thế",
+            "what can you do?",
+        ] {
+            assert!(notes(asked, None)[0].contains("No list"), "{asked}");
+        }
+        for other in ["tôi làm được gì bây giờ", "chán quá không biết làm sao"] {
+            let notes = notes(other, None);
+            assert!(
+                notes.iter().all(|note| !note.contains("No list")),
+                "{other}"
+            );
+        }
+        let machine = "Khi cần lấy thông tin mới, con sẽ gọi hàm tương ứng.";
+        assert!(shows_the_machinery("con làm được gì", machine));
+        assert!(!shows_the_machinery(
+            "viết code gọi hàm trong python",
+            machine
+        ));
+        assert!(!shows_the_machinery(
+            "con làm được gì",
+            "Con dịch bài, giải toán được."
+        ));
+    }
+
+    #[test]
+    fn a_fence_that_closes_nothing_is_dropped() {
+        assert_eq!(without_stray_fence("Xong rồi.\n```"), "Xong rồi.");
+        for whole in ["```rust\nlet a = 1;\n```", "Chào.", ""] {
+            assert_eq!(without_stray_fence(whole), whole);
+        }
     }
 
     #[test]

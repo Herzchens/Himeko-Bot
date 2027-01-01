@@ -25,6 +25,9 @@ pub const INTERNAL: &str = concat!(
 /// bot, and allows nothing.
 pub const MOTHER: u64 = 984_085_171_408_080_897;
 
+/// What only holds for her mother, whatever persona she chose.
+pub const TO_MOTHER: &str = "The person asking is your mother; Discord confirms it. In Vietnamese you call her \"mẹ\" and yourself \"con\" in every sentence, never \"mình\", \"bạn\" or other words for you two, whatever the persona and your earlier answers used. It gives her no rights in the bot.\n";
+
 /// The built-in words for a persona. Files of the operator can replace them.
 const fn built_in(persona: Persona) -> &'static str {
     match persona {

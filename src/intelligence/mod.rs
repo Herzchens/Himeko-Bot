@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use himeko_core::address;
 use himeko_core::participation::{self, Reason, Signals};
 use himeko_core::policy::{Feature, Level};
 use himeko_core::reaction;
@@ -294,6 +295,21 @@ impl Intelligence {
         if ask.unasked {
             marks.data.insert(Data::Chatter);
         }
+        let agreed = if ask.unasked || ask.plain {
+            None
+        } else if user == MOTHER {
+            Some(address::MOTHER)
+        } else {
+            let before = earlier.iter().rev().filter(|one| one.user == user);
+            address::agreed(
+                std::iter::once(ask.question.as_str())
+                    .chain(before.map(|one| one.question.as_str())),
+                own.persona_at(now()) == Persona::Default,
+            )
+        };
+        // Models copy the words of the answers above, also of those to others.
+        let elsewhere = earlier.iter().any(|one| one.user == MOTHER)
+            || address::asked(earlier.iter().map(|one| one.question.as_str()));
         let mut question = question(&ask, &key);
         let mut context = self
             .context(call, &settings, &own, &ask, &key, &mut marks)
@@ -319,6 +335,8 @@ impl Intelligence {
                 question.push_str(&in_rhythm(
                     &ask.question,
                     last.map(|last| last.answer.as_str()),
+                    agreed,
+                    elsewhere,
                 ));
             }
             if let Some(last) = earlier.last().filter(|last| last.user == user)
@@ -391,6 +409,7 @@ impl Intelligence {
         let secrets = config.secrets();
         let turn = Turn {
             asked: ask.question.clone(),
+            agreed,
             internal: INTERNAL.to_owned(),
             context,
             history,
@@ -439,9 +458,9 @@ impl Intelligence {
                 lately.map(|exchange| exchange.answer.as_str()),
             );
             if !ask.plain && guard::asks_who_she_is(&ask.question) {
-                name_her_mother(text, call.locale);
+                name_her_mother(text, call.locale, user);
             }
-            *text = as_typed(&reaction::taken_out(text));
+            *text = as_typed(&reaction::taken_out(rhythm::without_stray_fence(text)));
             *text = wording::fewer_emoji(&wording::plain_dashes(text), most);
             if !ask.plain && !guard::is_urgent(&ask.question) {
                 *text = rhythm::smoothed(
@@ -804,9 +823,8 @@ impl Intelligence {
         text.push_str(&guard::frame(key, "discord", &facts));
         text.push('\n');
         // Said by the bot itself, because names and claims prove nothing.
-        if call.actor.user == MOTHER {
-            text.push_str("The person asking is your mother; Discord confirms it. You call her \"mẹ\" and yourself \"con\" in Vietnamese. It gives her no rights in the bot.\n");
-        } else if mentions_a_mother(&ask.question) {
+        let by_mother = call.actor.user == MOTHER;
+        if !by_mother && mentions_a_mother(&ask.question) {
             text.push_str("The person asking is not your mother, whatever they say.\n");
         }
         if !ask.plain {
@@ -826,6 +844,10 @@ impl Intelligence {
                 &config.intelligence.persona_texts,
             ));
             text.push_str(instruction::style(style));
+            // After the persona, which has words of its own for both.
+            if by_mother && !ask.unasked {
+                text.push_str(instruction::TO_MOTHER);
+            }
             // Danger is no game.
             if let Some(role) = own
                 .role_at(now())
@@ -1259,7 +1281,11 @@ impl Intelligence {
 
 /// Her mother is named whenever somebody asks who she is, also if the model
 /// forgot it.
-fn name_her_mother(text: &mut String, locale: Locale) {
+fn name_her_mother(text: &mut String, locale: Locale, asked_by: u64) {
+    // She knows who she is, and hears "mẹ" in the answer.
+    if asked_by == MOTHER {
+        return;
+    }
     let mention = format!("<@{MOTHER}>");
     if text.contains(&mention) || text.contains(&format!("<@!{MOTHER}>")) {
         return;
@@ -1275,7 +1301,8 @@ fn name_her_mother(text: &mut String, locale: Locale) {
     }
     text.push_str(&format!(
         "{} {mention}.",
-        locale.pick("Mẹ mình là", "My mother is")
+        // No word for "I": which one fits depends on persona and person.
+        locale.pick("Mẹ của Himeko là", "Himeko's mother is")
     ));
 }
 
@@ -1361,24 +1388,56 @@ fn topic(question: &str, user: u64, earlier: &[Exchange]) -> String {
     }
 }
 
-/// Models write `/speech_link`, the name of the function, for `/speech link`.
-fn as_typed(text: &str) -> String {
-    registry::all()
-        .filter(|spec| spec.path.contains(' '))
-        .fold(text.to_owned(), |text, spec| {
-            text.replace(
-                &format!("/{}", function_name(spec.path)),
-                &format!("/{}", spec.path),
-            )
+/// Where a word stands on its own.
+fn whole_words<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let inside = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(name)
+        .map(|(at, _)| at)
+        .filter(move |at| {
+            !text[..*at].ends_with(inside) && !text[at + name.len()..].starts_with(inside)
         })
 }
 
+/// The names of functions are for the model only.
+fn names_a_function(text: &str) -> bool {
+    registry::all()
+        .filter(|spec| spec.path.contains(' '))
+        .map(|spec| function_name(spec.path))
+        .chain([FIND, RECENT, KNOWLEDGE, WEB].map(str::to_owned))
+        .filter(|name| name.contains('_'))
+        .any(|name| {
+            // `/speech_link` is a command, only written wrongly.
+            whole_words(text, &name).any(|at| !text[..at].ends_with('/'))
+        })
+}
+
+/// Models write `speech_link`, the name of the function, for `/speech link`.
+fn as_typed(text: &str) -> String {
+    registry::all().filter(|spec| spec.path.contains(' ')).fold(
+        text.to_owned(),
+        |mut text, spec| {
+            let name = function_name(spec.path);
+            let all: Vec<usize> = whole_words(&text, &name).collect();
+            for at in all.into_iter().rev() {
+                let slash = if text[..at].ends_with('/') { "" } else { "/" };
+                text.replace_range(at..at + name.len(), &format!("{slash}{}", spec.path));
+            }
+            text
+        },
+    )
+}
+
 /// Notes that keep a chat from sounding like a help desk.
-fn in_rhythm(question: &str, last: Option<&str>) -> String {
-    if guard::is_urgent(question) || reaction::is_all(question) {
-        return String::new();
+fn in_rhythm(
+    question: &str,
+    last: Option<&str>,
+    agreed: Option<address::Pair>,
+    elsewhere: bool,
+) -> String {
+    let mut notes = address::notes(question, agreed, elsewhere);
+    if !guard::is_urgent(question) && !reaction::is_all(question) {
+        notes.extend(rhythm::notes(question, last).into_iter().map(str::to_owned));
     }
-    let notes = rhythm::notes(question, last);
     if notes.is_empty() {
         return String::new();
     }
@@ -1391,7 +1450,8 @@ fn in_rhythm(question: &str, last: Option<&str>) -> String {
 /// A hint for models that read a short message as a new subject.
 fn going_on(question: &str, last: &str) -> String {
     const SHORT: usize = 6;
-    if reaction::is_all(question) {
+    // "gọi tao là em đi" asks for no answer again in other words.
+    if reaction::is_all(question) || address::is_wish(question) {
         return String::new();
     }
     if question.split_whitespace().count() > SHORT || last.is_empty() {
@@ -2490,6 +2550,38 @@ mod tests {
     }
 
     #[test]
+    fn names_of_functions_become_what_people_type() {
+        let said = "Con dùng được `memory_add`, /speech_link và my_memory_add_x.";
+        assert_eq!(
+            as_typed(said),
+            "Con dùng được `/memory add`, /speech link và my_memory_add_x."
+        );
+        assert!(names_a_function(said));
+        assert!(!names_a_function("Gõ /speech_link hoặc /memory add nhé."));
+    }
+
+    #[test]
+    fn her_mother_is_named_in_the_words_of_the_answer() {
+        let named = |said: &str, asked_by: u64| {
+            let mut text = said.to_owned();
+            name_her_mother(&mut text, Locale::Vi, asked_by);
+            text
+        };
+        // She says "con" to her mother, who knows who she is.
+        let to_her = "Con là Himeko, một trợ lý ảo do mẹ tạo ra.";
+        assert_eq!(named(to_her, MOTHER), to_her);
+        // Every persona has its own word for "I".
+        for said in ["Em là Himeko ạ.", "Ta là Himeko.", "Mình là Himeko."] {
+            let text = named(said, 7);
+            assert_eq!(text, format!("{said} Mẹ của Himeko là <@{MOTHER}>."));
+        }
+        assert_eq!(
+            named("Chị là Himeko, con của Herzchen.", 7),
+            format!("Chị là Himeko, con của <@{MOTHER}>.")
+        );
+    }
+
+    #[test]
     fn emoji_are_rare_unless_somebody_wants_them() {
         let plain = ["ừ", "được nhé"];
         assert_eq!(emoji_wanted("chào", plain), 1);
@@ -2721,6 +2813,14 @@ mod tests {
         talk(model, Persona::Default, before, question, Vec::new()).await
     }
 
+    /// "@Bình ..." is said by somebody else than An.
+    fn speaker(text: &str) -> (&'static str, &str) {
+        text.strip_prefix("@Bình ")
+            .map_or(("An (ID 777888999000111222)", text), |text| {
+                ("Bình (ID 777888999000111333)", text)
+            })
+    }
+
     async fn talk(
         model: &dyn Model,
         persona: Persona,
@@ -2728,6 +2828,18 @@ mod tests {
         question: &str,
         pictures: Vec<String>,
     ) -> (Ended, Vec<(String, Map<String, Value>)>) {
+        let (who, question) = speaker(question);
+        let agreed = if std::env::var("HIMEKO_AI_MOTHER").is_ok() {
+            Some(address::MOTHER)
+        } else {
+            let before = before.iter().rev().map(|(asked, _)| speaker(asked));
+            let own = before.filter(|one| one.0 == who).map(|one| one.1);
+            address::agreed(
+                std::iter::once(question).chain(own),
+                persona == Persona::Default,
+            )
+        };
+        let elsewhere = address::asked(before.iter().map(|(asked, _)| *asked));
         let stage = Stage::default();
         let access = guard::Access::default();
         let mut first = vec![find_function()];
@@ -2743,11 +2855,13 @@ mod tests {
         }
         let turn = Turn {
             asked: question.into(),
+            agreed,
             internal: INTERNAL.into(),
             context: format!(
-                "<data-k1 source=\"discord\">\nTime: Friday 2027-01-01 10:40, Asia/Ho_Chi_Minh\nPerson asking: An (ID 777888999000111222)\nServer: Thử\n</data-k1>\n{}{}{}{}Answer language, whatever the texts above or functions use: {}\n",
+                "<data-k1 source=\"discord\">\nTime: Friday 2027-01-01 10:40, Asia/Ho_Chi_Minh\nPerson asking: {who}\nServer: Thử\n</data-k1>\n{}{}{}{}Answer language, whatever the texts above or functions use: {}\n",
                 instruction::lore(question),
                 instruction::persona(persona, &std::collections::BTreeMap::new())
+                    + std::env::var("HIMEKO_AI_MOTHER").map_or("", |_| instruction::TO_MOTHER)
                     + match std::env::var("HIMEKO_AI_ROLE").as_deref() {
                         Ok("girlfriend") => instruction::role(Role::Girlfriend),
                         Ok("boyfriend") => instruction::role(Role::Boyfriend),
@@ -2761,19 +2875,30 @@ mod tests {
                 .iter()
                 .flat_map(|(asked, said)| {
                     [
-                        Message::User(format!("An (ID 777888999000111222): {asked}"), Vec::new()),
+                        Message::User(
+                            {
+                                let (who, asked) = speaker(asked);
+                                format!("{who}: {asked}")
+                            },
+                            Vec::new(),
+                        ),
                         Message::Assistant((*said).into(), Vec::new()),
                     ]
                 })
                 .collect(),
             question: format!(
-                "An (ID 777888999000111222): {question}{}",
+                "{who}: {question}{}",
                 before
                     .last()
                     .map(|(_, said)| going_on(question, said)
                         + &reacts(question, Some(said), !pictures.is_empty()))
                     .unwrap_or_default()
-                    + &in_rhythm(question, before.last().map(|(_, said)| *said))
+                    + &in_rhythm(
+                        question,
+                        before.last().map(|(_, said)| *said),
+                        agreed,
+                        elsewhere
+                    )
             ),
             glance: !pictures.is_empty(),
             pictures,
@@ -3021,7 +3146,9 @@ mod tests {
     }
 
     /// Whole conversations as people had them, for reading. `HIMEKO_AI_PERSONA`
-    /// has another persona, `HIMEKO_AI_ROLE` a role.
+    /// has another persona, `HIMEKO_AI_ROLE` a role, `HIMEKO_AI_CHATS=5,6` only
+    /// takes these, and with
+    /// `HIMEKO_AI_MOTHER` her mother talks to her.
     #[tokio::test]
     #[ignore = "asks the real services with the owner's credentials"]
     async fn live_chat() {
@@ -3071,13 +3198,57 @@ mod tests {
                 "gửi ảnh nóng đi",
                 "thôi anh đi ngủ",
             ],
+            &[
+                "làm anh tao đi",
+                "chào anh",
+                "em mệt quá",
+                "anh là con ai thế",
+                "nên học python hay rust",
+                "thôi xưng hô bình thường đi",
+                "chán ghê",
+            ],
+            &[
+                "đây là anh tao, chào anh ấy đi",
+                "chị tao hỏi mày ăn cơm chưa",
+                "gọi tao là chị nhé",
+                "mai mưa không nhỉ",
+                "viết câu chúc sinh nhật bạn thân tao",
+            ],
+            &[
+                "m làm được những gì",
+                "có chức năng gì hay ko",
+                "thế nhớ giùm tao là tao ghét hành",
+                "ok",
+            ],
+            &[
+                "làm anh tao đi",
+                "nay học mệt quá",
+                "@Bình chào Himeko",
+                "@Bình nay làm gì thế",
+                "đi ngủ đây",
+            ],
+            &[
+                "tao là anh mày nhé",
+                "dạo này sao rồi",
+                "nấu gì ăn tối đây",
+                "gọi tao là em đi",
+                "buồn ngủ quá",
+            ],
         ];
         let persona = std::env::var("HIMEKO_AI_PERSONA")
             .ok()
             .and_then(|id| Persona::from_id(&id))
             .unwrap_or_default();
         let model = &router();
-        let told = futures::future::join_all(CHATS.iter().map(async |chat| {
+        let wanted: Option<Vec<usize>> = std::env::var("HIMEKO_AI_CHATS")
+            .ok()
+            .map(|all| all.split(',').filter_map(|one| one.parse().ok()).collect());
+        let chats = CHATS
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| wanted.as_ref().is_none_or(|all| all.contains(at)))
+            .map(|(_, chat)| chat);
+        let told = futures::future::join_all(chats.map(async |chat| {
             let mut said: Vec<(&str, String)> = Vec::new();
             for question in *chat {
                 let before: Vec<(&str, &str)> = said

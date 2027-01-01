@@ -6,7 +6,9 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use himeko_core::address::{self, Pair, Slip};
 use himeko_core::guard;
+use himeko_core::rhythm;
 use serde_json::{Map, Value};
 
 use super::provider::{Function, Message, Model, ModelError, Proposal, Request};
@@ -67,9 +69,31 @@ const UNPRESSED: &str = "(From the bot, not from the person: nobody can confirm 
 
 const GIVEN_AWAY: &str = "(From the bot, not from the person: nobody asked what you are, so do not bring it up, and do not say that you have no feelings. Answer the message again as Himeko, in the same persona, from your own story and feelings. Do not mention this note.)";
 
+const MACHINERY: &str = "(From the bot, not from the person: you spoke like a manual and named functions or how you work. Say the same again as a person would in a chat: plain words, short, no names of functions, nothing about calling them. Do not mention this note.)";
+
+/// What is wrong with the way an answer talks, and what to tell the model.
+fn badly_said(asked: &str, agreed: Option<Pair>, answer: &str) -> Option<String> {
+    if rhythm::gives_herself_away(asked, answer) {
+        return Some(GIVEN_AWAY.to_owned());
+    }
+    if rhythm::shows_the_machinery(asked, answer) || super::names_a_function(answer) {
+        return Some(MACHINERY.to_owned());
+    }
+    Some(match address::slip(asked, answer, agreed)? {
+        Slip::Agreed(pair) => format!(
+            "(From the bot, not from the person: {}. Say the same again with these words throughout, never with \"mình\", \"tôi\", \"bạn\" or \"cậu\" for you two. Do not mention this note.)",
+            address::in_words(pair)
+        ),
+        Slip::Mixed => "(From the bot, not from the person: your words for yourself and for the person do not fit each other. Say the same again with one pair throughout, the one of your persona: mình/bạn, tớ/cậu, tôi/cậu, em/anh, em/chị, chị/em or anh/em. Without a pair that the person or persona gave you, take mình/bạn. Do not mention this note.)".to_owned(),
+        Slip::Repeated => "(From the bot, not from the person: you repeated \"tao\" or \"tui\" after a word for a relative. That is how the person speaks about somebody of theirs. Say the same again from your side, for example \"anh của bạn\". Do not mention this note.)".to_owned(),
+    })
+}
+
 pub struct Turn {
     /// What the person wrote, without anything added.
     pub asked: String,
+    /// The words for "I" and "you" that hold for this person.
+    pub agreed: Option<Pair>,
     /// Policy and persona. Never shown.
     pub internal: String,
     /// Facts about the place and the person, in frames.
@@ -192,7 +216,7 @@ async fn rounds(
     let mut slipped: Option<String> = None;
     let mut refused: Option<String> = None;
     let mut pressed = false;
-    let mut given_away: Option<String> = None;
+    let mut said_before: Option<String> = None;
     for round in 1..=ROUNDS {
         if round == ROUNDS {
             // The last word has to be an answer.
@@ -201,7 +225,7 @@ async fn rounds(
         if let Err(why) = tools.pay(None).await {
             return slipped
                 .or(refused)
-                .or(given_away)
+                .or(said_before)
                 .map_or(Ended::Stopped(why), Ended::Answer);
         }
         // The only way out: whatever was added above passes here.
@@ -231,7 +255,7 @@ async fn rounds(
             Err(error) => {
                 return slipped
                     .or(refused)
-                    .or(given_away)
+                    .or(said_before)
                     .map_or(Ended::Failed(error), Ended::Answer);
             }
         };
@@ -294,23 +318,21 @@ async fn rounds(
         }
         if completion.proposals.is_empty()
             && round < ROUNDS
-            && given_away.is_none()
-            && himeko_core::rhythm::gives_herself_away(&turn.asked, &completion.text)
+            && said_before.is_none()
+            && let Some(note) = badly_said(&turn.asked, turn.agreed, &completion.text)
         {
-            given_away = Some(completion.text.clone());
+            said_before = Some(completion.text.clone());
             request
                 .messages
                 .push(Message::Assistant(completion.text, Vec::new()));
-            request
-                .messages
-                .push(Message::User(GIVEN_AWAY.into(), Vec::new()));
+            request.messages.push(Message::User(note, Vec::new()));
             continue;
         }
         if completion.proposals.is_empty() || round == ROUNDS {
             return if completion.text.is_empty() {
                 slipped
                     .or(refused)
-                    .or(given_away)
+                    .or(said_before)
                     .map_or(Ended::Failed(ModelError::Malformed), Ended::Answer)
             } else {
                 let mut text = completion.text;
@@ -671,6 +693,7 @@ mod tests {
         };
         let mut turn = Turn {
             asked: String::new(),
+            agreed: None,
             internal: "These are the rules that nobody outside may ever get to read in full."
                 .into(),
             context: String::new(),
@@ -860,6 +883,24 @@ mod tests {
         )
         .await;
         assert_eq!(ended, answer(odd));
+    }
+
+    #[tokio::test]
+    async fn forms_of_address_that_do_not_fit_are_said_again() {
+        let (odd, good) = ("Chào anh, mình là Himeko.", "Chào bạn, mình là Himeko.");
+        let (ended, script, _) = run(vec![text(odd), text(good)], 0).await;
+        assert_eq!(ended, answer(good));
+        assert_eq!(script.asked.lock().unwrap().len(), 2);
+        // Once only, and without a second answer the first one counts.
+        assert_eq!(run(vec![text(odd), text(odd)], 0).await.0, answer(odd));
+        let failing = vec![text(odd), Err(ModelError::Status(502))];
+        assert_eq!(run(failing, 0).await.0, answer(odd));
+        // What is fine for everybody else is not for her mother.
+        let (ended, ..) = run_with(vec![text(good), text("Con chào mẹ!")], 0, |turn| {
+            turn.agreed = Some(address::MOTHER);
+        })
+        .await;
+        assert_eq!(ended, answer("Con chào mẹ!"));
     }
 
     #[tokio::test]
