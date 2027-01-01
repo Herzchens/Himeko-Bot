@@ -486,6 +486,7 @@ async fn whisper(call: &Call) -> Answer {
 async fn forget(call: &Call) -> Answer {
     call.app.intelligence.forget_user(call.actor.user);
     call.app.store.forget_conversations(call.actor.user).await?;
+    crate::intelligence::journal::forget(&call.app, &call.context, call.actor.user);
     Ok(Reply::text(call.say(
         "Mình quên hết những gì bạn vừa kể rồi.",
         "I have forgotten what you just told me.",

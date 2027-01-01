@@ -6,6 +6,7 @@
 
 pub mod harness;
 pub mod instruction;
+pub mod journal;
 pub mod look;
 pub mod memory;
 pub mod notice;
@@ -206,12 +207,36 @@ impl Intelligence {
     /// Answers, or stays silent if nobody asked.
     pub async fn answer(&self, call: &Call, ask: Ask) -> Result<Option<Reply>, Failure> {
         let call = &call.addressed(self.address(call, &ask).await);
-        self.answered(call, ask)
+        let started = std::time::Instant::now();
+        let shown = !ask.plain && !ask.private;
+        let question = if shown {
+            ask.question.clone()
+        } else {
+            String::new()
+        };
+        let result = self
+            .answered(call, ask)
             .await
             .map_err(|failure| match failure {
                 Failure::Refused(why) => Failure::Refused(call.in_their_words(&why)),
                 other => other,
-            })
+            });
+        let said = match &result {
+            Ok(Some(reply)) if !reply.private => as_text(reply),
+            Err(failure @ (Failure::Refused(_) | Failure::Internal(_))) => {
+                failure.text(call.locale)
+            }
+            _ => return result,
+        };
+        // Who has not accepted the terms is not written down, and neither is who
+        // keeps their messages private.
+        if shown
+            && let Ok(own) = call.app.user(call.actor.user).await
+            && Accepted::shares(&own)
+        {
+            journal::write(call, &question, &said, started.elapsed().as_millis());
+        }
+        result
     }
 
     /// How she and the person who asks speak to each other, if that is settled.

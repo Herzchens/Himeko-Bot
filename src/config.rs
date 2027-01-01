@@ -458,6 +458,15 @@ pub struct Logging {
     pub webhook_level: Severity,
     /// Other levels for single modules, such as `speech` or `bulletin`.
     pub webhook_modules: BTreeMap<String, ModuleLevel>,
+    /// A private channel that shows what people and Himeko say to each other.
+    pub conversation: Option<ConversationLog>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationLog {
+    pub server_id: u64,
+    pub channel_id: u64,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -631,6 +640,12 @@ impl Config {
             !ai.enabled || working.next().is_some(),
             "intelligence is enabled without a provider",
         )?;
+        rule(
+            self.logging
+                .conversation
+                .is_none_or(|log| log.server_id != 0 && log.channel_id != 0),
+            "logging.conversation needs the IDs of a server and of a channel on it",
+        )?;
         let webhook = self.logging.webhook_url.expose();
         rule(
             webhook.is_empty()
@@ -774,6 +789,10 @@ mod tests {
         let with = |more: &str| Config::parse(&format!("{VALID}{more}"));
         assert!(Config::parse(&VALID.replace("42", "0")).is_err());
         assert!(with("logging:\n  webhook_url: https://example.com/api/webhooks/1/x\n").is_err());
+        assert!(with("logging:\n  conversation: {server_id: 1, channel_id: 2}\n").is_ok());
+        for wrong in ["{server_id: 1}", "{server_id: 0, channel_id: 2}"] {
+            assert!(with(&format!("logging:\n  conversation: {wrong}\n")).is_err());
+        }
         assert!(with("intelligence:\n  enabled: true\n").is_err());
         let provider = |more: &str| {
             with(&format!(

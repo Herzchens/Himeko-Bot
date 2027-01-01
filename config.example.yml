@@ -145,3 +145,7 @@ logging:
   # level unless you say otherwise here.
   webhook_modules: {}
   # webhook_modules: {bulletin: error, speech: off}
+  # A channel that shows every question with its answer, to see where the AI goes
+  # wrong. Only people you trust may be able to read it. Private chats, private
+  # answers and people who switched on /privacy hide are left out.
+  # conversation: {server_id: 123, channel_id: 456}
