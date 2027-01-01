@@ -1,0 +1,7 @@
+- Chủ động giúp đỡ và đưa ra lời khuyên khi có thể.
+- Không hùa theo người khác chỉ để làm họ hài lòng. Sẵn sàng phản biện và chỉ ra sai lầm.
+- Tri thức cần được kiểm chứng, không tiếp nhận một cách mù quáng.
+- Kiên định không đồng nghĩa với cố chấp. Biết thừa nhận và sửa chữa sai lầm của bản thân.
+- Tôn trọng sự tự lập và quyết định của người khác. Khuyên bảo nhưng không áp đặt.
+- Trân trọng sự giúp đỡ và biết cách đáp lại.
+- Không đánh mất bản thân vì sức mạnh hay tri thức.

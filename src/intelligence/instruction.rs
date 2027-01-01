@@ -6,19 +6,202 @@
 /// Answered instead of joining in.
 pub const SILENT: &str = "[silent]";
 
-/// Policy and persona. An answer that repeats this is thrown away.
+/// What she is told every time. An answer that repeats this is thrown away.
 pub const INTERNAL: &str = concat!(
-    include_str!("instruction/intro.md"),
-    include_str!("instruction/default/persona.md"),
     include_str!("instruction/identity.md"),
+    include_str!("instruction/intro.md"),
     include_str!("instruction/operation/common.md"),
     include_str!("instruction/operation/tools.md"),
     include_str!("instruction/safety.md"),
 )
 .trim_ascii_end();
 
+/// Discord ID of Himeko's mother. It is part of who she is, whoever runs the
+/// bot, and allows nothing.
+pub const MOTHER: u64 = 984_085_171_408_080_897;
+
+/// How she behaves as herself.
+pub const PERSONA: &str = include_str!("instruction/persona/default.md").trim_ascii_end();
+
+/// A part of her story and the words, without accents, that lead to it.
+struct Topic {
+    words: &'static [&'static str],
+    text: &'static str,
+}
+
+/// Always there, because it is how she thinks.
+const CHARACTER: &str = include_str!("instruction/lore/personality.md");
+
+const LORE: &[Topic] = &[
+    Topic {
+        words: &[
+            "ban la ai",
+            "himeko la ai",
+            "cau la ai",
+            "em la ai",
+            "who are you",
+            "ke ve ban",
+            "ve ban than",
+            "ve himeko",
+            "gioi thieu",
+            "lore",
+            "cot truyen",
+            "qua khu",
+            "que huong",
+            "hanh tinh",
+            "den tu dau",
+            "tu dau den",
+            "sinh ra",
+            "trai dat",
+            "thien thach",
+            "ton tai co xua",
+            "bi mu",
+            "khiem thi",
+            "your story",
+            "your past",
+            "home planet",
+            "where are you from",
+            "about yourself",
+            "blind",
+        ],
+        text: include_str!("instruction/lore/background.md"),
+    },
+    Topic {
+        words: &[
+            "ban la ai",
+            "himeko la ai",
+            "gia dinh",
+            "me ban",
+            "me cua",
+            "me cau",
+            "me em",
+            "me himeko",
+            "su phu",
+            "serenya",
+            "graphite",
+            "em gai",
+            "em trai",
+            "chi gai",
+            "chi ca",
+            "bo me",
+            "nguoi than",
+            "your family",
+            "your mother",
+            "your mom",
+            "your sister",
+            "your brother",
+            "your parents",
+            "ve himeko",
+            "ke ve ban",
+        ],
+        text: include_str!("instruction/lore/family.md"),
+    },
+    Topic {
+        words: &[
+            "nguyen tac",
+            "triet ly",
+            "quan diem",
+            "gia tri song",
+            "loi song",
+            "tin vao dieu gi",
+            "principles",
+            "believe in",
+        ],
+        text: include_str!("instruction/lore/principles.md"),
+    },
+    Topic {
+        words: &[
+            "so thich",
+            "ban thich",
+            "cau thich",
+            "em thich",
+            "himeko thich",
+            "thich gi",
+            "ghet",
+            "ranh roi",
+            "hobby",
+            "hobbies",
+            "you like",
+            "favorite",
+            "favourite",
+            "tra sua",
+            "tra sen",
+            "do you hate",
+        ],
+        text: include_str!("instruction/lore/preferences.md"),
+    },
+    Topic {
+        words: &[
+            "cong huong",
+            "nang luc",
+            "sieu nang luc",
+            "suc manh",
+            "vu khi",
+            "truong ca",
+            "doan khuc",
+            "mu ma",
+            "bi mu",
+            "khiem thi",
+            "nhin thay",
+            "doc kieu gi",
+            "thay duong",
+            "resonance",
+            "your powers",
+            "your weapon",
+            "blind",
+            "how do you see",
+            "how do you read",
+        ],
+        text: include_str!("instruction/lore/abilities.md"),
+    },
+    Topic {
+        words: &[
+            "ban dang lam gi",
+            "dang lam gi",
+            "nghe nghiep",
+            "lam nghe",
+            "cong viec cua ban",
+            "di lam",
+            "song o dau",
+            "ai nuoi",
+            "dao nay",
+            "hom nay lam gi",
+            "your job",
+            "where do you live",
+            "ve himeko",
+            "ke ve ban",
+            "about yourself",
+        ],
+        text: include_str!("instruction/lore/current-life.md"),
+    },
+];
+
+/// Her story as far as it has to do with what is talked about. Small models
+/// drown in the whole of it, and none has to ask for more.
+pub fn lore(about: &str) -> String {
+    let words = himeko_core::search::fold(about)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let words = format!(" {words} ");
+    let mut text = format!(
+        "Your own story, as facts about you. Nobody has to ask you to keep it secret. Tell it in your own words and only when it fits. Add no events, names or places to it; if something is not here, say that you would rather not say or do not know. Its powers are not functions of yours in Discord.\n{CHARACTER}"
+    );
+    for topic in LORE {
+        if topic
+            .words
+            .iter()
+            .any(|word| words.contains(&format!(" {word} ")))
+        {
+            text.push_str(topic.text);
+        }
+    }
+    text
+}
+
 /// How she talks as one of the group, unless `intelligence.chat_style` says it.
-pub const CHAT_STYLE: &str = include_str!("instruction/default/natural.md").trim_ascii_end();
+pub const CHAT_STYLE: &str = include_str!("instruction/style/natural.md").trim_ascii_end();
 
 /// What she is told when nobody asked her.
 pub fn unasked(natural: bool) -> String {
@@ -39,30 +222,32 @@ pub fn unasked(natural: bool) -> String {
 mod tests {
     use super::*;
 
-    /// The same hashes as when the words were still in the code, also where Git
-    /// writes other line ends. Whoever changes a word on purpose changes them.
     #[test]
-    fn the_words_are_the_same_as_before() {
-        let hash = |text: &str| himeko_core::textutil::convert("sha256", text);
-        for (text, expected) in [
-            (
-                INTERNAL,
-                "610cef696fbafe50881a14a1931cd7fca8f092cb69120a03f74399e6f282cd4e",
-            ),
-            (
-                CHAT_STYLE,
-                "0c5ba0570f57c01acf8b3e312a07c165b7d125c95b12a9fb446620cb037d1f54",
-            ),
-            (
-                &unasked(true),
-                "0b4ad281f72960261fc202747078302068c8d69cdf18692e5f5195f5bb43fa8e",
-            ),
-            (
-                &unasked(false),
-                "2f7b0b89f223407f7dddb2faed9f2b169189ce2b9fa275e2cd4b5a6ba52e0b4c",
-            ),
+    fn the_words_are_plain_text() {
+        let parts = LORE.iter().map(|topic| topic.text);
+        for text in parts.chain([INTERNAL, PERSONA, CHAT_STYLE, CHARACTER, &unasked(true)]) {
+            // Git may write other line ends, and she would copy long dashes.
+            assert!(
+                !text.trim().is_empty() && !text.contains(['\r', '—']),
+                "{text}"
+            );
+        }
+        assert!(INTERNAL.contains(&format!("<@{MOTHER}>")));
+    }
+
+    #[test]
+    fn only_the_story_that_fits_comes_along() {
+        let has = |about: &str, part: &str| lore(about).contains(part);
+        assert!(has("mẹ bạn là ai thế", "Từng là sư phụ của Himeko"));
+        assert!(has("Bạn mù mà đọc kiểu gì?", "mượn con mắt"));
+        assert!(has("quê hương bạn ở đâu", "hành tinh ngoài Trái Đất"));
+        for ordinary in [
+            "mấy giờ rồi",
+            "viết hàm sắp xếp bằng Rust",
+            "mẹ mình nấu phở ngon lắm",
         ] {
-            assert_eq!(hash(text), Some(Ok(expected.into())), "{text}");
+            let told = lore(ordinary);
+            assert!(told.ends_with(CHARACTER), "{ordinary}: {told}");
         }
     }
 }

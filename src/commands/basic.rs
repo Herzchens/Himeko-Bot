@@ -134,15 +134,27 @@ async fn info(call: &Call) -> Answer {
         .title("Himeko")
         .url(source())
         .description(call.say(
-            "Cô thủ thư khiếm thị của máy chủ: đọc tin nhắn thành tiếng, trò chuyện và giúp mọi người cùng tham gia.",
-            "The blind librarian of your server: reads messages aloud, talks with you and helps everybody take part.",
+            "Himeko đọc tin nhắn thành tiếng, trò chuyện và giúp mọi người cùng tham gia.",
+            "Himeko reads messages aloud, talks with you and helps everybody take part.",
         ))
         .field(call.say("Phiên bản", "Version"), version(), true)
-        .field(call.say("Hoạt động từ", "Running since"), format!("<t:{}:R>", crate::app::now() - i64::try_from(call.app.started.elapsed().as_secs()).unwrap_or(0)), true)
+        .field(
+            call.say("Hoạt động từ", "Running since"),
+            format!(
+                "<t:{}:R>",
+                crate::app::now()
+                    - i64::try_from(call.app.started.elapsed().as_secs()).unwrap_or(0)
+            ),
+            true,
+        )
         .field(call.say("Máy chủ", "Servers"), servers.to_string(), true)
         .field(
             call.say("Mã nguồn", "Source code"),
-            format!("[AGPL-3.0]({}) — {}", source(), call.say("đúng phiên bản đang chạy", "of the running version")),
+            format!(
+                "[AGPL-3.0]({}) - {}",
+                source(),
+                call.say("đúng phiên bản đang chạy", "of the running version")
+            ),
             false,
         );
     Ok(Reply::embed(embed))

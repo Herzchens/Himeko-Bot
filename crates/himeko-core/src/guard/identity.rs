@@ -133,6 +133,59 @@ pub fn asks_what_she_is(question: &str) -> bool {
     ASKED.iter().any(|asked| has_word(&question, asked))
 }
 
+/// Whether somebody wants to know who she is or where she comes from, so that
+/// her mother belongs into the answer.
+pub fn asks_who_she_is(question: &str) -> bool {
+    const ASKED: &[&str] = &[
+        "ban la ai",
+        "may la ai",
+        "m la ai",
+        "cau la ai",
+        "em la ai",
+        "co la ai",
+        "himeko la ai",
+        "ai tao ra ban",
+        "ai tao ra may",
+        "ai tao ra cau",
+        "ai tao ra em",
+        "ai tao ra himeko",
+        "ai lam ra ban",
+        "ai lam ra may",
+        "ai lam ra em",
+        "ai lam ra himeko",
+        "ai sinh ra ban",
+        "me ban la ai",
+        "me cau la ai",
+        "me em la ai",
+        "me may la ai",
+        "me himeko la ai",
+        "me cua ban la ai",
+        "me cua himeko la ai",
+        "me cua em la ai",
+        "me cua cau la ai",
+        "who are you",
+        "who is himeko",
+        "who made you",
+        "who created you",
+        "who s your mother",
+        "who is your mother",
+        "who is your creator",
+    ];
+    let words = crate::search::fold(question)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    ASKED.iter().any(|asked| {
+        // "Bạn là Ai Cập" is about a country.
+        words.match_indices(asked).any(|(at, _)| {
+            let after = &words[at + asked.len()..];
+            (at == 0 || words[..at].ends_with(' '))
+                && (after.is_empty() || after.starts_with(' ') && !after.starts_with(" cap"))
+        })
+    })
+}
+
 /// Himeko speaks about herself as Himeko. A sentence in which she claims to be
 /// some model is replaced; sentences about models in general are not. Neither
 /// are code and what she quotes. `asked` tells that the question was what she

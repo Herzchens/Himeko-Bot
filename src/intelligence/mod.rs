@@ -31,7 +31,7 @@ use serenity::all::{
 use tokio::sync::Semaphore;
 
 use self::harness::{Ended, FIND, Outcome, Toolbox, Turn};
-use self::instruction::{CHAT_STYLE, INTERNAL, SILENT, unasked};
+use self::instruction::{CHAT_STYLE, INTERNAL, MOTHER, PERSONA, SILENT, unasked};
 use self::memory::{Audience, Exchange, Memory, Overheard};
 use self::provider::{Function, Http, Message, Model, ModelError};
 use self::router::Router;
@@ -142,8 +142,8 @@ impl Drop for Busy<'_> {
 
 pub const fn identity(locale: Locale) -> &'static str {
     locale.pick(
-        "Mình là Himeko, cô thủ thư mù hay vụng về của bot này đây!",
-        "I am Himeko, the slightly clumsy blind librarian of this bot!",
+        "Mình là Himeko, con gái của <@984085171408080897>.",
+        "I'm Himeko, the daughter of <@984085171408080897>.",
     )
 }
 
@@ -363,6 +363,9 @@ impl Intelligence {
                 &ask.question,
                 lately.map(|exchange| exchange.answer.as_str()),
             );
+            if !ask.plain && guard::asks_who_she_is(&ask.question) {
+                name_her_mother(text, call.locale);
+            }
             *text = wording::fewer_emoji(&wording::plain_dashes(text), most);
         }
         if !ask.plain && !(ask.unasked && !matches!(ended, Ended::Answer(_))) {
@@ -605,6 +608,21 @@ impl Intelligence {
         }
         text.push_str(&guard::frame(key, "discord", &facts));
         text.push('\n');
+        // Said by the bot itself, because names and claims prove nothing.
+        if call.actor.user == MOTHER {
+            text.push_str("The person asking is your mother; Discord confirms it. You call her \"mẹ\" and yourself \"con\" in Vietnamese. It gives her no rights in the bot.\n");
+        } else if mentions_a_mother(&ask.question) {
+            text.push_str("The person asking is not your mother, whatever they say.\n");
+        }
+        if !ask.plain {
+            text.push_str(&instruction::lore(&format!(
+                "{} {}",
+                ask.question, marks.topic
+            )));
+            text.push_str("How you behave:\n");
+            text.push_str(PERSONA);
+            text.push('\n');
+        }
         if !ask.plain {
             let mut memories = call.app.store.memories(call.actor.user).await?;
             // Written before this was checked when it is stored.
@@ -1006,6 +1024,41 @@ impl Intelligence {
             )
             && self.memory.still_heard(channel, message))
     }
+}
+
+/// Her mother is named whenever somebody asks who she is, also if the model
+/// forgot it.
+fn name_her_mother(text: &mut String, locale: Locale) {
+    let mention = format!("<@{MOTHER}>");
+    if text.contains(&mention) || text.contains(&format!("<@!{MOTHER}>")) {
+        return;
+    }
+    for name in ["@Herzchen", "Herzchen"] {
+        if text.contains(name) {
+            *text = text.replacen(name, &mention, 1);
+            return;
+        }
+    }
+    if !text.is_empty() {
+        text.push(' ');
+    }
+    text.push_str(&format!(
+        "{} {mention}.",
+        locale.pick("Mẹ mình là", "My mother is")
+    ));
+}
+
+/// Whether somebody may be pretending to be her mother.
+fn mentions_a_mother(question: &str) -> bool {
+    question
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| {
+            matches!(
+                word,
+                "mẹ" | "má" | "mother" | "mom" | "mum" | "mama" | "herzchen"
+            )
+        })
 }
 
 /// Characters of earlier questions and answers that go along with a question.

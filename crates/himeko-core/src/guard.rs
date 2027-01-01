@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use unicode_normalization::UnicodeNormalization;
 
-pub use identity::{asks_what_she_is, keep_identity};
+pub use identity::{asks_what_she_is, asks_who_she_is, keep_identity};
 pub use secrets::redact;
 
 /// Which functions the model may be offered.
@@ -740,6 +740,26 @@ mod tests {
             "Cờ 🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F} đẹp",
         ] {
             assert!(!is_takeover(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_question_about_her_is_told_from_praise() {
+        for text in [
+            "Bạn là ai vậy?",
+            "ai tạo ra bạn thế",
+            "Mẹ của Himeko là ai",
+            "Who made you?",
+        ] {
+            assert!(asks_who_she_is(text), "{text}");
+        }
+        for text in [
+            "Bạn là nhất!",
+            "Bạn là Ai Cập hả",
+            "Mẹ mình là ai thì kệ",
+            "bạn là bạn mình",
+        ] {
+            assert!(!asks_who_she_is(text), "{text}");
         }
     }
 
