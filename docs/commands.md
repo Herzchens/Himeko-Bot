@@ -37,6 +37,7 @@ This list is made from the command table by a test. Options in `[ ]` may be left
 | `/memory list` | See what Himeko remembers about you | Everyone |
 | `/memory remove id` | Delete something Himeko remembers about you | Everyone |
 | `/memory clear` | Delete everything Himeko remembers about you | Everyone |
+| `/persona [name] [style]` | Choose how Himeko behaves and words things with you | Everyone |
 | `/usage` | Your AI use today | Everyone |
 
 ## Assistance

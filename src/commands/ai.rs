@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use himeko_core::guard::{self, Unfit};
 use himeko_core::policy::Feature;
-use himeko_core::settings::Participation;
+use himeko_core::settings::{Participation, Persona, Style, UserSettings};
 use serenity::all::{ChannelId, Message};
 
 use super::run;
@@ -15,6 +15,34 @@ use crate::intelligence::terms::Accepted;
 use crate::intelligence::{Ask, gather, may_read, pictures};
 use crate::registry::{Choice, Kind, Opt, Spec};
 
+const PERSONAS: &[Choice] = &[
+    ("default", "Himeko nguyên bản", "Himeko as she is"),
+    ("adult-male", "Nam trưởng thành", "Grown man"),
+    ("adult-female", "Nữ trưởng thành", "Grown woman"),
+    ("teen-male", "Nam thiếu niên", "Teenage boy"),
+    ("teen-female", "Nữ thiếu niên", "Teenage girl"),
+    ("older-brother", "Anh trai", "Older brother"),
+    ("older-sister", "Chị gái", "Older sister"),
+    ("younger-brother", "Em trai", "Younger brother"),
+    ("younger-sister", "Em gái", "Younger sister"),
+    ("chaotic", "Điên khùng, khó đoán", "Chaotic"),
+    ("dominant", "Tổng tài, quyết đoán", "Dominant"),
+    ("aristocratic", "Quý tộc, thanh lịch", "Aristocratic"),
+    ("cold", "Lạnh lùng, ít lời", "Cold"),
+    ("mischievous", "Tinh quái, thích trêu", "Mischievous"),
+    ("strict", "Nghiêm khắc, thẳng thắn", "Strict"),
+    ("energetic", "Nhiệt huyết, hoạt bát", "Energetic"),
+    ("lazy", "Lười biếng, ung dung", "Lazy"),
+    ("dramatic", "Kịch tính, khoa trương", "Dramatic"),
+];
+const WORDINGS: &[Choice] = &[
+    ("auto", "Tự điều chỉnh", "Automatic"),
+    ("casual", "Đời thường", "Casual"),
+    ("formal", "Trang trọng", "Formal"),
+    ("concise", "Ngắn gọn", "Concise"),
+    ("detailed", "Chi tiết", "Detailed"),
+    ("academic", "Học thuật", "Academic"),
+];
 const STYLES: &[Choice] = &[
     ("simple", "Đơn giản", "Simple"),
     ("detailed", "Chi tiết", "Detailed"),
@@ -166,6 +194,19 @@ pub const COMMANDS: &[Spec] = &[
     .destroys()
     .private()
     .by_hand(),
+    Spec::new(
+        "persona",
+        Feature::Intelligence,
+        "Chọn phong thái và văn phong Himeko dùng với bạn",
+        "Choose how Himeko behaves and words things with you",
+        run!(persona),
+    )
+    .options(&[
+        Opt::new("name", Kind::Text(20), "Phong thái", "Persona").choices(PERSONAS),
+        Opt::new("style", Kind::Text(10), "Văn phong", "Wording").choices(WORDINGS),
+    ])
+    .changes()
+    .private(),
     Spec::new(
         "usage",
         Feature::Intelligence,
@@ -793,6 +834,36 @@ async fn last_message(call: &Call, channel: ChannelId) -> Result<Option<i64>, Fa
 
 fn saved(call: &Call) -> Reply {
     Reply::text(call.say("Đã lưu.", "Saved."))
+}
+
+/// Without anything to change it shows what is set.
+async fn persona(call: &Call) -> Answer {
+    let chosen = call.text("name").and_then(Persona::from_id);
+    let worded = call.text("style").and_then(Style::from_id);
+    let user = if chosen.is_none() && worded.is_none() {
+        call.app.user(call.actor.user).await?
+    } else {
+        call.app
+            .change_user(call.actor.user, move |user: &mut UserSettings| {
+                user.persona = chosen.unwrap_or(user.persona);
+                user.style = worded.unwrap_or(user.style);
+            })
+            .await?
+    };
+    let name = |choices: &[Choice], id: &str| {
+        choices
+            .iter()
+            .find(|(known, ..)| *known == id)
+            .map_or("", |(_, vi, en)| call.locale.pick(vi, en))
+            .to_owned()
+    };
+    Ok(Reply::text(format!(
+        "{} **{}** · {} **{}**",
+        call.say("Phong thái mình dùng với bạn:", "How I behave with you:"),
+        name(PERSONAS, user.persona.id()),
+        call.say("Văn phong:", "Wording:"),
+        name(WORDINGS, user.style.id()),
+    )))
 }
 
 async fn mode(call: &Call) -> Answer {

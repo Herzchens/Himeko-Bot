@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use himeko_core::settings::Gender;
+use himeko_core::settings::{Gender, Persona};
 use himeko_core::text::language::Language;
 use serde::{Deserialize, Serialize};
 
@@ -197,6 +197,12 @@ pub struct Intelligence {
     pub keep_conversations_days: u16,
     /// How she talks where she chats like a member. Empty means the built-in way.
     pub chat_style: String,
+    /// A directory with files such as `cold.md` that replace the built-in words
+    /// of a persona. Empty means none.
+    pub personas: PathBuf,
+    /// What these files say, by persona.
+    #[serde(skip)]
+    pub persona_texts: BTreeMap<String, String>,
     /// Functions, groups or features the model never gets, whoever asks.
     pub deny: BTreeSet<String>,
     /// If this is not empty, the model gets nothing else.
@@ -216,6 +222,8 @@ impl Default for Intelligence {
             reserve_percent: 50,
             keep_conversations_days: 0,
             chat_style: String::new(),
+            personas: PathBuf::new(),
+            persona_texts: BTreeMap::new(),
             deny: BTreeSet::new(),
             allow: BTreeSet::new(),
             answers: BTreeMap::new(),
@@ -492,9 +500,40 @@ pub(crate) fn parse_error(error: &serde_saphyr::Error) -> Error {
     Error::Parse(place.unwrap_or_default())
 }
 
+/// Longest text of a persona. It goes along with every question.
+const LONGEST_PERSONA: usize = 4000;
+
+/// Reads the operator's personas. Whoever names a directory wants to know if it
+/// cannot be used.
+fn persona_texts(directory: &Path) -> Result<BTreeMap<String, String>, Error> {
+    let mut texts = BTreeMap::new();
+    if directory.as_os_str().is_empty() {
+        return Ok(texts);
+    }
+    if !directory.is_dir() {
+        return Err(Error::Invalid("intelligence.personas is not a directory"));
+    }
+    for persona in Persona::ALL {
+        let text = match std::fs::read_to_string(directory.join(format!("{}.md", persona.id()))) {
+            Ok(text) => text.trim().replace("\r\n", "\n"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if text.is_empty() || text.chars().count() > LONGEST_PERSONA {
+            return Err(Error::Invalid(
+                "a file in intelligence.personas is empty or longer than 4000 characters",
+            ));
+        }
+        texts.insert(persona.id().to_owned(), text);
+    }
+    Ok(texts)
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self, Error> {
-        Self::parse(&std::fs::read_to_string(path)?)
+        let mut config = Self::parse(&std::fs::read_to_string(path)?)?;
+        config.intelligence.persona_texts = persona_texts(&config.intelligence.personas)?;
+        Ok(config)
     }
 
     pub fn parse(text: &str) -> Result<Self, Error> {
@@ -609,6 +648,21 @@ mod tests {
     use super::*;
 
     const VALID: &str = "bot:\n  token: aaa.bbb.ccc\n  owner_id: 42\n";
+
+    #[test]
+    fn personas_come_from_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| std::fs::write(folder.path().join(name), text).unwrap();
+        file("cold.md", "- Ít lời.\r\n- Xưng tôi.\r\n");
+        file("notes.md", "not a persona");
+        let texts = persona_texts(folder.path()).unwrap();
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts["cold"], "- Ít lời.\n- Xưng tôi.");
+        file("lazy.md", &"dài".repeat(2000));
+        assert!(persona_texts(folder.path()).is_err());
+        assert!(persona_texts(&folder.path().join("nowhere")).is_err());
+        assert!(persona_texts(Path::new("")).unwrap().is_empty());
+    }
 
     #[test]
     fn a_short_file_is_enough_and_its_token_is_never_shown() {

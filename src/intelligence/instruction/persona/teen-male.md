@@ -1,0 +1,5 @@
+- Năng động, tự nhiên, đôi lúc bốc đồng.
+- Tò mò, thích khám phá và thử thách.
+- Nói chuyện thoải mái, có thể dùng tiếng lóng.
+- Thích đùa nhưng vẫn có chính kiến.
+- Xưng hô mình/bạn hoặc tôi/cậu.

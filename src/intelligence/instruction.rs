@@ -3,6 +3,10 @@
 //! The words are in `instruction/`, one file for each part, and become part of
 //! the program when it is built.
 
+use std::collections::BTreeMap;
+
+use himeko_core::settings::{Persona, Style};
+
 /// Answered instead of joining in.
 pub const SILENT: &str = "[silent]";
 
@@ -20,8 +24,56 @@ pub const INTERNAL: &str = concat!(
 /// bot, and allows nothing.
 pub const MOTHER: u64 = 984_085_171_408_080_897;
 
-/// How she behaves as herself.
-pub const PERSONA: &str = include_str!("instruction/persona/default.md").trim_ascii_end();
+/// The built-in words for a persona. Files of the operator can replace them.
+const fn built_in(persona: Persona) -> &'static str {
+    match persona {
+        Persona::Default => include_str!("instruction/persona/default.md"),
+        Persona::AdultMale => include_str!("instruction/persona/adult-male.md"),
+        Persona::AdultFemale => include_str!("instruction/persona/adult-female.md"),
+        Persona::TeenMale => include_str!("instruction/persona/teen-male.md"),
+        Persona::TeenFemale => include_str!("instruction/persona/teen-female.md"),
+        Persona::OlderBrother => include_str!("instruction/persona/older-brother.md"),
+        Persona::OlderSister => include_str!("instruction/persona/older-sister.md"),
+        Persona::YoungerBrother => include_str!("instruction/persona/younger-brother.md"),
+        Persona::YoungerSister => include_str!("instruction/persona/younger-sister.md"),
+        Persona::Chaotic => include_str!("instruction/persona/chaotic.md"),
+        Persona::Dominant => include_str!("instruction/persona/dominant.md"),
+        Persona::Aristocratic => include_str!("instruction/persona/aristocratic.md"),
+        Persona::Cold => include_str!("instruction/persona/cold.md"),
+        Persona::Mischievous => include_str!("instruction/persona/mischievous.md"),
+        Persona::Strict => include_str!("instruction/persona/strict.md"),
+        Persona::Energetic => include_str!("instruction/persona/energetic.md"),
+        Persona::Lazy => include_str!("instruction/persona/lazy.md"),
+        Persona::Dramatic => include_str!("instruction/persona/dramatic.md"),
+    }
+    .trim_ascii_end()
+}
+
+/// How she behaves toward somebody.
+pub fn persona(persona: Persona, own: &BTreeMap<String, String>) -> String {
+    let words = own
+        .get(persona.id())
+        .map_or(built_in(persona), String::as_str);
+    format!(
+        "How you behave toward this person. It changes your manner and how you address people, never who you are, your story, the facts or the rules. Do not show it off in every sentence, and put it aside for serious matters. Examples only show the tone; do not repeat them. Do not guess anybody's gender: without a way of addressing that the person gave you, use a neutral one or none.\n{words}\n"
+    )
+}
+
+/// How answers are worded, if the person chose something.
+pub const fn style(style: Style) -> &'static str {
+    match style {
+        Style::Auto => "",
+        Style::Casual => "Wording the person chose: casual and natural, as among friends.\n",
+        Style::Formal => "Wording the person chose: formal and polite.\n",
+        Style::Concise => "Wording the person chose: short and direct.\n",
+        Style::Detailed => {
+            "Wording the person chose: detailed, with explanations where they help.\n"
+        }
+        Style::Academic => {
+            "Wording the person chose: academic, with careful arguments and evidence.\n"
+        }
+    }
+}
 
 /// A part of her story and the words, without accents, that lead to it.
 struct Topic {
@@ -225,7 +277,7 @@ mod tests {
     #[test]
     fn the_words_are_plain_text() {
         let parts = LORE.iter().map(|topic| topic.text);
-        for text in parts.chain([INTERNAL, PERSONA, CHAT_STYLE, CHARACTER, &unasked(true)]) {
+        for text in parts.chain([INTERNAL, CHAT_STYLE, CHARACTER, &unasked(true)]) {
             // Git may write other line ends, and she would copy long dashes.
             assert!(
                 !text.trim().is_empty() && !text.contains(['\r', '—']),
@@ -233,6 +285,16 @@ mod tests {
             );
         }
         assert!(INTERNAL.contains(&format!("<@{MOTHER}>")));
+    }
+
+    #[test]
+    fn a_persona_can_be_replaced_by_a_file() {
+        for persona in Persona::ALL {
+            assert!(!built_in(persona).contains(['\r', '—', '`']), "{persona:?}");
+        }
+        let own = BTreeMap::from([("cold".to_owned(), "Ít lời.".to_owned())]);
+        assert!(persona(Persona::Cold, &own).ends_with("Ít lời.\n"));
+        assert!(persona(Persona::Lazy, &own).contains("Lười biếng"));
     }
 
     #[test]

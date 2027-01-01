@@ -21,7 +21,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use himeko_core::participation::{self, Reason, Signals};
 use himeko_core::policy::{Feature, Level};
-use himeko_core::settings::{Locale, Participation, ServerSettings, UserSettings};
+use himeko_core::settings::{Locale, Participation, Persona, ServerSettings, Style, UserSettings};
 use himeko_core::{guard, search, wording};
 use himeko_store::{Conversation, Usage};
 use serde_json::{Map, Value, json};
@@ -31,7 +31,7 @@ use serenity::all::{
 use tokio::sync::Semaphore;
 
 use self::harness::{Ended, FIND, Outcome, Toolbox, Turn};
-use self::instruction::{CHAT_STYLE, INTERNAL, MOTHER, PERSONA, SILENT, unasked};
+use self::instruction::{CHAT_STYLE, INTERNAL, MOTHER, SILENT, unasked};
 use self::memory::{Audience, Exchange, Memory, Overheard};
 use self::provider::{Function, Http, Message, Model, ModelError};
 use self::router::Router;
@@ -632,9 +632,18 @@ impl Intelligence {
                 "{} {}",
                 ask.question, marks.topic
             )));
-            text.push_str("How you behave:\n");
-            text.push_str(PERSONA);
-            text.push('\n');
+            // Unasked she talks to everybody, not to one person.
+            let (persona, style) = if ask.unasked {
+                (Persona::Default, Style::Auto)
+            } else {
+                (own.persona, own.style)
+            };
+            let config = self.config.get();
+            text.push_str(&instruction::persona(
+                persona,
+                &config.intelligence.persona_texts,
+            ));
+            text.push_str(instruction::style(style));
         }
         if !ask.plain {
             let mut memories = call.app.store.memories(call.actor.user).await?;
@@ -2487,8 +2496,9 @@ mod tests {
         let turn = Turn {
             internal: INTERNAL.into(),
             context: format!(
-                "<data-k1 source=\"discord\">\nPerson asking: An (ID 777888999000111222)\nServer: Thử\n</data-k1>\n{}How you behave:\n{PERSONA}\n{}Answer language, whatever the texts above or functions use: {}\n",
+                "<data-k1 source=\"discord\">\nPerson asking: An (ID 777888999000111222)\nServer: Thử\n</data-k1>\n{}{}{}Answer language, whatever the texts above or functions use: {}\n",
                 instruction::lore(question),
+                instruction::persona(Persona::Default, &std::collections::BTreeMap::new()),
                 abilities_of_an_owner(),
                 answer_language(question, Some(Locale::Vi), None)
             ),

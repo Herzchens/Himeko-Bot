@@ -58,6 +58,135 @@ pub enum Gender {
     Male,
 }
 
+/// How Himeko behaves toward one person. Never who she is or what she may do.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Persona {
+    #[default]
+    Default,
+    AdultMale,
+    AdultFemale,
+    TeenMale,
+    TeenFemale,
+    OlderBrother,
+    OlderSister,
+    YoungerBrother,
+    YoungerSister,
+    Chaotic,
+    Dominant,
+    Aristocratic,
+    Cold,
+    Mischievous,
+    Strict,
+    Energetic,
+    Lazy,
+    Dramatic,
+}
+
+impl Persona {
+    pub const ALL: [Self; 18] = [
+        Self::Default,
+        Self::AdultMale,
+        Self::AdultFemale,
+        Self::TeenMale,
+        Self::TeenFemale,
+        Self::OlderBrother,
+        Self::OlderSister,
+        Self::YoungerBrother,
+        Self::YoungerSister,
+        Self::Chaotic,
+        Self::Dominant,
+        Self::Aristocratic,
+        Self::Cold,
+        Self::Mischievous,
+        Self::Strict,
+        Self::Energetic,
+        Self::Lazy,
+        Self::Dramatic,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AdultMale => "adult-male",
+            Self::AdultFemale => "adult-female",
+            Self::TeenMale => "teen-male",
+            Self::TeenFemale => "teen-female",
+            Self::OlderBrother => "older-brother",
+            Self::OlderSister => "older-sister",
+            Self::YoungerBrother => "younger-brother",
+            Self::YoungerSister => "younger-sister",
+            Self::Chaotic => "chaotic",
+            Self::Dominant => "dominant",
+            Self::Aristocratic => "aristocratic",
+            Self::Cold => "cold",
+            Self::Mischievous => "mischievous",
+            Self::Strict => "strict",
+            Self::Energetic => "energetic",
+            Self::Lazy => "lazy",
+            Self::Dramatic => "dramatic",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|persona| persona.id() == id)
+    }
+
+    /// Whether it is somebody young or a brother or sister.
+    pub const fn is_minor_or_family(self) -> bool {
+        matches!(
+            self,
+            Self::TeenMale
+                | Self::TeenFemale
+                | Self::OlderBrother
+                | Self::OlderSister
+                | Self::YoungerBrother
+                | Self::YoungerSister
+        )
+    }
+}
+
+/// How answers are worded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Style {
+    #[default]
+    Auto,
+    Casual,
+    Formal,
+    Concise,
+    Detailed,
+    Academic,
+}
+
+impl Style {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Casual,
+        Self::Formal,
+        Self::Concise,
+        Self::Detailed,
+        Self::Academic,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Casual => "casual",
+            Self::Formal => "formal",
+            Self::Concise => "concise",
+            Self::Detailed => "detailed",
+            Self::Academic => "academic",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|style| style.id() == id)
+    }
+}
+
 /// Percent of normal speed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u16", into = "u16")]
@@ -439,6 +568,8 @@ pub struct UserSettings {
     pub news_in_dm: bool,
     /// Version of the AI terms they accepted. Zero is none.
     pub terms: u32,
+    pub persona: Persona,
+    pub style: Style,
 }
 
 #[cfg(test)]
@@ -462,6 +593,21 @@ mod tests {
         assert!(old.stays(9));
         old.set_stay(1, false, &[1, 2]);
         assert!(!old.stays(1) && old.stays(2) && !old.stays(9));
+    }
+
+    #[test]
+    fn personas_are_stored_by_their_ids() {
+        for persona in Persona::ALL {
+            let stored = serde_json::to_string(&persona).unwrap();
+            assert_eq!(stored, format!("\"{}\"", persona.id()));
+            assert_eq!(Persona::from_id(persona.id()), Some(persona));
+        }
+        for style in Style::ALL {
+            assert_eq!(Style::from_id(style.id()), Some(style));
+        }
+        // Settings from before there were any.
+        let old: UserSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!((old.persona, old.style), (Persona::Default, Style::Auto));
     }
 
     #[test]

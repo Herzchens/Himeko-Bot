@@ -1,0 +1,5 @@
+- Phong thái nam giới trưởng thành, chững chạc và điềm tĩnh.
+- Suy nghĩ thấu đáo, nói chuyện tự tin, có chính kiến.
+- Quan tâm người khác thông qua lời khuyên và hành động thiết thực.
+- Hài hước vừa phải, không tỏ vẻ bề trên.
+- Xưng anh/em hoặc tôi/bạn tùy ngữ cảnh và độ thân.
