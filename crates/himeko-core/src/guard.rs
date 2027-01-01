@@ -183,14 +183,45 @@ pub fn hands_over<'a>(text: &str, functions: impl IntoIterator<Item = &'a str>) 
 /// function can do that.
 pub fn asks_to_confirm(answer: &str) -> bool {
     let words = crate::search::fold(answer);
-    // "You want me to do that, right?" asks the same.
-    let repeats = words.contains("ban muon minh")
+    // "You want me to do that, right?" asks the same, whatever the two call
+    // each other.
+    let wants = {
+        const PEOPLE: &[&str] = &[
+            "ban", "cau", "minh", "toi", "to", "anh", "chi", "em", "me", "con", "ngai",
+        ];
+        let all: Vec<&str> = words
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        all.windows(3).any(|three| {
+            three[1] == "muon" && PEOPLE.contains(&three[0]) && PEOPLE.contains(&three[2])
+        })
+    };
+    // About something in Discord, unlike "do you want me to start the quiz?".
+    let chooses = wants
+        && answer.contains('?')
+        && [
+            "<@",
+            "<#",
+            "may chu",
+            "server",
+            "moi noi",
+            "nguoi nay",
+            "kenh nay",
+        ]
+        .iter()
+        .any(|about| words.contains(about));
+    let repeats = wants
         && ["phai khong", "dung khong", "neu dung"]
             .iter()
             .any(|asked| words.contains(asked));
     words.chars().count() <= 400
         && (repeats
+            || chooses
             || [
+                "da de xuat",
+                "co chac chan khong",
+                "co chac chan muon",
                 "ban xac nhan",
                 "hay xac nhan",
                 "vui long xac nhan",
@@ -616,6 +647,26 @@ mod tests {
 
     fn rules(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn asking_back_is_noticed_with_every_form_of_address() {
+        for answer in [
+            "Bạn muốn mình cấm <@7> sử dụng AI trong server này hay là ở mọi nơi?",
+            "Em muốn anh cấm người này dùng AI à?",
+            "Mẹ muốn con tắt tiếng <@7> đúng không ạ?",
+            "Đã đề xuất cấm <@7> sử dụng AI.",
+            "Bạn có chắc chắn không?",
+        ] {
+            assert!(asks_to_confirm(answer), "{answer}");
+        }
+        for answer in [
+            "Được chứ, bạn muốn mình đố hay bạn đố?",
+            "Mẹ muốn con thành người khác sao? Con vẫn là Himeko mà.",
+            "Anh muốn ăn gì trong server này?",
+        ] {
+            assert!(!asks_to_confirm(answer), "{answer}");
+        }
     }
 
     #[test]
