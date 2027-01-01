@@ -47,6 +47,20 @@ const WHOLE_SERVER: Opt = Opt::new(
     "The ID of a whole server (bot owner only)",
 );
 
+const PARTS: &[Choice] = &[
+    ("tts", "Chỉ giọng nói (TTS)", "Speech only (TTS)"),
+    ("ai", "Chỉ AI", "AI only"),
+];
+const PERSON_AND_PART: &[Opt] = &[
+    Opt::new("user", Kind::User, "Một người", "One person").required(),
+    Opt::new(
+        "feature",
+        Kind::Text(3),
+        "Bỏ trống là cả hai",
+        "Leave empty for both",
+    )
+    .choices(PARTS),
+];
 const RULE: &[Opt] = &[USER, ROLE, FEATURE, COMMAND, SCOPE, WHOLE_SERVER];
 
 pub const COMMANDS: &[Spec] = &[
@@ -137,11 +151,11 @@ pub const COMMANDS: &[Spec] = &[
     Spec::new(
         "add",
         Feature::Administration,
-        "Cho một người dùng giọng nói và AI",
-        "Let a person use speech and AI",
+        "Cho một người dùng giọng nói, AI hoặc cả hai",
+        "Let a person use speech, AI or both",
         run!(add),
     )
-    .options(&[Opt::new("user", Kind::User, "Một người", "One person").required()])
+    .options(PERSON_AND_PART)
     .owner()
     .changes(),
     Spec::new(
@@ -168,11 +182,11 @@ pub const COMMANDS: &[Spec] = &[
     Spec::new(
         "remove",
         Feature::Administration,
-        "Thu lại quyền dùng giọng nói và AI",
-        "Take speech and AI access back",
+        "Thu lại quyền dùng giọng nói, AI hoặc cả hai",
+        "Take access to speech, AI or both back",
         run!(revoke),
     )
-    .options(&[Opt::new("user", Kind::User, "Một người", "One person").required()])
+    .options(PERSON_AND_PART)
     .owner()
     .changes(),
 ];
@@ -643,11 +657,21 @@ async fn reset(call: &Call) -> Answer {
 
 const LEGACY: [Feature; 3] = [Feature::Speech, Feature::Intelligence, Feature::Assistance];
 
-fn legacy(user: u64) -> impl Iterator<Item = Rule> {
-    LEGACY.into_iter().map(move |feature| Rule {
+/// The features of one part, or of both. `/explain` and `/summarize` need AI,
+/// so assistance goes with it.
+fn part(call: &Call) -> (&'static [Feature], &'static str) {
+    match call.text("feature") {
+        Some("tts") => (&LEGACY[..1], call.say("giọng nói", "speech")),
+        Some("ai") => (&LEGACY[1..], "AI"),
+        _ => (&LEGACY, call.say("giọng nói và AI", "speech and AI")),
+    }
+}
+
+fn legacy(user: u64, features: &'static [Feature]) -> impl Iterator<Item = Rule> {
+    features.iter().map(move |feature| Rule {
         scope: Scope::Bot,
         subject: Subject::User(user),
-        target: Target::Feature(feature),
+        target: Target::Feature(*feature),
         effect: Effect::Allow,
     })
 }
@@ -655,24 +679,23 @@ fn legacy(user: u64) -> impl Iterator<Item = Rule> {
 async fn add(call: &Call) -> Answer {
     let user = call.user_arg("user").unwrap_or_default();
     let _one_at_a_time = call.app.changing.lock().await;
+    let (features, name) = part(call);
     let mut added = false;
-    for rule in legacy(user) {
+    for rule in legacy(user, features) {
         added |= call.app.store.add_rule(rule).await?;
     }
     call.app.refresh_policy().await?;
     let text = if added {
-        call.say(
-            "giờ dùng được giọng nói và AI.",
-            "can use speech and AI now.",
-        )
+        call.say("giờ dùng được {}.", "can use {} now.")
     } else {
-        call.say("đã có quyền từ trước.", "had access already.")
-    };
+        call.say("đã có quyền dùng {} từ trước.", "had access to {} already.")
+    }
+    .replace("{}", name);
     let banned = call
         .app
         .policy
         .get()
-        .bans(call.actor.server, user, &LEGACY)
+        .bans(call.actor.server, user, features)
         .next()
         .is_some();
     let banned = if banned {
@@ -689,21 +712,20 @@ async fn add(call: &Call) -> Answer {
 async fn revoke(call: &Call) -> Answer {
     let user = call.user_arg("user").unwrap_or_default();
     let _one_at_a_time = call.app.changing.lock().await;
+    let (features, name) = part(call);
     let mut removed = false;
-    for rule in legacy(user) {
+    for rule in legacy(user, features) {
         removed |= call.app.store.remove_rule(rule).await?;
     }
     call.app.refresh_policy().await?;
     let text = if removed {
-        call.say(
-            "không còn quyền dùng giọng nói và AI.",
-            "cannot use speech and AI any more.",
-        )
+        call.say("không còn quyền dùng {}.", "cannot use {} any more.")
     } else {
-        call.say("vốn không có quyền.", "had no access.")
-    };
+        call.say("vốn không có quyền dùng {}.", "had no access to {}.")
+    }
+    .replace("{}", name);
     let policy = call.app.policy.get();
-    let open = LEGACY
+    let open = features
         .iter()
         .any(|feature| policy.mode(Scope::Bot, *feature) == Mode::Blacklist);
     let open = if open {

@@ -146,9 +146,9 @@ This list is made from the command table by a test. Options in `[ ]` may be left
 | `/access check user` | See what a person may use, and why | Server |
 | `/access mode feature mode [scope]` | Choose whether a feature is open or closed by default | Server |
 | `/access reset` | Remove every rule here, bans included, and reopen every restricted feature | Server |
-| `/add user` | Let a person use speech and AI | Owner |
+| `/add user [feature]` | Let a person use speech, AI or both | Owner |
 | `/mode mode [feature]` | Open speech and AI to everybody, or only to those who are allowed | Owner |
-| `/remove user` | Take speech and AI access back | Owner |
+| `/remove user [feature]` | Take access to speech, AI or both back | Owner |
 | `/settings show` | Show this server's settings | Server |
 | `/settings language language` | This server's default language | Server |
 | `/settings feature feature enabled` | Switch a feature on or off | Server |

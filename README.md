@@ -33,7 +33,7 @@ cargo run --release
 
 Every option is explained in [`config.example.yml`](config.example.yml). Everything else is set with commands and kept in a SQLite database. `/reload` applies a changed file without a restart and says what still needs one.
 
-At first only the owner may use speech and AI. `/add` opens both for a person, `/access` sets finer rules.
+At first only the owner may use speech and AI. `/add` opens both, or only one of them, for a person, `/access` sets finer rules.
 
 ### Who may do what
 
