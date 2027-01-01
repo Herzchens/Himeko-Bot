@@ -1411,6 +1411,10 @@ fn is_read(
     server: GuildId,
     channel: ChannelId,
 ) -> bool {
+    let excluded = |id: ChannelId| settings.speech.excluded_channels.contains(&id.get());
+    if excluded(channel) {
+        return false;
+    }
     let Some(guild) = context.cache.guild(server) else {
         return channel.get() == room.channel && settings.speech.input != Input::Manual;
     };
@@ -1420,6 +1424,9 @@ fn is_read(
         .iter()
         .find(|thread| thread.id == channel)
         .and_then(|thread| thread.parent_id);
+    if parent.is_some_and(excluded) {
+        return false;
+    }
     let own_chat = channel.get() == room.channel;
     let linked = [Some(channel), parent]
         .into_iter()

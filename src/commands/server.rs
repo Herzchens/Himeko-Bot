@@ -217,7 +217,7 @@ fn in_words(call: &Call, settings: &ServerSettings) -> String {
             }
         ),
         format!(
-            "**{}** {} · {} {} · {} {} · 24/7 {} · {} {}",
+            "**{}** {} · {} {} · {} {} · {} {} · 24/7 {} · {} {}",
             say("Đọc tin:", "Reading:"),
             label(
                 "speech input",
@@ -226,6 +226,8 @@ fn in_words(call: &Call, settings: &ServerSettings) -> String {
             ),
             say("kênh liên kết:", "linked:"),
             channels(&speech.linked_channels),
+            say("không đọc:", "never read:"),
+            channels(&speech.excluded_channels),
             say("tối đa", "at most"),
             if speech.max_chars == 0 {
                 say("không giới hạn", "no limit").to_owned()
@@ -376,6 +378,10 @@ fn place(call: &Call, setting: Setting) -> &'static str {
         Setting::Linked => call.say(
             "kênh được đọc (`/speech link`)",
             "channels read aloud (`/speech link`)",
+        ),
+        Setting::Excluded => call.say(
+            "kênh không được đọc (`/speech exclude`)",
+            "channels never read aloud (`/speech exclude`)",
         ),
         Setting::Stay => call.say("kênh treo 24/7 (`/247`)", "24/7 channels (`/247`)"),
         Setting::Conversation => call.say(

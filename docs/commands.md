@@ -172,6 +172,8 @@ This list is made from the command table by a test. Options in `[ ]` may be left
 | `/speech input mode` | Choose which channels are read | Server |
 | `/speech link channel` | Also read a text channel | Server |
 | `/speech unlink channel` | Stop reading a text channel | Server |
+| `/speech exclude [channel]` | Never read a channel, such as the one for staff | Server |
+| `/speech include [channel]` | Allow an excluded channel to be read again | Server |
 | `/speech names mode [silence]` | When to say who wrote a message | Server |
 | `/speech limit characters` | Longest message in characters, 0 for no limit | Server |
 | `/speech voice voice` | This server's default voice | Server |

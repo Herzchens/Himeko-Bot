@@ -56,6 +56,12 @@ const PREFIX: Opt = Opt::new(
     "Such as: ! or h.",
 )
 .required();
+const HERE: Opt = Opt::new(
+    "channel",
+    Kind::Channel,
+    "Bỏ trống là kênh này",
+    "Leave empty for this channel",
+);
 const CHANNEL: Opt = Opt::new("channel", Kind::Channel, "Kênh văn bản", "Text channel").required();
 
 const fn speech(
@@ -277,6 +283,20 @@ pub const COMMANDS: &[Spec] = &[
         run!(unlink),
     )
     .options(&[CHANNEL]),
+    setting(
+        "speech exclude",
+        "Không bao giờ đọc một kênh, ví dụ kênh staff",
+        "Never read a channel, such as the one for staff",
+        run!(exclude),
+    )
+    .options(&[HERE]),
+    setting(
+        "speech include",
+        "Cho đọc lại kênh đã loại trừ",
+        "Allow an excluded channel to be read again",
+        run!(include),
+    )
+    .options(&[HERE]),
     setting(
         "speech names",
         "Khi nào đọc tên người viết",
@@ -1228,6 +1248,7 @@ async fn link(call: &Call) -> Answer {
         .change_server(call.server()?.get(), move |settings| {
             if settings.speech.linked_channels.len() < 50 {
                 settings.speech.linked_channels.insert(channel);
+                settings.speech.excluded_channels.remove(&channel);
             }
         })
         .await?;
@@ -1272,6 +1293,61 @@ async fn unlink(call: &Call) -> Answer {
         ));
     }
     Ok(Reply::text(text))
+}
+
+async fn exclude(call: &Call) -> Answer {
+    let channel = call.channel_arg("channel").unwrap_or(call.channel.get());
+    let settings = call
+        .app
+        .change_server(call.server()?.get(), move |settings| {
+            if settings.speech.excluded_channels.len() < 50 {
+                settings.speech.excluded_channels.insert(channel);
+            }
+        })
+        .await?;
+    if !settings.speech.excluded_channels.contains(&channel) {
+        return Err(Failure::refuse(
+            call.say("Tối đa 50 kênh.", "At most 50 channels."),
+        ));
+    }
+    Ok(Reply::text(format!(
+        "{} <#{channel}>. {}",
+        call.say("Từ giờ mình không đọc", "From now on I do not read"),
+        call.say(
+            "Muốn đọc lại thì dùng `/speech include`.",
+            "To have it read again, use `/speech include`."
+        )
+    )))
+}
+
+async fn include(call: &Call) -> Answer {
+    let channel = call.channel_arg("channel").unwrap_or(call.channel.get());
+    let was = call
+        .app
+        .server(call.server()?.get())
+        .await?
+        .speech
+        .excluded_channels
+        .contains(&channel);
+    if !was {
+        return Ok(Reply::text(format!(
+            "<#{channel}> {}",
+            call.say("vốn không bị loại trừ.", "was not excluded.")
+        )));
+    }
+    call.app
+        .change_server(call.server()?.get(), move |settings| {
+            settings.speech.excluded_channels.remove(&channel);
+        })
+        .await?;
+    Ok(Reply::text(format!(
+        "{} <#{channel}>. {}",
+        call.say("Đã thôi loại trừ", "No longer excluded:"),
+        call.say(
+            "Kênh này lại được đọc theo chế độ ở `/speech input`.",
+            "It is read again as `/speech input` says."
+        )
+    )))
 }
 
 async fn names(call: &Call) -> Answer {

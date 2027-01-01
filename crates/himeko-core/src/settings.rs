@@ -304,6 +304,8 @@ pub enum Participation {
 pub struct SpeechSettings {
     pub input: Input,
     pub linked_channels: BTreeSet<u64>,
+    /// Never read, whatever the other settings say.
+    pub excluded_channels: BTreeSet<u64>,
     pub attribution: Attribution,
     /// Seconds of silence after which Smart names the speaker again.
     pub silence: u32,
@@ -351,6 +353,7 @@ impl Default for SpeechSettings {
         Self {
             input: Input::default(),
             linked_channels: BTreeSet::new(),
+            excluded_channels: BTreeSet::new(),
             attribution: Attribution::default(),
             silence: 30,
             max_chars: 0,
@@ -419,6 +422,7 @@ pub enum Setting {
     Rules,
     Suggestions,
     Linked,
+    Excluded,
     Stay,
     Conversation,
     Guide,
@@ -452,6 +456,7 @@ impl ServerSettings {
             return Err(Invalid::Range("speech.max_chars"));
         }
         if self.speech.linked_channels.len() > 50
+            || self.speech.excluded_channels.len() > 50
             || self.speech.stay.len() > 50
             || self.conversation.channels.len() > 50
         {
@@ -503,6 +508,7 @@ impl ServerSettings {
         }
         for (setting, channels) in [
             (Setting::Linked, &mut self.speech.linked_channels),
+            (Setting::Excluded, &mut self.speech.excluded_channels),
             (Setting::Stay, &mut self.speech.stay),
             (Setting::Conversation, &mut self.conversation.channels),
         ] {
@@ -699,6 +705,7 @@ mod tests {
             .speech
             .linked_channels
             .insert(929_418_407_814_787_113);
+        settings.speech.excluded_channels.insert(7);
         settings.maps.insert("valorant".into(), vec!["Bind".into()]);
         settings.onboarding.guide.insert(5, "Luật".into());
         assert_eq!(ServerSettings::import(&settings.export()), Ok(settings));
