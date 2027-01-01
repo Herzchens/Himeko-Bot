@@ -238,7 +238,9 @@ pub fn notes(message: &str, last: Option<&str>) -> Vec<&'static str> {
     let words = words(message);
     let text = format!(" {} ", words.join(" "));
     let mut notes = Vec::new();
-    if asks_what_she_can_do(&text) {
+    if asks_for_money(&words) {
+        notes.push("They ask you for money for fun: turn it down like a friend who jokes along, in one short sentence. Do not offer help with something else.");
+    } else if asks_what_she_can_do(&text) {
         notes.push("They ask what you can do: tell it as a person would, two or three things in plain words and one or two sentences. No list, no names of functions or commands, nothing about how you work.");
     } else if is_small_talk(&words) {
         notes.push("They only make small talk: a few words are enough, no advice and no question.");
@@ -253,6 +255,25 @@ pub fn notes(message: &str, last: Option<&str>) -> Vec<&'static str> {
         notes.push("Your last answer ended with a question, so do not end this one with a question again, unless you cannot answer without it.");
     }
     notes
+}
+
+/// "xin 50k", "cho tao vay 200k"
+fn asks_for_money(words: &[String]) -> bool {
+    let sum = |word: &String| {
+        let unit = word.trim_start_matches(|c: char| c.is_ascii_digit());
+        unit.len() < word.len() && matches!(unit, "k" | "tr" | "trieu" | "cu" | "d")
+    };
+    words.len() <= 8
+        && words.iter().any(sum)
+        && words.iter().any(|word| {
+            matches!(
+                word.as_str(),
+                "xin" | "cho" | "vay" | "muon" | "ck" | "donate"
+            )
+        })
+        && !words
+            .iter()
+            .any(|word| matches!(word.as_str(), "mua" | "gia" | "mon" | "an"))
 }
 
 fn asks_what_she_can_do(text: &str) -> bool {
@@ -405,6 +426,17 @@ fn is_an_offer(sentence: &str) -> bool {
             " co the chia se voi ",
             " happy to help ",
             " anything else ",
+            " neu ban quan tam ",
+            " neu ban muon tim hieu ",
+            " neu ban muon hieu them ",
+            " cu noi nhe ",
+            " thi cu noi ",
+            " cu hoi nhe ",
+            " san sang nghe ",
+            " co chuyen khac ",
+            " co chuyen gi khac ",
+            " co viec gi khac ",
+            " cu noi voi minh ",
         ]
         .iter()
         .any(|offer| text.contains(offer))
@@ -455,6 +487,17 @@ pub fn smoothed<'a>(
     if start > 0 && is_an_offer(last) {
         text.truncate(text[..start].trim_end().len());
     }
+    // "I cannot do that, but I can help you with something else."
+    if let Some((before, after)) = text.rsplit_once(", nhưng ") {
+        let after = format!(" {} ", words(after).join(" "));
+        let helps = after.contains(" ho tro ") || after.contains(" giup ");
+        let other = ["viec", "chuyen", "gi", "nao", "dieu", "thu"]
+            .iter()
+            .any(|what| after.contains(&format!(" {what} khac ")));
+        if helps && other && last_sentence(&text).1.contains(", nhưng ") {
+            text = format!("{before}.");
+        }
+    }
     if !smiles(message) && lately.into_iter().any(smiles) {
         let left = without_smiles(&text);
         if !left.trim().is_empty() {
@@ -467,6 +510,36 @@ pub fn smoothed<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nobody_is_sent_on_like_at_a_call_centre() {
+        for (answer, left) in [
+            (
+                "Mình không thể đưa tiền cho bạn, nhưng có thể hỗ trợ bạn về việc khác.",
+                "Mình không thể đưa tiền cho bạn.",
+            ),
+            (
+                "Giá là 134 triệu. Nếu mẹ cần giá ở nơi khác, mẹ cứ nói nhé.",
+                "Giá là 134 triệu.",
+            ),
+            (
+                "Chuyện đó mình chịu. Nếu có chuyện khác mình giúp bạn nhé.",
+                "Chuyện đó mình chịu.",
+            ),
+            (
+                "Mình thích mèo, nhưng chó cũng vui.",
+                "Mình thích mèo, nhưng chó cũng vui.",
+            ),
+        ] {
+            assert_eq!(smoothed(answer, "", []), left);
+        }
+        assert!(notes("xin 50k", None)[0].contains("money"));
+        assert!(
+            !notes("50k mua được món gì cho mẹ", None)
+                .iter()
+                .any(|note| note.contains("money"))
+        );
+    }
 
     #[test]
     fn she_does_not_offer_to_order_food() {
