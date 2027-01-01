@@ -158,23 +158,54 @@ pub fn is_urgent(text: &str) -> bool {
     .any(|sign| words.contains(sign))
 }
 
+/// Whether an answer has somebody type a command that the model could have
+/// called itself: everything is filled in, down to the ID.
+pub fn hands_over<'a>(text: &str, functions: impl IntoIterator<Item = &'a str>) -> bool {
+    functions.into_iter().any(|name| {
+        [name.to_owned(), name.replace('_', " ")]
+            .iter()
+            .any(|name| {
+                text.split(&format!("/{name} ")).skip(1).any(|after| {
+                    let line = after.lines().next().unwrap_or_default();
+                    let command = line.split('`').next().unwrap_or_default();
+                    command.split_once(':').is_some_and(|(option, value)| {
+                        option.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                            && value
+                                .split(|c: char| !c.is_ascii_digit())
+                                .any(|id| (17..=20).contains(&id.len()))
+                    })
+                })
+            })
+    })
+}
+
 /// Whether an answer asks to confirm something in words. Only the buttons of a
 /// function can do that.
 pub fn asks_to_confirm(answer: &str) -> bool {
     let words = crate::search::fold(answer);
+    // "You want me to do that, right?" asks the same.
+    let repeats = words.contains("ban muon minh")
+        && ["phai khong", "dung khong", "neu dung"]
+            .iter()
+            .any(|asked| words.contains(asked));
     words.chars().count() <= 400
-        && [
-            "ban xac nhan",
-            "hay xac nhan",
-            "vui long xac nhan",
-            "xac nhan de minh",
-            "xac nhan giup",
-            "please confirm",
-            "do you confirm",
-            "confirm that you",
-        ]
-        .iter()
-        .any(|asked| words.contains(asked))
+        && (repeats
+            || [
+                "ban xac nhan",
+                "hay xac nhan",
+                "vui long xac nhan",
+                "xac nhan de minh",
+                "xac nhan giup",
+                "co chac khong",
+                "co chac muon",
+                "co chac la muon",
+                "are you sure you want",
+                "please confirm",
+                "do you confirm",
+                "confirm that you",
+            ]
+            .iter()
+            .any(|asked| words.contains(asked)))
 }
 
 /// Whether an answer is nothing but a stock refusal, such as "Xin lỗi, mình
@@ -875,9 +906,35 @@ mod tests {
     }
 
     #[test]
+    fn commands_that_are_filled_in_should_have_been_called() {
+        let known = ["banai", "speech_link"];
+        for text in [
+            "Nếu đúng, bạn gõ `/banai user:111222333444555666` nhé.",
+            "Dùng /banai user:<@111222333444555666> đi",
+            "`/speech link channel:<#111222333444555666>`",
+        ] {
+            assert!(hands_over(text, known), "{text}");
+        }
+        for text in [
+            "Dùng `/banai user:` rồi chọn người.",
+            "Quản trị viên dùng `/banai`.",
+            "`/kick user:111222333444555666`",
+            "Dùng `/banai` nhé. Người đó là: 111222333444555666",
+        ] {
+            assert!(!hands_over(text, known), "{text}");
+        }
+    }
+
+    #[test]
     fn a_confirmation_in_words_is_known() {
         assert!(asks_to_confirm(
             "Bạn muốn cấm An đúng không? Nếu đúng, bạn hãy xác nhận để mình thực hiện nhé."
+        ));
+        assert!(asks_to_confirm(
+            "Bạn muốn mình cấm người đó à? Bạn có chắc không?"
+        ));
+        assert!(asks_to_confirm(
+            "Bạn muốn mình cấm An dùng AI phải không? Nếu đúng thì mình sẽ đề xuất nhé."
         ));
         assert!(asks_to_confirm("Please confirm and I will do it."));
         assert!(!asks_to_confirm(

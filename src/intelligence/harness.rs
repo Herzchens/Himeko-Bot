@@ -242,7 +242,11 @@ async fn rounds(
             && round + 1 < ROUNDS
             && !pressed
             && !request.functions.is_empty()
-            && guard::asks_to_confirm(&completion.text)
+            && (guard::asks_to_confirm(&completion.text)
+                || guard::hands_over(
+                    &completion.text,
+                    request.functions.iter().map(|one| one.name.as_str()),
+                ))
         {
             pressed = true;
             request
