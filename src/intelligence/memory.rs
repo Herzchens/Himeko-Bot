@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use crate::call::shorten;
 use crate::config::Data;
 
 /// Who can see a conversation. Conversations with different audiences never
@@ -37,8 +38,15 @@ pub struct Overheard {
     pub at: i64,
 }
 
-const EXCHANGES: usize = 8;
+/// For each audience. How many go along with a question depends on their length.
+const EXCHANGES: usize = 24;
+/// Seconds after which an exchange is over. People come back to a talk after a
+/// meal or a game.
+const EXCHANGE_LIFETIME: i64 = 6 * 3600;
+/// Characters that stay of a question and an answer once others followed.
+const OLDER: (usize, usize) = (600, 1000);
 const OVERHEARD: usize = 20;
+/// The same for what was overheard.
 const LIFETIME: i64 = 1800;
 const PLACES: usize = 500;
 /// Seconds after which she speaks even if people keep writing.
@@ -112,7 +120,7 @@ impl Memory {
     fn with<T>(&self, audience: Audience, now: i64, act: impl FnOnce(&mut Place) -> T) -> T {
         let mut places = self.places();
         if places.len() >= PLACES && !places.contains_key(&audience) {
-            places.retain(|_, place| now - place.touched < LIFETIME);
+            places.retain(|_, place| now - place.touched < EXCHANGE_LIFETIME);
             if places.len() >= PLACES
                 && let Some(oldest) = places
                     .iter()
@@ -126,7 +134,7 @@ impl Memory {
         place.touched = now;
         place
             .exchanges
-            .retain(|exchange| now - exchange.at < LIFETIME);
+            .retain(|exchange| now - exchange.at < EXCHANGE_LIFETIME);
         place.overheard.retain(|heard| now - heard.at < LIFETIME);
         act(place)
     }
@@ -150,6 +158,10 @@ impl Memory {
         self.with(audience, exchange.at, |place| {
             if place.exchanges.len() >= EXCHANGES {
                 place.exchanges.pop_front();
+            }
+            if let Some(before) = place.exchanges.back_mut() {
+                before.question = shorten(&before.question, OLDER.0);
+                before.answer = shorten(&before.answer, OLDER.1);
             }
             place.exchanges.push_back(exchange);
         });
@@ -314,20 +326,37 @@ mod tests {
     #[test]
     fn memory_is_short_and_bounded() {
         let memory = Memory::default();
-        for at in 0..20 {
+        for at in 0..30 {
             memory.remember(Audience::Channel(1), exchange(1, &at.to_string(), at), 0);
         }
-        let kept = memory.recall(Audience::Channel(1), 20);
-        assert_eq!((kept.len(), kept[0].question.as_str()), (EXCHANGES, "12"));
+        let kept = memory.recall(Audience::Channel(1), 30);
+        assert_eq!((kept.len(), kept[0].question.as_str()), (EXCHANGES, "6"));
+        assert_eq!(
+            memory.recall(Audience::Channel(1), 30 + 3600).len(),
+            EXCHANGES,
+            "an hour later the talk goes on"
+        );
         assert!(
             memory
-                .recall(Audience::Channel(1), 20 + LIFETIME)
+                .recall(Audience::Channel(1), 30 + EXCHANGE_LIFETIME)
                 .is_empty()
         );
         for channel in 0..2000 {
             memory.remember(Audience::Channel(channel), exchange(1, "x", 0), 0);
         }
         assert!(memory.places().len() <= PLACES);
+    }
+
+    #[test]
+    fn only_the_last_exchange_is_kept_in_full() {
+        let memory = Memory::default();
+        let long = "dài ".repeat(700);
+        for at in 0..2 {
+            memory.remember(Audience::Channel(1), exchange(1, &long, at), 0);
+        }
+        let kept = memory.recall(Audience::Channel(1), 2);
+        assert!(kept[0].question.chars().count() <= OLDER.0 + 1);
+        assert_eq!(kept[1].question, long);
     }
 
     #[test]
