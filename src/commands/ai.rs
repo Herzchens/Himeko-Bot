@@ -250,16 +250,14 @@ pub const COMMANDS: &[Spec] = &[
         "Ban somebody from AI",
         run!(ban),
     )
-    .options(&[USER, EVERYWHERE])
-    .by_hand(),
+    .options(&[USER, EVERYWHERE]),
     setting(
         "unbanai",
         "Gỡ cấm AI cho một người",
         "Lift an AI ban",
         run!(unban),
     )
-    .options(&[USER, EVERYWHERE])
-    .by_hand(),
+    .options(&[USER, EVERYWHERE]),
     setting(
         "conversation mode",
         "Khi nào Himeko lên tiếng",

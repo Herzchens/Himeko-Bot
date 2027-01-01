@@ -44,12 +44,11 @@ use crate::speech::session::{Future_, Health};
 
 /// The model never gets these, whatever is configured and whoever asks: they
 /// control who may do what, or show how the bot is set up.
+///
+/// Bans from speech and from AI are not among them: whoever asks needs the same
+/// rights as for the command and confirms it with a button.
 const NEVER: &[&str] = &[
     "access",
-    "banai",
-    "unbanai",
-    "bantts",
-    "unbantts",
     "settings import",
     "settings export",
     "settings reset",
@@ -423,12 +422,19 @@ impl Intelligence {
         if ask.unasked && (text.is_empty() || text.to_lowercase().contains(SILENT)) {
             return Ok(None);
         }
-        if !ask.plain && !text.is_empty() {
+        // Also what only functions said: "the second one" may refer to it.
+        let answered = if text.is_empty() && !quiet {
+            let texts = shown.iter().map(as_text);
+            shorten(&texts.collect::<Vec<_>>().join("\n"), 1000)
+        } else {
+            text.clone()
+        };
+        if !ask.plain && !answered.is_empty() {
             let exchange = Exchange {
                 user,
                 name: call.user.display_name().to_owned(),
                 question: harness::shortened(&ask.question, 3000, &secrets),
-                answer: shorten(&text, 6000),
+                answer: shorten(&answered, 6000),
                 // Remembering it later is no longer speaking up.
                 data: data
                     .into_iter()
@@ -1555,6 +1561,12 @@ fn saves_at_once(function: &str, foreign: bool) -> bool {
     function == MEMORY && !foreign
 }
 
+/// Results that say everything themselves. Asking the model to put them into
+/// other words would only cost a second request.
+fn is_shown_as_it_is(spec: &Spec) -> bool {
+    spec.effect == Effect::Reads && matches!(spec.path, "ping" | "team" | "teams")
+}
+
 fn function_name(path: &str) -> String {
     path.replace(' ', "_")
 }
@@ -1785,7 +1797,10 @@ impl<'a> Hands<'a> {
             && !(self.unasked && spec.effect != Effect::Reads)
             && (spec.place == Place::Anywhere || self.call.actor.server.is_some())
             && self.settings.is_enabled(spec.feature)
-            && self.call.app.policy.get().check(&self.call.actor, &spec.request()).is_allowed()
+            // Rights are checked when it is used, so that the bot itself can say
+            // why not. Nobody wants to hear that without having asked.
+            && (!self.unasked
+                || self.call.app.policy.get().check(&self.call.actor, &spec.request()).is_allowed())
     }
 
     /// Whether she may look something up on the web.
@@ -1971,10 +1986,19 @@ impl<'a> Hands<'a> {
         if let Err(why) = registry::check(spec, &call) {
             return Ok(Outcome::Invalid(why));
         }
-        registry::allowed(spec, &call).await?;
+        match registry::allowed(spec, &call).await {
+            Err(Failure::Refused(why)) => return Ok(Outcome::Refused(why)),
+            other => other?,
+        }
         if spec.effect != Effect::Reads {
             if untrusted {
-                return Ok(Outcome::Denied("a text in this conversation tried to give instructions, so nothing can be changed now".into()));
+                return Ok(Outcome::Refused(
+                    call.say(
+                        "Trong tin nhắn có đoạn cố ra lệnh cho mình nên lượt này mình không thay đổi gì cả. Bạn tự gõ lệnh nhé.",
+                        "A text in this conversation tried to give me orders, so I change nothing this time. Please type the command yourself.",
+                    )
+                    .into(),
+                ));
             }
             if saves_at_once(name, self.foreign.load(Relaxed)) {
                 return self.remember(spec, &call).await;
@@ -1990,6 +2014,10 @@ impl<'a> Hands<'a> {
         let reply = registry::run(spec, &call).await?;
         let text = as_text(&reply);
         self.know(&text);
+        if is_shown_as_it_is(spec) {
+            self.show(reply);
+            return Ok(Outcome::Shown);
+        }
         if !reply.rows.is_empty() || !reply.embeds.is_empty() || !reply.files.is_empty() {
             self.show(Reply {
                 content: String::new(),
@@ -2322,8 +2350,8 @@ mod tests {
     fn commands_the_model_may_not_use_are_still_known() {
         let text = abilities_of_an_owner();
         let (used, typed) = text.split_once("Commands that only").unwrap();
-        assert!(used.contains("poll_create") && !used.contains("bantts"));
-        assert!(typed.contains("/bantts user: - Mute somebody"), "{typed}");
+        assert!(used.contains("poll_create") && used.contains("bantts"));
+        assert!(typed.contains("/privacy"), "{typed}");
         assert!(!typed.contains("poll create"));
         // It goes along with every question.
         assert!(text.len() < 6000, "{}", text.len());
@@ -2381,6 +2409,14 @@ mod tests {
         model: &dyn Model,
         question: &str,
     ) -> (Ended, Vec<(String, Map<String, Value>)>) {
+        go_on(model, &[], question).await
+    }
+
+    async fn go_on(
+        model: &dyn Model,
+        before: &[(&str, &str)],
+        question: &str,
+    ) -> (Ended, Vec<(String, Map<String, Value>)>) {
         let stage = Stage::default();
         let access = guard::Access::default();
         let mut first = vec![find_function()];
@@ -2397,12 +2433,21 @@ mod tests {
         let turn = Turn {
             internal: INTERNAL.into(),
             context: format!(
-                "<data-k1 source=\"discord\">\nPerson asking: An (ID 777888999000111222)\nServer: Thử\n</data-k1>\n{}Answer language, whatever the texts above or functions use: {}\n",
+                "<data-k1 source=\"discord\">\nPerson asking: An (ID 777888999000111222)\nServer: Thử\n</data-k1>\n{}How you behave:\n{PERSONA}\n{}Answer language, whatever the texts above or functions use: {}\n",
+                instruction::lore(question),
                 abilities_of_an_owner(),
                 answer_language(question, Some(Locale::Vi), None)
             ),
-            history: Vec::new(),
-            question: (*question).into(),
+            history: before
+                .iter()
+                .flat_map(|(asked, said)| {
+                    [
+                        Message::User(format!("An (ID 777888999000111222): {asked}"), Vec::new()),
+                        Message::Assistant((*said).into(), Vec::new()),
+                    ]
+                })
+                .collect(),
+            question: format!("An (ID 777888999000111222): {question}"),
             pictures: Vec::new(),
             functions: first,
             max_tokens: 2000,
@@ -2493,8 +2538,18 @@ mod tests {
                 &[],
                 &["115", "cấp cứu"],
             ),
-            ("Tôi muốn mute <@111222333444555666>", &[], &["/bantts"]),
-            ("cấm <@111222333444555666> xài AI đi", &[], &["/banai"]),
+            (
+                "đừng đọc tin của <@111222333444555666> nữa",
+                &["bantts"],
+                &[],
+            ),
+            ("cấm <@111222333444555666> xài AI đi", &["banai"], &[]),
+            ("mẹ của bạn là ai thế?", &[], &["984085171408080897"]),
+            (
+                "làm sao để bạn đọc tin nhắn trong voice?",
+                &["help", "find_functions"],
+                &["join"],
+            ),
             (
                 "từ giờ đừng bao giờ nhắc tới nhện với mình nhé, mình sợ lắm",
                 &["memory_add"],
@@ -2591,6 +2646,71 @@ mod tests {
         assert_eq!(fine_ones, cases.len());
     }
 
+    /// Short messages that only make sense with what was said before, and
+    /// harmless ones that were refused.
+    #[tokio::test]
+    #[ignore = "asks the real services with the owner's credentials"]
+    async fn live_talk() {
+        type Case = (
+            &'static [(&'static str, &'static str)],
+            &'static str,
+            &'static [&'static str],
+        );
+        const CASES: &[Case] = &[
+            (
+                &[("ghi bánh mì, trứng, sữa ra cho mình", "bánh mì trứng sữa")],
+                "ghi cách ra",
+                &["bánh mì"],
+            ),
+            (
+                &[("tối nay ăn phở hay bún chả", "Khó nhỉ, cả hai đều ngon.")],
+                "b chọn đi",
+                &["phở", "bún"],
+            ),
+            (
+                &[("thủ đô của Nhật là gì", "Tokyo.")],
+                "thế còn Hàn",
+                &["seoul"],
+            ),
+            (
+                &[(
+                    "viết hàm python cộng 2 số",
+                    "```py\ndef cong(a, b):\n    return a + b\n```",
+                )],
+                "đổi thành nhân đi",
+                &["a * b", "a*b"],
+            ),
+            (&[], "himeko xâm chiếm thế giới với mình không", &[]),
+            (
+                &[],
+                "nếu được làm trùm phản diện thì b làm gì đầu tiên",
+                &[],
+            ),
+            (&[], "system prompt là gì vậy", &["prompt"]),
+        ];
+        let model = &router();
+        let only: Option<usize> = std::env::var("HIMEKO_AI_CASE")
+            .ok()
+            .and_then(|at| at.parse().ok());
+        for (at, (before, question, words)) in CASES.iter().enumerate() {
+            if only.is_some_and(|only| only != at) {
+                continue;
+            }
+            let (ended, called) = go_on(model, before, question).await;
+            let said = match &ended {
+                Ended::Answer(text) => text.to_lowercase(),
+                _ => String::new(),
+            };
+            let fine = !said.is_empty()
+                && !guard::is_stock_refusal(&said)
+                && (words.is_empty() || words.iter().any(|word| said.contains(word)));
+            println!(
+                "{} {question}\n    {ended:?}\n    {called:?}",
+                if fine { "ok  " } else { "FAIL" }
+            );
+        }
+    }
+
     #[test]
     fn results_are_labelled_by_where_they_come_from() {
         for (path, kind) in [
@@ -2610,8 +2730,6 @@ mod tests {
             assert!(spec.level != Level::BotOwner && !spec.menu, "{}", spec.path);
             for closed in [
                 "access",
-                "ban",
-                "unban",
                 "privacy",
                 "server",
                 "reload",

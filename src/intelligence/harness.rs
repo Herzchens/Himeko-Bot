@@ -25,6 +25,11 @@ pub enum Outcome {
     },
     /// Shown to the person, who has to confirm it.
     Asked,
+    /// Shown to the person as it is, with nothing left to say.
+    Shown,
+    /// The bot itself tells the person why not. The model neither words nor
+    /// learns more of it.
+    Refused(String),
     /// The call was wrong; the model may correct it.
     Invalid(String),
     /// Not allowed. Trying again is pointless.
@@ -106,7 +111,8 @@ pub async fn converse(
         data: turn.data.clone(),
         ..Request::default()
     };
-    let turn = rounds(model, tools, turn, &mut request, secrets);
+    let mut told = Vec::new();
+    let turn = rounds(model, tools, turn, &mut request, secrets, &mut told);
     let ended = match tokio::time::timeout(DEADLINE, turn).await {
         Err(_) => Ended::TooLong,
         Ok(Ended::Answer(text)) => {
@@ -123,7 +129,21 @@ pub async fn converse(
         }
         Ok(ended) => ended,
     };
-    (ended, request.data)
+    (with_told(told, ended), request.data)
+}
+
+/// What the bot itself said comes first and stays, whatever the model does.
+fn with_told(mut told: Vec<String>, ended: Ended) -> Ended {
+    if told.is_empty() {
+        return ended;
+    }
+    if let Ended::Answer(text) = ended
+        && !text.is_empty()
+    {
+        told.push(text);
+    }
+    told.dedup();
+    Ended::Answer(told.join("\n"))
 }
 
 async fn rounds(
@@ -132,6 +152,7 @@ async fn rounds(
     turn: Turn,
     request: &mut Request,
     secrets: &[&str],
+    told: &mut Vec<String>,
 ) -> Ended {
     let mut untrusted = turn.untrusted;
     let mut messages = vec![Message::System(format!(
@@ -261,7 +282,7 @@ async fn rounds(
                 Ended::Answer(text)
             };
         }
-        let mut asked = false;
+        let (mut asked, mut shown, mut open) = (false, false, false);
         let mut results = Vec::new();
         for (at, proposal) in completion.proposals.iter().enumerate() {
             let outcome = if at < CALLS_A_ROUND {
@@ -269,6 +290,10 @@ async fn rounds(
             } else {
                 Outcome::Invalid("too many calls at once".into())
             };
+            open |= matches!(
+                outcome,
+                Outcome::Data { .. } | Outcome::Invalid(_) | Outcome::Denied(_)
+            );
             let text = match outcome {
                 Outcome::Data { source, text, kind } => {
                     request.data.extend(kind);
@@ -286,6 +311,14 @@ async fn rounds(
                     asked = true;
                     "Shown to the person, who still has to confirm it. It has not been done.".into()
                 }
+                Outcome::Shown => {
+                    shown = true;
+                    "Shown to the person already. Do not repeat it.".into()
+                }
+                Outcome::Refused(why) => {
+                    told.push(why);
+                    "Not allowed. The bot has told the person so; say nothing about it and do not try again.".into()
+                }
                 Outcome::Invalid(why) => {
                     wrong += 1;
                     format!("Error: {why}")
@@ -301,8 +334,12 @@ async fn rounds(
             });
         }
         // The question with its buttons says it all.
-        if asked {
+        if asked || shown && !open {
             return Ended::Answer(completion.text);
+        }
+        if !open {
+            // Whatever was written along with it supposed that it would work.
+            return Ended::Answer(String::new());
         }
         request
             .messages
@@ -498,6 +535,8 @@ mod tests {
                 }
                 "change" if untrusted => Outcome::Denied("changes are off".into()),
                 "change" => Outcome::Asked,
+                "ban" => Outcome::Refused("Bạn chưa được dùng lệnh này.".into()),
+                "ping" => Outcome::Shown,
                 _ => data("ok"),
             };
             Box::pin(async move { outcome })
@@ -578,7 +617,9 @@ mod tests {
             ],
             question: "hỏi gì đó hunter2hunter2".into(),
             pictures: Vec::new(),
-            functions: ["read", "evil", "change", FIND].map(function).into(),
+            functions: ["read", "evil", "change", "ban", "ping", FIND]
+                .map(function)
+                .into(),
             max_tokens: 100,
             key: "k7".into(),
             untrusted: false,
@@ -718,6 +759,38 @@ mod tests {
         assert_eq!(ended, answer("Ý bạn là gì?"));
         let (_, script, _) = expecting(vec![calls(&[("change", "{}")])]).await;
         assert_eq!(script.asked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_bot_itself_says_what_is_not_allowed() {
+        let refusal = "Bạn chưa được dùng lệnh này.";
+        let mut boasting = calls(&[("ban", "{}")]);
+        boasting.as_mut().unwrap().text = "Mình cấm rồi nhé!".into();
+        let (ended, script, _) = run(vec![boasting], 0).await;
+        assert_eq!(ended, answer(refusal));
+        assert_eq!(script.asked.lock().unwrap().len(), 1);
+
+        // What else was asked for is still answered, and the refusal stays.
+        for (second, all) in [
+            (text("8h họp nhé."), format!("{refusal}\n8h họp nhé.")),
+            (Err(ModelError::Status(502)), refusal.to_owned()),
+        ] {
+            let (ended, ..) = run(vec![calls(&[("ban", "{}"), ("read", "{}")]), second], 0).await;
+            assert_eq!(ended, answer(&all));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_result_that_says_it_all_ends_the_turn() {
+        let (ended, script, _) = run(vec![calls(&[("ping", "{}")])], 0).await;
+        assert_eq!(ended, answer(""));
+        assert_eq!(script.asked.lock().unwrap().len(), 1);
+        let (ended, ..) = run(
+            vec![calls(&[("ping", "{}"), ("read", "{}")]), text("8h họp.")],
+            0,
+        )
+        .await;
+        assert_eq!(ended, answer("8h họp."));
     }
 
     #[tokio::test]
