@@ -409,6 +409,48 @@ pub fn slip(message: &str, answer: &str, agreed: Option<Pair>) -> Option<Slip> {
     relative(&words).map(|_| Slip::Repeated)
 }
 
+/// The answer with the right words, if nothing but "mình" and "bạn" is wrong
+/// with it. Asking the model again would make the person wait.
+pub fn corrected(message: &str, answer: &str, pair: Pair) -> Option<String> {
+    let words = words(answer);
+    // "một mình" and "bạn bè" are no forms of address.
+    let others = words
+        .windows(2)
+        .any(|two| match (two[0].as_str(), two[1].as_str()) {
+            (before, "mình") => matches!(
+                before,
+                "một" | "chính" | "tự" | "chúng" | "bọn" | "tụi" | "nhà" | "hai" | "người"
+            ),
+            ("bạn", after) => matches!(
+                after,
+                "bè" | "trai" | "gái" | "thân" | "học" | "đời" | "của" | "cùng" | "ấy"
+            ),
+            (before, "bạn") => {
+                matches!(before, "các" | "người" | "những" | "một" | "hai" | "kết")
+            }
+            _ => false,
+        });
+    if others {
+        return None;
+    }
+    let new = reworded(answer, pair);
+    (new != answer && slip(message, &new, Some(pair)).is_none()).then_some(new)
+}
+
+/// How a couple speaks to each other, if nobody asked for something else.
+pub const fn of_role(role: crate::settings::Role) -> Pair {
+    match role {
+        crate::settings::Role::Girlfriend => Pair {
+            own: "em",
+            other: Some("anh"),
+        },
+        crate::settings::Role::Boyfriend => Pair {
+            own: "anh",
+            other: Some("em"),
+        },
+    }
+}
+
 /// The pair in words for the model.
 pub fn in_words(pair: Pair) -> String {
     let other = pair.other.map_or_else(
@@ -481,6 +523,24 @@ pub fn notes(message: &str, agreed: Option<Pair>, elsewhere: bool) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrong_word_is_corrected_without_asking_again() {
+        let him = of_role(crate::settings::Role::Boyfriend);
+        assert_eq!(
+            corrected("em đói", "Bạn muốn ăn gì thế? Mình nghe đây.", him).as_deref(),
+            Some("Em muốn ăn gì thế? Anh nghe đây.")
+        );
+        for answer in [
+            // Right already, or about somebody else.
+            "Em muốn ăn gì thế?",
+            "Mình ở nhà một mình à?",
+            "Bạn bè của bạn đâu?",
+            "Tôi không biết bạn.",
+        ] {
+            assert_eq!(corrected("em đói", answer, him), None, "{answer}");
+        }
+    }
 
     #[test]
     fn words_of_different_pairs_are_noticed() {

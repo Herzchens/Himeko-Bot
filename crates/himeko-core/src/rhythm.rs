@@ -332,6 +332,54 @@ pub fn without_stray_fence(text: &str) -> &str {
     }
 }
 
+/// Without offers to order, book or phone, which she cannot do. An answer that
+/// says nothing else stays.
+pub fn without_errands(answer: &str) -> String {
+    const OWN: [&str; 7] = ["minh", "anh", "em", "con", "to", "toi", "chi"];
+    const ERRANDS: [&str; 8] = [
+        "dat mon",
+        "dat do an",
+        "dat hang",
+        "dat ban",
+        "dat ve",
+        "dat xe",
+        "goi mon",
+        "goi do an",
+    ];
+    let offers = |sentence: &str| {
+        let text = format!(" {} ", words(sentence).join(" "));
+        OWN.iter().any(|own| {
+            ERRANDS.iter().any(|errand| {
+                [" co the ", " se ", " "].iter().any(|helps| {
+                    let said = format!(" {own}{helps}{errand} ");
+                    let Some((before, after)) = text.split_once(&said) else {
+                        return false;
+                    };
+                    // "em có thể đặt món cho em" is about the person.
+                    (*helps != " " || before.ends_with(" de"))
+                        && after
+                            .split(" cho ")
+                            .skip(1)
+                            .all(|whom| !whom.starts_with(own))
+                        && format!(" {after}").contains(" cho ")
+                })
+            })
+        })
+    };
+    if answer.contains('`') || !answer.split_inclusive(['\n', '.', '!', '?']).any(offers) {
+        return answer.to_owned();
+    }
+    let left: String = answer
+        .split_inclusive(['\n', '.', '!', '?'])
+        .filter(|sentence| !offers(sentence))
+        .collect();
+    if left.chars().any(char::is_alphanumeric) {
+        left.trim().to_owned()
+    } else {
+        answer.to_owned()
+    }
+}
+
 fn is_an_offer(sentence: &str) -> bool {
     let text = format!(" {} ", words(sentence).join(" "));
     let tells = text
@@ -419,6 +467,27 @@ pub fn smoothed<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn she_does_not_offer_to_order_food() {
+        for (answer, left) in [
+            (
+                "Bạn muốn ăn gì thế? Mình có thể đặt món nào cho bạn.",
+                "Bạn muốn ăn gì thế?",
+            ),
+            ("Đói à? Để anh đặt đồ ăn cho em nhé!", "Đói à?"),
+        ] {
+            assert_eq!(without_errands(answer), left);
+        }
+        for answer in [
+            "Mình có thể đặt món nào cho bạn.",
+            "Đói thì em đặt đồ ăn đi, anh đợi.",
+            "Bạn có thể đặt hàng trên trang đó cho mẹ. Nhanh lắm.",
+            "Mình không đặt món được. Bạn tự gọi nhé.",
+        ] {
+            assert_eq!(without_errands(answer), answer);
+        }
+    }
 
     #[test]
     fn notes_fit_the_message() {

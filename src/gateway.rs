@@ -340,6 +340,31 @@ async fn asked_by(context: &Context, click: &ComponentInteraction) -> Option<Mes
     (question.author.id == click.user.id).then_some(question)
 }
 
+/// The language of a message with buttons. Discord's own may be another one than
+/// the one the person writes in.
+fn client_of(click: &ComponentInteraction) -> &str {
+    let message = &click.message;
+    let embeds = message.embeds.iter().flat_map(|embed| {
+        [&embed.title, &embed.description]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+    });
+    if std::iter::once(message.content.as_str())
+        .chain(embeds)
+        .any(is_vietnamese)
+    {
+        "vi"
+    } else {
+        &click.locale
+    }
+}
+
+fn is_vietnamese(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c, 'ă' | 'đ' | 'ơ' | 'ư' | 'Đ') || ('\u{1ea0}'..='\u{1ef9}').contains(&c))
+}
+
 /// The language to answer somebody in.
 pub async fn locale(
     app: &App,
@@ -599,9 +624,9 @@ impl Handler {
     /// What a click leads to, and whether it was on a board.
     async fn pressed(&self, click: &ComponentInteraction) -> (Shown, bool) {
         let actor = actor(&click.user, click.guild_id, click.member.as_ref());
-        let locale = locale(&self.app, actor.user, actor.server, &click.locale)
+        let locale = locale(&self.app, actor.user, actor.server, client_of(click))
             .await
-            .unwrap_or_else(|_| Locale::choose(None, None, &click.locale));
+            .unwrap_or_else(|_| Locale::choose(None, None, client_of(click)));
         let values = match &click.data.kind {
             ComponentInteractionDataKind::StringSelect { values } => values.clone(),
             _ => Vec::new(),
@@ -643,9 +668,9 @@ impl Handler {
     ) -> serenity::Result<()> {
         let actor = actor(&click.user, click.guild_id, click.member.as_ref());
         let work = async {
-            let locale = locale(&self.app, actor.user, actor.server, &click.locale)
+            let locale = locale(&self.app, actor.user, actor.server, client_of(click))
                 .await
-                .unwrap_or_else(|_| Locale::choose(None, None, &click.locale));
+                .unwrap_or_else(|_| Locale::choose(None, None, client_of(click)));
             let id = &click.data.custom_id;
             let question = asked_by(context, click).await;
             let waiting = question.is_some();
@@ -659,7 +684,10 @@ impl Handler {
                 .message
                 .flags
                 .is_some_and(|flags| flags.contains(MessageFlags::EPHEMERAL));
-            let shown = if hidden || waiting {
+            let shown = if pressed.accepted && waiting && !hidden {
+                // The terms make room for the answer.
+                Shown::Nothing
+            } else if hidden || waiting {
                 let mut reply = pressed.reply;
                 reply.private = hidden;
                 Shown::Instead(reply)
@@ -671,6 +699,11 @@ impl Handler {
         };
         let (shown, question) = in_time(&context.http, click, work).await?;
         shown.reply(&context.http, click).await?;
+        if question.is_some()
+            && let Err(error) = click.delete_response(&context.http).await
+        {
+            tracing::debug!(%error, "cannot take the accepted terms away");
+        }
         if let Some(question) = question
             && let Err(error) = self
                 .app
@@ -695,9 +728,9 @@ impl Handler {
             .and_then(|key| u128::from_str_radix(key, 16).ok())
             .unwrap_or_default();
         let (user, server) = (click.user.id.get(), click.guild_id.map(GuildId::get));
-        let fallback = locale(&self.app, user, server, &click.locale)
+        let fallback = locale(&self.app, user, server, client_of(click))
             .await
-            .unwrap_or_else(|_| Locale::choose(None, None, &click.locale));
+            .unwrap_or_else(|_| Locale::choose(None, None, client_of(click)));
         let pending = match self
             .app
             .confirmations
@@ -761,7 +794,7 @@ impl Handler {
             server: click.guild_id,
             member: click.member.as_ref(),
             channel: click.channel_id,
-            client: &click.locale,
+            client: client_of(click),
         };
         let reply = match (
             registry::find(pending.path),
@@ -817,7 +850,7 @@ impl Handler {
             server: click.guild_id,
             member: click.member.as_ref(),
             channel: click.channel_id,
-            client: &click.locale,
+            client: client_of(click),
         };
         let reply = match (
             registry::find(pending.path),

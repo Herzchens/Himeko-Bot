@@ -321,6 +321,12 @@ async fn rounds(
             && said_before.is_none()
             && let Some(note) = badly_said(&turn.asked, turn.agreed, &completion.text)
         {
+            if let Some(pair) = turn.agreed
+                && let Some(text) = address::corrected(&turn.asked, &completion.text, pair)
+                && badly_said(&turn.asked, turn.agreed, &text).is_none()
+            {
+                return Ended::Answer(text);
+            }
             said_before = Some(completion.text.clone());
             request
                 .messages
@@ -895,11 +901,14 @@ mod tests {
         assert_eq!(run(vec![text(odd), text(odd)], 0).await.0, answer(odd));
         let failing = vec![text(odd), Err(ModelError::Status(502))];
         assert_eq!(run(failing, 0).await.0, answer(odd));
-        // What is fine for everybody else is not for her mother.
-        let (ended, ..) = run_with(vec![text(good), text("Con chào mẹ!")], 0, |turn| {
-            turn.agreed = Some(address::MOTHER);
-        })
-        .await;
+        // What is fine for everybody else is not for her mother. Two wrong words
+        // are no reason to wait for the model again.
+        let mother = |turn: &mut Turn| turn.agreed = Some(address::MOTHER);
+        let (ended, script, _) = run_with(vec![text(good)], 0, mother).await;
+        assert_eq!(ended, answer("Chào mẹ, con là Himeko."));
+        assert_eq!(script.asked.lock().unwrap().len(), 1);
+        let twice = vec![text("Tôi chào bạn."), text("Con chào mẹ!")];
+        let (ended, ..) = run_with(twice, 0, mother).await;
         assert_eq!(ended, answer("Con chào mẹ!"));
     }
 

@@ -221,6 +221,83 @@ pub fn find(path: &str) -> Option<&'static Spec> {
     all().find(|spec| spec.path == path)
 }
 
+/// The command that somebody typed by its name, such as "bantts @Bình cho mẹ".
+/// It needs no model, which takes seconds to find out the same.
+pub fn typed(message: &str) -> Option<(&'static Spec, Args)> {
+    const AROUND: &[&str] = &[
+        "himeko", "ơi", "cho", "giùm", "dùm", "giúp", "hộ", "với", "đi", "nhé", "nha", "nhá",
+        "nào", "ạ", "cái", "lại", "luôn", "mẹ", "con", "em", "anh", "chị", "mình", "tao", "tôi",
+        "tui", "tớ", "t", "bạn", "please", "pls", "for", "me",
+    ];
+    let around = |word: &&str| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        word.is_empty() || AROUND.contains(&word.to_lowercase().as_str())
+    };
+    let named = |text: &&str| !text.starts_with('<');
+    let words: Vec<&str> = message
+        .split_whitespace()
+        .skip_while(|word| named(word) && around(word))
+        .collect();
+    let (spec, rest) = all()
+        // What only the person may read is not shown in a channel.
+        .filter(|spec| spec.tool && !spec.menu && (!spec.private || spec.effect != Effect::Reads))
+        .filter_map(|spec| {
+            let path: Vec<&str> = spec.path.split(' ').collect();
+            let (said, rest) = words.split_at_checked(path.len())?;
+            let same = said
+                .iter()
+                .zip(&path)
+                .enumerate()
+                .all(|(at, (said, name))| {
+                    let said = if at == 0 {
+                        said.strip_prefix('/').unwrap_or(said)
+                    } else {
+                        said
+                    };
+                    said.trim_end_matches(['!', '.', ','])
+                        .eq_ignore_ascii_case(name)
+                });
+            same.then_some((spec, rest, path.len()))
+        })
+        .max_by_key(|(.., length)| *length)
+        .map(|(spec, rest, _)| (spec, rest))?;
+    let mut args = Args::new();
+    for word in rest {
+        if named(word) {
+            if around(word) {
+                continue;
+            }
+            return None;
+        }
+        let inner = word
+            .trim_end_matches(['!', '.', ',', '?'])
+            .strip_prefix('<')?
+            .strip_suffix('>')?;
+        let (kind, arg): (Kind, fn(u64) -> Arg) = if inner.starts_with("@&") {
+            (Kind::Role, Arg::Role)
+        } else if inner.starts_with('@') {
+            (Kind::User, Arg::User)
+        } else if inner.starts_with('#') {
+            (Kind::Channel, Arg::Channel)
+        } else {
+            return None;
+        };
+        let id = inner
+            .trim_start_matches(['@', '&', '#', '!'])
+            .parse()
+            .ok()?;
+        let option = spec
+            .options
+            .iter()
+            .find(|option| option.kind == kind && !args.contains_key(option.name))?;
+        args.insert(option.name.to_owned(), arg(id));
+    }
+    spec.options
+        .iter()
+        .all(|option| !option.required || args.contains_key(option.name))
+        .then_some((spec, args))
+}
+
 /// The command behind an entry in the menu of messages.
 pub fn find_menu(name: &str) -> Option<&'static Spec> {
     all().find(|spec| spec.menu && spec.en == name)
@@ -725,6 +802,38 @@ mod tests {
             assert!(find(root).is_none() || below == 1, "{root}");
         }
         assert!(for_discord().len() > 5);
+    }
+
+    #[test]
+    fn a_command_typed_by_its_name_needs_no_model() {
+        for (text, path, user) in [
+            ("bantts <@5011> cho mẹ", "bantts", Some(5011)),
+            ("Himeko ơi, /unbantts <@!5011> nhé", "unbantts", Some(5011)),
+            ("skip đi", "skip", None),
+            ("Ping!", "ping", None),
+            ("news latest", "news latest", None),
+        ] {
+            let (spec, args) = typed(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(spec.path, path);
+            let given = args.values().find_map(|arg| match arg {
+                Arg::User(id) => Some(*id),
+                _ => None,
+            });
+            assert_eq!(given, user, "{text}");
+        }
+        for text in [
+            "",
+            "bantts",
+            "bantts là gì",
+            "bantts thằng Bình",
+            "đừng bantts <@5011>",
+            "ping của mình cao quá",
+            "skip <@5011>",
+            "memory list",
+            "em ơi",
+        ] {
+            assert!(typed(text).is_none(), "{text}");
+        }
     }
 
     #[test]

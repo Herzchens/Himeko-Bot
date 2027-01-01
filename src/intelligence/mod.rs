@@ -223,6 +223,7 @@ impl Intelligence {
             std::iter::once(ask.question.as_str()).chain(before.map(|one| one.question.as_str())),
             own.persona_at(now()) == Persona::Default,
         )
+        .or_else(|| own.role_at(now()).map(address::of_role))
     }
 
     async fn answered(&self, call: &Call, mut ask: Ask) -> Result<Option<Reply>, Failure> {
@@ -270,6 +271,13 @@ impl Intelligence {
             return Ok(Some(reply));
         }
         let since = self.memory.moment();
+        if feels
+            && ask.about.is_empty()
+            && ask.pictures.is_empty()
+            && let Some((spec, args)) = registry::typed(&ask.question)
+        {
+            return self.typed(call, &ask, spec, args, since).await.map(Some);
+        }
         // Chatting along must not keep the same person from asking something.
         if !ask.unasked
             && !self
@@ -472,6 +480,9 @@ impl Intelligence {
             }
             *text = as_typed(&reaction::taken_out(rhythm::without_stray_fence(text)));
             *text = wording::fewer_emoji(&wording::plain_dashes(text), most);
+            if !ask.plain && ask.about.is_empty() {
+                *text = rhythm::without_errands(text);
+            }
             if !ask.plain && !guard::is_urgent(&ask.question) {
                 *text = rhythm::smoothed(
                     text,
@@ -529,6 +540,7 @@ impl Intelligence {
             Ended::Answer(text) => {
                 let waited = started.elapsed().as_millis();
                 self.health.heard(u64::try_from(waited).unwrap_or(u64::MAX));
+                tracing::info!(milliseconds = waited, "answered somebody");
                 text
             }
             Ended::Stopped(_) if ask.unasked => return Ok(None),
@@ -605,6 +617,30 @@ impl Intelligence {
 
     /// Answers somebody who wants her to play a role, or to stop. The button
     /// and the command do the same, so the model is not needed.
+    async fn typed(
+        &self,
+        call: &Call,
+        ask: &Ask,
+        spec: &'static registry::Spec,
+        args: Args,
+        since: u64,
+    ) -> Result<Reply, Failure> {
+        let call = call.with(args);
+        registry::check(spec, &call).map_err(Failure::refuse)?;
+        let reply = registry::run(spec, &call).await?;
+        let exchange = Exchange {
+            user: call.actor.user,
+            name: call.user.display_name().to_owned(),
+            question: harness::shortened(&ask.question, 3000, &self.config.get().secrets()),
+            answer: shorten(&as_text(&reply), 1000),
+            data: BTreeSet::from([Data::Question, Data::Functions]),
+            people: ask.people.clone(),
+            at: now(),
+        };
+        self.memory.remember(audience(&call, ask), exchange, since);
+        Ok(reply)
+    }
+
     async fn role_wish(
         &self,
         call: &Call,
@@ -619,17 +655,7 @@ impl Intelligence {
         };
         let spec = registry::find("roleplay")
             .ok_or_else(|| Failure::Internal("no command for roles".into()))?;
-        let call = Call {
-            app: Arc::clone(&call.app),
-            context: call.context.clone(),
-            actor: call.actor.clone(),
-            address: call.address,
-            user: call.user.clone(),
-            channel: call.channel,
-            locale: call.locale,
-            args: Args::from([("role".to_owned(), Arg::Text(choice.into()))]),
-            confirmed: false,
-        };
+        let call = call.with(Args::from([("role".to_owned(), Arg::Text(choice.into()))]));
         registry::run(spec, &call).await.map(Some)
     }
 
@@ -1257,7 +1283,7 @@ impl Intelligence {
         }
         // The number lets Discord drop a repetition of what it did accept.
         let mut answer = crate::gateway::message(reply)
-            .nonce(serenity::all::Nonce::Number(message.id.get()))
+            .nonce(nonce(message.id.get(), Accepted::by(&own).is_some()))
             .enforce_nonce(true);
         // Nobody quotes a message only to chat along.
         if !unasked {
@@ -1291,6 +1317,16 @@ impl Intelligence {
                 Participation::Proactive | Participation::Natural
             )
             && self.memory.still_heard(channel, message))
+    }
+}
+
+/// Marks an answer. The terms and the answer that follows them belong to the same
+/// message, and Discord would take the second one for a repetition.
+fn nonce(message: u64, accepted: bool) -> serenity::all::Nonce {
+    if accepted {
+        serenity::all::Nonce::String(format!("{message}a"))
+    } else {
+        serenity::all::Nonce::Number(message)
     }
 }
 

@@ -73,6 +73,21 @@ impl Call {
     }
 
     /// The same call for a person who is spoken to in other words.
+    /// The same person asks for something else.
+    pub fn with(&self, args: Args) -> Self {
+        Self {
+            app: Arc::clone(&self.app),
+            context: self.context.clone(),
+            actor: self.actor.clone(),
+            address: self.address,
+            user: self.user.clone(),
+            channel: self.channel,
+            locale: self.locale,
+            args,
+            confirmed: false,
+        }
+    }
+
     pub fn addressed(&self, address: Option<Pair>) -> Self {
         Self {
             app: Arc::clone(&self.app),

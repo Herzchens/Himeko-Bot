@@ -912,10 +912,16 @@ async fn roleplay(call: &Call) -> Answer {
             user.role = Some((role, until));
         })
         .await?;
-    Ok(Reply::text(format!(
-        "{} <t:{until}:t>.",
-        call.say("Được, mình nhập vai tới", "All right, until")
-    )))
+    Ok(Reply::text(match role {
+        Role::Girlfriend => call.say(
+            "Em đồng ý, từ giờ tới hết ngày em là bạn gái của anh nhé.",
+            "Yes! I am your girlfriend until the day ends.",
+        ),
+        Role::Boyfriend => call.say(
+            "Anh đồng ý, từ giờ tới hết ngày anh là bạn trai của em nhé.",
+            "Yes! I am your boyfriend until the day ends.",
+        ),
+    }))
 }
 
 /// Without anything to change it shows what is set.

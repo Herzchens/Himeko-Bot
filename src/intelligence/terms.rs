@@ -146,10 +146,8 @@ pub async fn press(
                     "You already accepted. Please ask me again.",
                 )
             } else if waiting {
-                locale.pick(
-                    "Cảm ơn bạn! Để mình trả lời câu lúc nãy nhé.",
-                    "Thank you! Let me answer your question.",
-                )
+                // The answer itself follows at once.
+                ""
             } else {
                 locale.pick(
                     "Xong rồi! Từ giờ bạn cứ nhắc tên mình hoặc dùng `/ask` để trò chuyện nhé.",
