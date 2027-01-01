@@ -282,7 +282,7 @@ fn is_markup(cluster: &str, rest: &str, previous: Option<char>) -> bool {
     }
 }
 
-fn is_emoji(cluster: &str) -> bool {
+pub(crate) fn is_emoji(cluster: &str) -> bool {
     let mut chars = cluster.chars();
     let Some(first) = chars.next() else {
         return false;

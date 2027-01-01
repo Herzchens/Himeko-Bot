@@ -22,7 +22,7 @@ use base64::Engine as _;
 use himeko_core::participation::{self, Reason, Signals};
 use himeko_core::policy::{Feature, Level};
 use himeko_core::settings::{Locale, Participation, ServerSettings, UserSettings};
-use himeko_core::{guard, search};
+use himeko_core::{guard, search, wording};
 use himeko_store::{Conversation, Usage};
 use serde_json::{Map, Value, json};
 use serenity::all::{
@@ -327,6 +327,13 @@ impl Intelligence {
         let mut medical = false;
         if let Ended::Answer(text) = &mut ended {
             medical = guard::take_health_mark(text) || guard::is_medical(&ask.question, text);
+            let said = self.memory.recall(audience, now());
+            let lately = said.iter().rev().take(EMOJI_PAUSE);
+            let most = emoji_wanted(
+                &ask.question,
+                lately.map(|exchange| exchange.answer.as_str()),
+            );
+            *text = wording::fewer_emoji(&wording::plain_dashes(text), most);
         }
         if !ask.plain && !(ask.unasked && !matches!(ended, Ended::Answer(_))) {
             let kept = Conversation {
@@ -951,6 +958,30 @@ impl Intelligence {
                 Participation::Proactive | Participation::Natural
             )
             && self.memory.still_heard(channel, message))
+    }
+}
+
+/// Answers without an emoji after one that had some.
+const EMOJI_PAUSE: usize = 3;
+
+/// How many emoji an answer may have. Models copy them from their own earlier
+/// answers until there is one in every sentence.
+fn emoji_wanted<'a>(question: &str, lately: impl IntoIterator<Item = &'a str>) -> usize {
+    let words = search::fold(question);
+    let about = [
+        "emoji",
+        "emote",
+        "icon",
+        "bieu tuong",
+        "nhan dan",
+        "sticker",
+    ];
+    if about.iter().any(|word| words.contains(word)) {
+        usize::MAX
+    } else if wording::has_emoji(question) {
+        1
+    } else {
+        usize::from(!lately.into_iter().any(wording::has_emoji))
     }
 }
 
@@ -1969,6 +2000,15 @@ mod tests {
             assert!(may_look_up(true, false, &searched).is_ok());
         }
         assert!(may_look_up(true, false, &searched).is_err());
+    }
+
+    #[test]
+    fn emoji_are_rare_unless_somebody_wants_them() {
+        let plain = ["ừ", "được nhé"];
+        assert_eq!(emoji_wanted("chào", plain), 1);
+        assert_eq!(emoji_wanted("chào", ["ừ", "ok 🌸"]), 0);
+        assert_eq!(emoji_wanted("chào 😀", ["ok 🌸"]), 1);
+        assert_eq!(emoji_wanted("cho mình 5 biểu tượng", ["ok 🌸"]), usize::MAX);
     }
 
     #[test]
