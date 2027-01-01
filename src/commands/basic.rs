@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use himeko_core::policy::Feature;
+use himeko_core::relation::{Closeness, Manner, Relation};
 use himeko_core::settings::{Locale, UserSettings};
 use serenity::all::CreateEmbed;
 
@@ -258,7 +259,10 @@ async fn language(call: &Call) -> Answer {
 
 async fn view(call: &Call) -> Answer {
     let user = call.app.user(call.actor.user).await?;
-    let day = crate::app::now() / 86_400;
+    let now = crate::app::now();
+    let day = now / 86_400;
+    let relation: Relation = call.app.store.relation(call.actor.user).await?;
+    let relation = relation.settled(now);
     let usage = call.app.store.usage(day, call.actor.user).await?;
     let search = if call.app.config.get().intelligence.search.is_empty() {
         ""
@@ -286,16 +290,40 @@ async fn view(call: &Call) -> Answer {
         }
     };
     Ok(Reply::text(format!(
-        "{}\n{}\n{} {}\n\n{kept}{search} {}",
+        "{}\n{}\n{} {}\n{}\n\n{kept}{search} {}",
         call.say("**Cài đặt của bạn**", "**Your settings**"),
         in_words(call, &user),
         call.say("Lượt hỏi AI hôm nay:", "AI questions today:"),
         usage.requests,
+        in_relation(call, &relation, now),
         call.say(
-            "Các tin nhắn khác không được lưu, trừ những điều bạn dặn mình ghi nhớ (`/memory list`). Trong bộ nhớ tạm, mình nhớ vài câu bạn vừa nói với mình (`/forget` để quên ngay) và kênh bạn vừa nhắn trong 10 phút để gửi tin game. Mình còn giữ lượt bầu chọn, đăng ký tin game, quyền sử dụng và lịch sử phạt spam giọng nói nếu có. `/privacy delete` xóa cài đặt, ghi nhớ, số lượt dùng, lượt bầu và đăng ký cá nhân; quyền và lịch sử phạt vẫn ở lại.",
-            "Other messages are not stored, except what you ask me to remember (`/memory list`). For a short while, in memory only, I remember what you just told me (`/forget` ends that) and, for 10 minutes, the channel you last wrote in, to send you game news there. I also keep your votes, game news subscriptions, access rules and speech penalties, if there are any. `/privacy delete` removes settings, memories, usage, votes and personal subscriptions; access rules and penalties stay.",
+            "Các tin nhắn khác không được lưu, trừ những điều bạn dặn mình ghi nhớ (`/memory list`). Trong bộ nhớ tạm, mình nhớ vài câu bạn vừa nói với mình (`/forget` để quên ngay) và kênh bạn vừa nhắn trong 10 phút để gửi tin game. Độ thân và thái độ của mình với bạn được lưu dưới dạng con số và loại sự việc (như trêu, xin lỗi), không lưu lời bạn nói. Mình còn giữ lượt bầu chọn, đăng ký tin game, quyền sử dụng và lịch sử phạt spam giọng nói nếu có. `/privacy delete` xóa cài đặt, ghi nhớ, độ thân, số lượt dùng, lượt bầu và đăng ký cá nhân; quyền và lịch sử phạt vẫn ở lại.",
+            "Other messages are not stored, except what you ask me to remember (`/memory list`). For a short while, in memory only, I remember what you just told me (`/forget` ends that) and, for 10 minutes, the channel you last wrote in, to send you game news there. How close we are and how I feel about you is stored as numbers and kinds of events (such as teasing or an apology), never as your words. I also keep your votes, game news subscriptions, access rules and speech penalties, if there are any. `/privacy delete` removes settings, memories, closeness, usage, votes and personal subscriptions; access rules and penalties stay.",
         ),
     )))
+}
+
+/// How close she is to somebody, and whether she is upset with them.
+fn in_relation(call: &Call, relation: &Relation, now: i64) -> String {
+    let close = match relation.closeness() {
+        Closeness::Stranger => call.say("mới quen", "new to me"),
+        Closeness::Acquaintance => call.say("người quen", "an acquaintance"),
+        Closeness::Familiar => call.say("quen thân", "well known to me"),
+        Closeness::Friend => call.say("bạn bè", "a friend"),
+        Closeness::CloseFriend => call.say("bạn thân", "a close friend"),
+        Closeness::Confidant => call.say("tri kỷ", "a confidant"),
+    };
+    let manner = match relation.manner(now) {
+        Manner::Normal => call.say("bình thường", "normal"),
+        Manner::Reserved => call.say("hơi lạnh nhạt", "a little cool"),
+        Manner::Dismissive => call.say("đang khó chịu", "upset"),
+        Manner::Disengaged => call.say("tạm không muốn trò chuyện", "not talking for a while"),
+    };
+    format!(
+        "{} {close} · {} {manner}",
+        call.say("Độ thân:", "Closeness:"),
+        call.say("Thái độ hiện tại:", "How I feel now:"),
+    )
 }
 
 fn in_words(call: &Call, user: &UserSettings) -> String {
@@ -353,7 +381,7 @@ async fn hide(call: &Call) -> Answer {
         .change_user(call.actor.user, move |user| user.private = hide)
         .await?;
     if hide {
-        call.app.intelligence.memory.forget_user(call.actor.user);
+        call.app.intelligence.forget_user(call.actor.user);
     }
     Ok(Reply::text(if hide {
         call.say(
@@ -376,7 +404,7 @@ async fn delete(call: &Call) -> Answer {
         .forget_user(call.actor.user, crate::app::now() / 86_400)
         .await?;
     call.app.forget_user(call.actor.user).await;
-    call.app.intelligence.memory.forget_user(call.actor.user);
+    call.app.intelligence.forget_user(call.actor.user);
     crate::intelligence::notice::refresh(&call.app, &call.context, call.actor.user, call.locale)
         .await?;
     let mut text = format!(

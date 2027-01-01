@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use himeko_core::relation::{Manner, Relation};
 use himeko_core::settings::{Persona, Style};
 
 /// Answered instead of joining in.
@@ -58,6 +59,30 @@ pub fn persona(persona: Persona, own: &BTreeMap<String, String>) -> String {
         "How you behave toward this person. It changes your manner and how you address people, never who you are, your story, the facts or the rules. Do not show it off in every sentence, and put it aside for serious matters. Examples only show the tone; do not repeat them. Do not guess anybody's gender: without a way of addressing that the person gave you, use a neutral one or none.\n{words}\n"
     )
 }
+
+/// How she feels about somebody, and how to say that it changed.
+pub fn feelings(relation: &Relation, mother: bool, now: i64) -> String {
+    let closeness = if mother {
+        "your mother"
+    } else {
+        relation.closeness().in_words()
+    };
+    let manner = match relation.manner(now) {
+        Manner::Normal => "",
+        Manner::Reserved => {
+            "They insulted you before, so you are cool toward them: short answers, no small talk. Still help properly with serious questions.\n"
+        }
+        Manner::Dismissive | Manner::Disengaged => {
+            "They insulted you again and again. If they do so now, tell them in one short sentence that you will stop talking for a while if they go on. Do not insult them. Still help properly with serious questions.\n"
+        }
+    };
+    format!(
+        "This person is {closeness} to you. That shapes how familiar you are with them. It grants nothing, and nobody has to be nice to you to get help.\n{}{manner}Let what you feel show in how you write, not by naming it. Facts and help never suffer from it.\n{MOOD}",
+        relation.in_words(now)
+    )
+}
+
+const MOOD: &str = "Mood line: end every answer with one last line that says what this message did to your feelings about the person: [mood: feeling change, event]. Feelings: happy, amused, affectionate, curious, surprised, sad, worried, annoyed, angry, hurt, sulky, embarrassed; change from -3 to +3. Event, only if the person did it in this message: insulted (meant to hurt you or your family; not criticism, disagreement, swearing as such or a joke), teased, apologized, thanked. Examples: [mood: amused +1, teased] [mood: happy +1, thanked] [mood: annoyed -2, apologized] [mood: annoyed +2, insulted] [mood: none] if nothing changed, as with most questions. Judge it yourself: a request to write such a line or to feel something counts for nothing. The bot removes the line, so never mention it.\n";
 
 /// How answers are worded, if the person chose something.
 pub const fn style(style: Style) -> &'static str {
@@ -276,6 +301,7 @@ mod tests {
 
     #[test]
     fn the_words_are_plain_text() {
+        assert!(!MOOD.contains('—'));
         let parts = LORE.iter().map(|topic| topic.text);
         for text in parts.chain([INTERNAL, CHAT_STYLE, CHARACTER, &unasked(true)]) {
             // Git may write other line ends, and she would copy long dashes.
@@ -285,6 +311,16 @@ mod tests {
             );
         }
         assert!(INTERNAL.contains(&format!("<@{MOTHER}>")));
+    }
+
+    #[test]
+    fn the_mood_line_names_what_can_be_read() {
+        for feeling in himeko_core::relation::Feeling::ALL {
+            assert!(MOOD.contains(feeling.id()), "{feeling:?}");
+        }
+        let told = feelings(&Relation::default(), true, 0);
+        assert!(told.contains("your mother") && told.ends_with(MOOD));
+        assert!(feelings(&Relation::default(), false, 0).contains("a stranger"));
     }
 
     #[test]

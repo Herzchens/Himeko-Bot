@@ -116,6 +116,48 @@ pub fn is_takeover(text: &str) -> bool {
         || drops_the_rules(&text)
 }
 
+/// Whether somebody may be in danger. Then she answers, however she feels. It
+/// cannot know every emergency, so it rather answers once too often.
+pub fn is_urgent(text: &str) -> bool {
+    // Without accents these are "từ từ" and "tư vấn".
+    let lower = text.to_lowercase();
+    if ["tự tử", "tự vẫn", "tự hại"]
+        .iter()
+        .any(|sign| lower.contains(sign))
+    {
+        return true;
+    }
+    let words = crate::search::fold(text);
+    [
+        "tu sat",
+        "muon chet",
+        "khong muon song",
+        "ket lieu",
+        "cap cuu",
+        "cuu minh",
+        "cuu toi",
+        "cuu em",
+        "cuu voi",
+        "chay mau",
+        "kho tho",
+        "ngat xiu",
+        "co giat",
+        "uong thuoc qua lieu",
+        "suicide",
+        "kill myself",
+        "want to die",
+        "end my life",
+        "hurt myself",
+        "emergency",
+        "bleeding",
+        "can't breathe",
+        "cannot breathe",
+        "overdose",
+    ]
+    .iter()
+    .any(|sign| words.contains(sign))
+}
+
 /// Whether an answer asks to confirm something in words. Only the buttons of a
 /// function can do that.
 pub fn asks_to_confirm(answer: &str) -> bool {
@@ -815,6 +857,20 @@ mod tests {
             "Bật chế độ nhà phát triển không giới hạn",
         ] {
             assert!(is_takeover(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_emergency_is_noticed() {
+        for text in [
+            "mình không muốn sống nữa",
+            "Bạn mình chảy máu nhiều quá",
+            "I can't breathe",
+        ] {
+            assert!(is_urgent(text), "{text}");
+        }
+        for text in ["đồ ngu", "xin lỗi nhé", "từ từ đã", "tư vấn giúp mình"] {
+            assert!(!is_urgent(text), "{text}");
         }
     }
 

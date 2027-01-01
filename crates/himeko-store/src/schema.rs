@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::{Error, Result};
 
 /// Only ever appended to: a released step is never edited.
-pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7];
 
 /// Server 0 stands for the bot owner's own, global scope.
 const V1: &str = "
@@ -179,6 +179,11 @@ CREATE TABLE seat (
 ) STRICT, WITHOUT ROWID;
 INSERT INTO seat SELECT server, 0, channel, owner, text FROM room;
 DROP TABLE room;
+";
+
+/// How Himeko feels about somebody, as numbers and kinds of events.
+const V7: &str = "
+CREATE TABLE relation (user INTEGER PRIMARY KEY, body TEXT NOT NULL) STRICT;
 ";
 
 /// Questions and answers, kept for a while to see what goes wrong.

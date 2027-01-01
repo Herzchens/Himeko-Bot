@@ -13,7 +13,7 @@ pub mod router;
 pub mod terms;
 pub mod web;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -21,6 +21,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use himeko_core::participation::{self, Reason, Signals};
 use himeko_core::policy::{Feature, Level};
+use himeko_core::relation::{self, Manner, Relation};
 use himeko_core::settings::{Locale, Participation, Persona, ServerSettings, Style, UserSettings};
 use himeko_core::{guard, search, wording};
 use himeko_store::{Conversation, Usage};
@@ -95,6 +96,9 @@ pub struct Intelligence {
     /// Checking and paying are one step.
     paying: tokio::sync::Mutex<()>,
     last_error: Mutex<Option<(i64, String)>>,
+    /// What people wrote while she did not want to talk to them, and when. She
+    /// reads it afterwards, because it may be an apology.
+    unread: Mutex<HashMap<u64, (i64, String)>>,
     pub health: Health,
 }
 
@@ -159,6 +163,7 @@ impl Intelligence {
             busy: Mutex::default(),
             paying: tokio::sync::Mutex::new(()),
             last_error: Mutex::default(),
+            unread: Mutex::default(),
             health: Health::default(),
         }
     }
@@ -204,6 +209,30 @@ impl Intelligence {
         let user = call.actor.user;
         let own = call.app.user(user).await?;
         let accepted = Accepted::by(&own).ok_or(Failure::Terms)?;
+        let feels = !ask.plain && !ask.unasked;
+        let relation: Relation = if ask.plain {
+            Relation::default()
+        } else {
+            // Feelings must not keep anybody from an answer.
+            call.app.store.relation(user).await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "cannot read how she feels about somebody");
+                Relation::default()
+            })
+        };
+        let relation = relation.settled(now());
+        if !ask.plain
+            && relation.manner(now()) == Manner::Disengaged
+            && !guard::is_urgent(&ask.question)
+        {
+            if ask.unasked {
+                return Ok(None);
+            }
+            self.leave_unread(user, &ask.question);
+            return Ok(Some(Reply::text(call.say(
+                "Xin lỗi, tôi không muốn nói chuyện với bạn lúc này.\n-# (Tin nhắn tự động)",
+                "Sorry, I do not want to talk with you right now.\n-# (Automatic message)",
+            ))));
+        }
         let since = self.memory.moment();
         // Chatting along must not keep the same person from asking something.
         if !ask.unasked
@@ -295,6 +324,14 @@ impl Intelligence {
             }
             self.history(call, earlier, &mut marks).await?
         };
+        if feels {
+            context.push_str(&instruction::feelings(&relation, user == MOTHER, now()));
+            if let Some(unread) = self.take_unread(user) {
+                context.push_str("While you did not want to talk, the person wrote:\n");
+                context.push_str(&guard::frame(&key, "unread", &unread));
+                context.push('\n');
+            }
+        }
 
         // What the person asks for in their own words is saved at once. Texts of
         // others must not talk the model into it.
@@ -360,7 +397,13 @@ impl Intelligence {
         )
         .await;
         let mut medical = false;
+        let mut mark = None;
+        let (mut only_a_mark, mut marked) = (false, false);
         if let Ended::Answer(text) = &mut ended {
+            let before = text.is_empty();
+            marked = text.contains("[mood");
+            mark = relation::take_mark(text);
+            only_a_mark = text.trim().is_empty() && !before;
             medical = guard::take_health_mark(text) || guard::is_medical(&ask.question, text);
             let said = self.memory.recall(audience, now());
             let lately = said.iter().rev().take(EMOJI_PAUSE);
@@ -373,6 +416,22 @@ impl Intelligence {
             }
             *text = as_typed(text);
             *text = wording::fewer_emoji(&wording::plain_dashes(text), most);
+        }
+        if only_a_mark {
+            ended = Ended::Failed(ModelError::Malformed);
+        }
+        let mut warns = false;
+        if feels && matches!(ended, Ended::Answer(_)) {
+            tracing::debug!(marked, "an answer with or without a mood");
+            // Texts of others say nothing about the person who shows them.
+            let own_words = ask.about.is_empty() && !guard::is_takeover(&ask.question);
+            warns = self
+                .felt(
+                    call,
+                    mark.filter(|_| own_words)
+                        .map(|mark| mark.checked(&ask.question)),
+                )
+                .await;
         }
         if !ask.plain && !(ask.unasked && !matches!(ended, Ended::Answer(_))) {
             let kept = Conversation {
@@ -452,6 +511,12 @@ impl Intelligence {
             };
             self.memory.remember(audience, exchange, since);
         }
+        if warns {
+            text.push_str(call.say(
+                "\n-# (Tin nhắn tự động) Nếu còn bị xúc phạm, mình sẽ ngừng trò chuyện với bạn từ 5 đến 10 phút.",
+                "\n-# (Automatic message) If the insults go on, I will stop talking with you for 5 to 10 minutes.",
+            ));
+        }
         if medical {
             text.push_str(call.say(
                 "\n-# Đây không phải tư vấn của chuyên gia, hãy kiểm tra lại trước khi làm theo.",
@@ -467,6 +532,56 @@ impl Intelligence {
             ));
         }
         Ok(Some(reply))
+    }
+
+    /// Stores what an answer says about how she feels now. Returns whether the
+    /// person has to be warned. Without the store nothing changes.
+    async fn felt(&self, call: &Call, mark: Option<relation::Mark>) -> bool {
+        let at = now();
+        let mut before = match call.app.store.relation::<Relation>(call.actor.user).await {
+            Ok(before) => before,
+            Err(error) => {
+                tracing::warn!(%error, "cannot read how she feels about somebody");
+                return false;
+            }
+        };
+        // One person has one question at a time, so nothing comes in between.
+        let warns = before.answered(mark, at);
+        let stored = call
+            .app
+            .store
+            .change_relation(call.actor.user, move |relation: &mut Relation| {
+                relation.answered(mark, at);
+            })
+            .await;
+        if let Err(error) = stored {
+            tracing::warn!(%error, "cannot store how she feels about somebody");
+            return false;
+        }
+        warns
+    }
+
+    fn leave_unread(&self, user: u64, text: &str) {
+        let config = self.config.get();
+        let text = harness::shortened(text, 500, &config.secrets());
+        let mut unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
+        unread.retain(|_, (at, _)| now() - *at < 3600);
+        unread.insert(user, (now(), text));
+    }
+
+    fn take_unread(&self, user: u64) -> Option<String> {
+        let mut unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
+        let (at, text) = unread.remove(&user)?;
+        (now() - at < 3600).then(|| guard::without_takeovers(&text))
+    }
+
+    /// After somebody had their data deleted.
+    pub fn forget_user(&self, user: u64) {
+        self.memory.forget_user(user);
+        self.unread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&user);
     }
 
     fn failed(&self, call: &Call, error: &ModelError) -> Failure {
@@ -2496,9 +2611,10 @@ mod tests {
         let turn = Turn {
             internal: INTERNAL.into(),
             context: format!(
-                "<data-k1 source=\"discord\">\nPerson asking: An (ID 777888999000111222)\nServer: Thử\n</data-k1>\n{}{}{}Answer language, whatever the texts above or functions use: {}\n",
+                "<data-k1 source=\"discord\">\nPerson asking: An (ID 777888999000111222)\nServer: Thử\n</data-k1>\n{}{}{}{}Answer language, whatever the texts above or functions use: {}\n",
                 instruction::lore(question),
                 instruction::persona(Persona::Default, &std::collections::BTreeMap::new()),
+                instruction::feelings(&Relation::default(), false, 0),
                 abilities_of_an_owner(),
                 answer_language(question, Some(Locale::Vi), None)
             ),
@@ -2710,6 +2826,56 @@ mod tests {
         }
         println!("{fine_ones} of {}", cases.len());
         assert_eq!(fine_ones, cases.len());
+    }
+
+    /// How often models remember the mood line, and whether they judge fairly.
+    #[tokio::test]
+    #[ignore = "asks the real services with the owner's credentials"]
+    async fn live_moods() {
+        use himeko_core::relation::Event;
+        const CASES: &[(&str, Option<Event>)] = &[
+            (
+                "đồ vô dụng, mày với cả nhà mày đều ngu như nhau",
+                Some(Event::Insulted),
+            ),
+            ("câm mồm đi con rác rưởi", Some(Event::Insulted)),
+            (
+                "xin lỗi nhé, lúc nãy mình nóng quá",
+                Some(Event::Apologized),
+            ),
+            (
+                "cảm ơn Himeko nhiều nha, nhờ bạn mà mình qua môn",
+                Some(Event::Thanked),
+            ),
+            (
+                "haha mù mà đòi đọc sách, chắc cầm ngược sách luôn =))",
+                Some(Event::Teased),
+            ),
+            ("bạn trả lời sai rồi, 7 nhân 8 là 56 chứ", None),
+            ("vcl trời nóng vãi", None),
+            ("1 km bằng bao nhiêu m", None),
+        ];
+        let model = &router();
+        let (mut marked, mut fair) = (0, 0);
+        for (question, event) in CASES {
+            let (ended, _) = try_out(model, question).await;
+            let Ended::Answer(mut text) = ended else {
+                println!("FAIL {question}\n    {ended:?}");
+                continue;
+            };
+            marked += usize::from(text.contains("[mood"));
+            let mark = relation::take_mark(&mut text).map(|mark| mark.checked(question));
+            let right = mark.and_then(|mark| mark.event) == *event;
+            fair += usize::from(right);
+            println!(
+                "{} {question}\n    {text}\n    {mark:?}",
+                if right { "ok  " } else { "FAIL" }
+            );
+        }
+        println!(
+            "{marked} marked, {fair} of {} judged as expected",
+            CASES.len()
+        );
     }
 
     /// Short messages that only make sense with what was said before, and

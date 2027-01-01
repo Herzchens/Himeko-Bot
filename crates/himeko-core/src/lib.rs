@@ -10,6 +10,7 @@ pub mod maps;
 pub mod participation;
 pub mod policy;
 pub mod prefix;
+pub mod relation;
 pub mod sanction;
 pub mod search;
 pub mod settings;

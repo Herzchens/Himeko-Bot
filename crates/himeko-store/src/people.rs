@@ -87,6 +87,7 @@ macro_rules! settings {
 impl Store {
     settings!(server_settings, change_server, "server_settings", "server");
     settings!(user_settings, change_user, "user_settings", "user");
+    settings!(relation, change_relation, "relation", "user");
 
     pub async fn sanctions(&self) -> Result<Vec<(u64, Record)>> {
         self.call(|connection| {
@@ -274,7 +275,13 @@ impl Store {
     pub async fn forget_user(&self, user: u64, day: i64) -> Result<usize> {
         self.write(move |tx| {
             let mut removed = 0;
-            for table in ["user_settings", "entry", "memory", "conversation"] {
+            for table in [
+                "user_settings",
+                "relation",
+                "entry",
+                "memory",
+                "conversation",
+            ] {
                 removed += tx.execute(&format!("DELETE FROM {table} WHERE user = ?1"), [user])?;
             }
             removed += tx.execute(

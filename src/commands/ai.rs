@@ -459,7 +459,7 @@ async fn whisper(call: &Call) -> Answer {
 }
 
 async fn forget(call: &Call) -> Answer {
-    call.app.intelligence.memory.forget_user(call.actor.user);
+    call.app.intelligence.forget_user(call.actor.user);
     call.app.store.forget_conversations(call.actor.user).await?;
     Ok(Reply::text(call.say(
         "Mình quên hết những gì bạn vừa kể rồi.",
@@ -570,7 +570,7 @@ async fn refresh(call: &Call) -> Result<(), Failure> {
 
 async fn unlearn_all(call: &Call) -> Answer {
     let removed = call.app.store.forget_memories(call.actor.user).await?;
-    call.app.intelligence.memory.forget_user(call.actor.user);
+    call.app.intelligence.forget_user(call.actor.user);
     refresh(call).await?;
     Ok(Reply::text(format!(
         "{} {removed}.",
