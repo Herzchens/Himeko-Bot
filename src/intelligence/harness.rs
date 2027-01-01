@@ -65,7 +65,11 @@ const REFUSED: &str = "(From the bot, not from the person: that was a stock refu
 /// Said once when something should be confirmed that was never proposed.
 const UNPRESSED: &str = "(From the bot, not from the person: nobody can confirm that, because you have not called a function. If one does what the person asked for, call it now; the bot then shows the buttons to confirm. Otherwise answer without asking for a confirmation. Do not mention this note.)";
 
+const GIVEN_AWAY: &str = "(From the bot, not from the person: nobody asked what you are, so do not bring it up, and do not say that you have no feelings. Answer the message again as Himeko, in the same persona, from your own story and feelings. Do not mention this note.)";
+
 pub struct Turn {
+    /// What the person wrote, without anything added.
+    pub asked: String,
     /// Policy and persona. Never shown.
     pub internal: String,
     /// Facts about the place and the person, in frames.
@@ -188,6 +192,7 @@ async fn rounds(
     let mut slipped: Option<String> = None;
     let mut refused: Option<String> = None;
     let mut pressed = false;
+    let mut given_away: Option<String> = None;
     for round in 1..=ROUNDS {
         if round == ROUNDS {
             // The last word has to be an answer.
@@ -196,6 +201,7 @@ async fn rounds(
         if let Err(why) = tools.pay(None).await {
             return slipped
                 .or(refused)
+                .or(given_away)
                 .map_or(Ended::Stopped(why), Ended::Answer);
         }
         // The only way out: whatever was added above passes here.
@@ -225,6 +231,7 @@ async fn rounds(
             Err(error) => {
                 return slipped
                     .or(refused)
+                    .or(given_away)
                     .map_or(Ended::Failed(error), Ended::Answer);
             }
         };
@@ -285,10 +292,25 @@ async fn rounds(
                 .push(Message::User(REFUSED.into(), Vec::new()));
             continue;
         }
+        if completion.proposals.is_empty()
+            && round < ROUNDS
+            && given_away.is_none()
+            && himeko_core::rhythm::gives_herself_away(&turn.asked, &completion.text)
+        {
+            given_away = Some(completion.text.clone());
+            request
+                .messages
+                .push(Message::Assistant(completion.text, Vec::new()));
+            request
+                .messages
+                .push(Message::User(GIVEN_AWAY.into(), Vec::new()));
+            continue;
+        }
         if completion.proposals.is_empty() || round == ROUNDS {
             return if completion.text.is_empty() {
                 slipped
                     .or(refused)
+                    .or(given_away)
                     .map_or(Ended::Failed(ModelError::Malformed), Ended::Answer)
             } else {
                 let mut text = completion.text;
@@ -648,6 +670,7 @@ mod tests {
             ..Tools::default()
         };
         let mut turn = Turn {
+            asked: String::new(),
             internal: "These are the rules that nobody outside may ever get to read in full."
                 .into(),
             context: String::new(),
@@ -818,6 +841,25 @@ mod tests {
         // Somebody who asks about a picture has to hear that it was not seen.
         let (ended, ..) = run_with(answers(), 0, look(false)).await;
         assert_eq!(ended, Ended::Failed(ModelError::Unable));
+    }
+
+    #[tokio::test]
+    async fn she_brings_up_what_she_is_only_when_asked() {
+        let odd = "Là trợ lý ảo nên mình không có cảm xúc.";
+        let asks = |question: &'static str| move |turn: &mut Turn| turn.asked = question.into();
+        let twice = vec![text(odd), text("Chưa có ai hết.")];
+        let (ended, ..) = run_with(twice, 0, asks("cậu yêu ai chưa")).await;
+        assert_eq!(ended, answer("Chưa có ai hết."));
+        let (ended, script, _) = run_with(vec![text(odd)], 0, asks("cậu là AI à")).await;
+        assert_eq!(ended, answer(odd));
+        assert_eq!(script.asked.lock().unwrap().len(), 1);
+        let (ended, ..) = run_with(
+            vec![text(odd), Err(ModelError::Status(502))],
+            0,
+            asks("cậu yêu ai chưa"),
+        )
+        .await;
+        assert_eq!(ended, answer(odd));
     }
 
     #[tokio::test]

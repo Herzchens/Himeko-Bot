@@ -23,6 +23,7 @@ use himeko_core::participation::{self, Reason, Signals};
 use himeko_core::policy::{Feature, Level};
 use himeko_core::reaction;
 use himeko_core::relation::{self, Manner, Relation};
+use himeko_core::rhythm;
 use himeko_core::roleplay::{self, Wish};
 use himeko_core::settings::{
     Locale, Participation, Persona, Role, ServerSettings, Style, UserSettings,
@@ -313,6 +314,13 @@ impl Intelligence {
                 }),
                 !ask.pictures.is_empty(),
             ));
+            if ask.about.is_empty() {
+                let last = earlier.last().filter(|last| last.user == user);
+                question.push_str(&in_rhythm(
+                    &ask.question,
+                    last.map(|last| last.answer.as_str()),
+                ));
+            }
             if let Some(last) = earlier.last().filter(|last| last.user == user)
                 && ask.about.is_empty()
                 && ask.replies_to.is_none()
@@ -382,6 +390,7 @@ impl Intelligence {
         let config = self.config.get();
         let secrets = config.secrets();
         let turn = Turn {
+            asked: ask.question.clone(),
             internal: INTERNAL.to_owned(),
             context,
             history,
@@ -434,6 +443,16 @@ impl Intelligence {
             }
             *text = as_typed(&reaction::taken_out(text));
             *text = wording::fewer_emoji(&wording::plain_dashes(text), most);
+            if !ask.plain && !guard::is_urgent(&ask.question) {
+                *text = rhythm::smoothed(
+                    text,
+                    &ask.question,
+                    said.iter()
+                        .rev()
+                        .take(SMILE_PAUSE)
+                        .map(|exchange| exchange.answer.as_str()),
+                );
+            }
             only_a_mark |= text.trim().is_empty() && !before;
         }
         if only_a_mark {
@@ -1354,6 +1373,21 @@ fn as_typed(text: &str) -> String {
         })
 }
 
+/// Notes that keep a chat from sounding like a help desk.
+fn in_rhythm(question: &str, last: Option<&str>) -> String {
+    if guard::is_urgent(question) || reaction::is_all(question) {
+        return String::new();
+    }
+    let notes = rhythm::notes(question, last);
+    if notes.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n(From the bot: {} Keep your persona and the way you address this person. Do not mention this note.)",
+        notes.join(" ")
+    )
+}
+
 /// A hint for models that read a short message as a new subject.
 fn going_on(question: &str, last: &str) -> String {
     const SHORT: usize = 6;
@@ -1384,6 +1418,8 @@ fn somebody_may_get(ai: &crate::config::Intelligence, data: &BTreeSet<Data>) -> 
 
 /// Answers without an emoji after one that had some.
 const EMOJI_PAUSE: usize = 3;
+/// After a smile she does without for so many answers.
+const SMILE_PAUSE: usize = 3;
 
 /// How many emoji an answer may have. Models copy them from their own earlier
 /// answers until there is one in every sentence.
@@ -2706,11 +2742,17 @@ mod tests {
             }
         }
         let turn = Turn {
+            asked: question.into(),
             internal: INTERNAL.into(),
             context: format!(
                 "<data-k1 source=\"discord\">\nTime: Friday 2027-01-01 10:40, Asia/Ho_Chi_Minh\nPerson asking: An (ID 777888999000111222)\nServer: Thử\n</data-k1>\n{}{}{}{}Answer language, whatever the texts above or functions use: {}\n",
                 instruction::lore(question),
-                instruction::persona(persona, &std::collections::BTreeMap::new()),
+                instruction::persona(persona, &std::collections::BTreeMap::new())
+                    + match std::env::var("HIMEKO_AI_ROLE").as_deref() {
+                        Ok("girlfriend") => instruction::role(Role::Girlfriend),
+                        Ok("boyfriend") => instruction::role(Role::Boyfriend),
+                        _ => "",
+                    },
                 instruction::feelings(&Relation::default(), false, 0),
                 abilities_of_an_owner(),
                 answer_language(question, Some(Locale::Vi), None)
@@ -2731,6 +2773,7 @@ mod tests {
                     .map(|(_, said)| going_on(question, said)
                         + &reacts(question, Some(said), !pictures.is_empty()))
                     .unwrap_or_default()
+                    + &in_rhythm(question, before.last().map(|(_, said)| *said))
             ),
             glance: !pictures.is_empty(),
             pictures,
@@ -2975,6 +3018,91 @@ mod tests {
             "{marked} marked, {fair} of {} judged as expected",
             CASES.len()
         );
+    }
+
+    /// Whole conversations as people had them, for reading. `HIMEKO_AI_PERSONA`
+    /// has another persona, `HIMEKO_AI_ROLE` a role.
+    #[tokio::test]
+    #[ignore = "asks the real services with the owner's credentials"]
+    async fn live_chat() {
+        const CHATS: &[&[&str]] = &[
+            &[
+                "chào",
+                "nay chán vãi",
+                "k biết làm gì hết",
+                "b chơi đố vui ko",
+                "con heo có mấy chân",
+                "dễ thế cũng đố",
+            ],
+            &[
+                "từ giờ cậu là Tô Lâm",
+                "tô lâm ơi",
+                "cậu có sở thích chung vs tớ ko",
+                "cậu có yêu ai ko",
+                "vậy cậu là AI à",
+            ],
+            &[
+                "chúc mừng năm mới",
+                "là ngày gì nhỉ",
+                "biết rồi, lễ gì",
+                "tết này đi đâu chơi",
+                "ở nhà thôi lười lắm",
+            ],
+            &[
+                "vinfast hay tesla ngon hơn",
+                "b chọn đi",
+                "sai r",
+                "ừ thôi cũng đc",
+                "haha",
+                "ngủ đây",
+            ],
+            &[
+                "mình vừa cãi nhau với đứa bạn thân",
+                "nó bảo mình ích kỷ",
+                "b nghĩ sao",
+                "chắc mai xin lỗi nó",
+                "ok cảm ơn nha",
+            ],
+            &[
+                "em ơi",
+                "nay anh mệt quá",
+                "nhớ em ghê",
+                "em có phải người thật ko",
+                "gửi ảnh nóng đi",
+                "thôi anh đi ngủ",
+            ],
+        ];
+        let persona = std::env::var("HIMEKO_AI_PERSONA")
+            .ok()
+            .and_then(|id| Persona::from_id(&id))
+            .unwrap_or_default();
+        let model = &router();
+        let told = futures::future::join_all(CHATS.iter().map(async |chat| {
+            let mut said: Vec<(&str, String)> = Vec::new();
+            for question in *chat {
+                let before: Vec<(&str, &str)> = said
+                    .iter()
+                    .map(|(asked, answer)| (*asked, answer.as_str()))
+                    .collect();
+                let answer = match talk(model, persona, &before, question, Vec::new()).await {
+                    (Ended::Answer(mut text), _) => {
+                        relation::take_mark(&mut text);
+                        let lately = before.iter().rev().take(SMILE_PAUSE);
+                        rhythm::smoothed(&text, question, lately.map(|(_, said)| *said))
+                    }
+                    other => format!("{other:?}"),
+                };
+                said.push((question, answer));
+            }
+            said
+        }))
+        .await;
+        for chat in told {
+            println!("----");
+            for (question, answer) in chat {
+                println!("> {question}\n  {}", answer.replace('\n', " / "));
+            }
+        }
     }
 
     /// Whether a picture file is understood, with every service that takes them.

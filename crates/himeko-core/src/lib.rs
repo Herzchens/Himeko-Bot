@@ -12,6 +12,7 @@ pub mod policy;
 pub mod prefix;
 pub mod reaction;
 pub mod relation;
+pub mod rhythm;
 pub mod roleplay;
 pub mod sanction;
 pub mod search;
