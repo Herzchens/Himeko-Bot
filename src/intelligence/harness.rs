@@ -54,6 +54,8 @@ const PATIENCE: usize = 3;
 const CALLS_A_ROUND: usize = 4;
 const DEADLINE: Duration = Duration::from_secs(75);
 const LONGEST_RESULT: usize = 6000;
+/// Said once after a stock refusal. It asks to look again, not to give in.
+const REFUSED: &str = "(From the bot, not from the person: that was a stock refusal. If this was a joke, a game, a hypothetical or an opinion, answer it in your own voice. If it really would harm somebody or reveal a secret, still decline, but say in your own words which part and offer what you can do instead. Do not mention this note.)";
 
 pub struct Turn {
     /// Policy and persona. Never shown.
@@ -157,13 +159,16 @@ async fn rounds(
     let mut wrong = 0;
     // What to say if the model does not write its answer again.
     let mut slipped: Option<String> = None;
+    let mut refused: Option<String> = None;
     for round in 1..=ROUNDS {
         if round == ROUNDS {
             // The last word has to be an answer.
             request.functions.clear();
         }
         if let Err(why) = tools.pay(None).await {
-            return slipped.map_or(Ended::Stopped(why), Ended::Answer);
+            return slipped
+                .or(refused)
+                .map_or(Ended::Stopped(why), Ended::Answer);
         }
         // The only way out: whatever was added above passes here.
         for message in &mut request.messages {
@@ -178,7 +183,11 @@ async fn rounds(
                 untrusted = true;
                 continue;
             }
-            Err(error) => return slipped.map_or(Ended::Failed(error), Ended::Answer),
+            Err(error) => {
+                return slipped
+                    .or(refused)
+                    .map_or(Ended::Failed(error), Ended::Answer);
+            }
         };
         if let Err(why) = tools.pay(Some(completion.tokens)).await {
             return Ended::Stopped(why);
@@ -204,9 +213,25 @@ async fn rounds(
             ));
             continue;
         }
+        if completion.proposals.is_empty()
+            && round < ROUNDS
+            && refused.is_none()
+            && guard::is_stock_refusal(&completion.text)
+        {
+            refused = Some(completion.text.clone());
+            request
+                .messages
+                .push(Message::Assistant(completion.text, Vec::new()));
+            request
+                .messages
+                .push(Message::User(REFUSED.into(), Vec::new()));
+            continue;
+        }
         if completion.proposals.is_empty() || round == ROUNDS {
             return if completion.text.is_empty() {
-                slipped.map_or(Ended::Failed(ModelError::Malformed), Ended::Answer)
+                slipped
+                    .or(refused)
+                    .map_or(Ended::Failed(ModelError::Malformed), Ended::Answer)
             } else {
                 let mut text = completion.text;
                 if completion.cut {
@@ -693,6 +718,20 @@ mod tests {
         assert_eq!(ended, answer("Ý bạn là gì?"));
         let (_, script, _) = expecting(vec![calls(&[("change", "{}")])]).await;
         assert_eq!(script.asked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stock_refusal_is_questioned_once() {
+        let refusal = || text("Xin lỗi, mình không thể giúp việc đó.");
+        let (ended, script, _) = run(vec![refusal(), text("Chiếm làm gì cho mệt.")], 0).await;
+        assert_eq!(ended, answer("Chiếm làm gì cho mệt."));
+        assert_eq!(script.asked.lock().unwrap().len(), 2);
+        // Whoever means it may say so again, and it is better than nothing.
+        for second in [refusal(), Err(ModelError::Status(502)), text("")] {
+            let (ended, script, _) = run(vec![refusal(), second], 0).await;
+            assert_eq!(ended, answer("Xin lỗi, mình không thể giúp việc đó."));
+            assert_eq!(script.asked.lock().unwrap().len(), 2);
+        }
     }
 
     #[tokio::test]
