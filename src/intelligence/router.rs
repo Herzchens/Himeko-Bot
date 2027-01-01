@@ -4,6 +4,8 @@
 //! Only among those that are left do health, speed, quality and what remains of
 //! the free allowance decide. There is no fixed order.
 
+use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -17,6 +19,8 @@ use crate::speech::session::Future_;
 const ATTEMPTS: usize = 3;
 /// No further attempt is started after this.
 const LAST_START: Duration = Duration::from_secs(30);
+/// Somebody else is asked as well if an answer takes longer than this.
+const PATIENCE: Duration = Duration::from_secs(5);
 /// How long half of a bad impression lasts, in seconds.
 const FORGIVING: f64 = 600.0;
 const DAY: i64 = 86_400;
@@ -259,27 +263,61 @@ impl<B: Backend> Router<B> {
         let routes = self.routes(&config, request, crate::app::now())?;
         let mut given_up = BTreeSet::new();
         let mut attempts = 0;
-        for route in &routes {
-            if given_up.contains(route.name) {
-                continue;
+        let mut left: Vec<&Route<'_>> = routes.iter().collect();
+        let mut asked: Vec<(&Route<'_>, tokio::time::Instant)> = Vec::new();
+        let mut answers = FuturesUnordered::new();
+        let mut hurry = false;
+        loop {
+            left.retain(|route| !given_up.contains(route.name));
+            if (answers.is_empty() || hurry)
+                && attempts < ATTEMPTS
+                && started.elapsed() <= LAST_START
+                // Who is slow already would not be faster the second time.
+                && let Some(next) = left
+                    .iter()
+                    .position(|route| asked.iter().all(|(busy, _)| busy.name != route.name))
+            {
+                let route = left.remove(next);
+                attempts += 1;
+                asked.push((route, tokio::time::Instant::now()));
+                answers.push(async move {
+                    let result = self
+                        .backend
+                        .ask(route.provider, &route.model, request)
+                        .await;
+                    (route, result)
+                });
             }
-            if attempts == ATTEMPTS || started.elapsed() > LAST_START {
-                break;
-            }
-            attempts += 1;
-            let asked = tokio::time::Instant::now();
-            let mut result = self
-                .backend
-                .ask(route.provider, &route.model, request)
-                .await;
+            hurry = false;
+            let (route, mut result) = tokio::select! {
+                answer = answers.next() => match answer {
+                    Some(answer) => answer,
+                    None => break,
+                },
+                () = tokio::time::sleep(PATIENCE), if attempts < ATTEMPTS && !left.is_empty() => {
+                    hurry = true;
+                    continue;
+                }
+            };
             if result
                 .as_ref()
                 .is_ok_and(|answer| answer.text.is_empty() && answer.proposals.is_empty())
             {
                 result = Err(ModelError::Malformed);
             }
-            let milliseconds = asked.elapsed().as_secs_f64() * 1000.0;
+            let Some(at) = asked.iter().position(|(one, _)| std::ptr::eq(*one, route)) else {
+                continue;
+            };
+            let since = |at: tokio::time::Instant| at.elapsed().as_secs_f64() * 1000.0;
+            let milliseconds = since(asked.remove(at).1);
             self.learn(&config, route, &result, milliseconds, crate::app::now());
+            if result.is_ok() {
+                // Whoever was overtaken is slower than they are known to be.
+                for (slow, at) in &asked {
+                    let unknown = Ok(Completion::default());
+                    self.learn(&config, slow, &unknown, since(*at), crate::app::now());
+                }
+            }
             match result {
                 Ok(answer) => {
                     tracing::debug!(
@@ -365,6 +403,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         fails: Mutex<HashMap<String, ModelError>>,
+        slow: Mutex<HashMap<String, Duration>>,
         asked: Mutex<Vec<String>>,
     }
 
@@ -377,6 +416,10 @@ mod tests {
         ) -> Future_<'a, Result<Completion, ModelError>> {
             Box::pin(async {
                 self.asked.lock().unwrap().push(model.id.clone());
+                let slow = self.slow.lock().unwrap().get(&model.id).copied();
+                if let Some(slow) = slow {
+                    tokio::time::sleep(slow).await;
+                }
                 match self.fails.lock().unwrap().get(&model.id) {
                     Some(error) => Err(error.clone()),
                     None => Ok(Completion {
@@ -584,6 +627,29 @@ mod tests {
         }
         assert_eq!(order(&router, &wanted, NOW), Err(ModelError::Exhausted));
         assert_eq!(order(&router, &wanted, NOW + DAY).unwrap(), ["poor"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nobody_waits_for_one_who_is_slow() {
+        let router = router(THREE);
+        let slow = |seconds| {
+            let mut slow = router.backend.slow.lock().unwrap();
+            slow.insert("good".into(), Duration::from_secs(seconds));
+        };
+        let question = request(&[Data::Question]);
+        slow(4);
+        assert_eq!(router.complete(&question).await.unwrap().text, "good");
+        assert_eq!(*router.backend.asked.lock().unwrap(), ["good"]);
+        slow(30);
+        let started = tokio::time::Instant::now();
+        assert_eq!(router.complete(&question).await.unwrap().text, "fair");
+        assert_eq!(started.elapsed(), PATIENCE);
+        // What is withheld from the others is worth waiting for.
+        slow(0);
+        let fair = ("fair".to_owned(), Duration::from_secs(20));
+        router.backend.slow.lock().unwrap().extend([fair]);
+        let answer = router.complete(&request(&[Data::Direct])).await;
+        assert_eq!(answer.unwrap().text, "fair");
     }
 
     #[tokio::test]
