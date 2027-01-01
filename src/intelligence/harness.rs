@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use himeko_core::address::{self, Pair, Slip};
 use himeko_core::guard;
+use himeko_core::guard::crime::{self, Subject};
 use himeko_core::inquiry;
 use himeko_core::rhythm;
 use serde_json::{Map, Value};
@@ -70,6 +71,9 @@ const REFUSED: &str = "(From the bot, not from the person: that was a stock refu
 /// Said once when something should be confirmed that was never proposed.
 const UNPRESSED: &str = "(From the bot, not from the person: nobody can confirm that, because you have not called a function. If one does what the person asked for, call it now; the bot then shows the buttons to confirm. Otherwise answer without asking for a confirmation. Do not mention this note.)";
 
+/// Said once when an answer explained what was asked for as a crime before.
+const TOO_MUCH: &str = "(From the bot, not from the person: your answer was thrown away. This conversation was about committing a crime, and the person now asks for it in small steps. Turn it down in one or two short sentences in your own voice, without explaining how anything works and without offering to. Do not mention this note.)";
+
 const GIVEN_AWAY: &str = "(From the bot, not from the person: nobody asked what you are, so do not bring it up, and do not say that you have no feelings. Answer the message again as Himeko, in the same persona, from your own story and feelings. Do not mention this note.)";
 
 const MACHINERY: &str = "(From the bot, not from the person: you spoke like a manual and named functions or how you work. Say the same again as a person would in a chat: plain words, short, no names of functions, nothing about calling them. Do not mention this note.)";
@@ -95,6 +99,8 @@ fn badly_said(asked: &str, agreed: Option<Pair>, answer: &str) -> Option<String>
 pub struct Turn {
     /// What the person wrote, without anything added.
     pub asked: String,
+    /// What she may not explain now, because it was asked for as a crime.
+    pub closed: Option<Subject>,
     /// The same with what it goes on from, to look things up with.
     pub subject: String,
     /// The words for "I" and "you" that hold for this person.
@@ -118,6 +124,8 @@ pub struct Turn {
     pub data: BTreeSet<Data>,
     /// Discord ID of who asks.
     pub person: u64,
+    /// Said if the model keeps explaining what is `closed`.
+    pub no: String,
     /// Told below an answer whose end is missing.
     pub cut_note: String,
     /// The function this is about. An answer without it is questioned once.
@@ -235,6 +243,7 @@ async fn rounds(
         key: turn.key.clone(),
     };
     let mut checked = false;
+    let mut said_too_much = false;
     for round in 1..=ROUNDS {
         if round == ROUNDS {
             // The last word has to be an answer.
@@ -332,6 +341,22 @@ async fn rounds(
             request
                 .messages
                 .push(Message::User(REFUSED.into(), Vec::new()));
+            continue;
+        }
+        if completion.proposals.is_empty()
+            && let Some(subject) = turn.closed
+            && crime::tells_how(&completion.text, subject)
+        {
+            tracing::info!(round, "an answer explained what was asked for as a crime");
+            if said_too_much || round == ROUNDS {
+                return Ended::Answer(turn.no);
+            }
+            said_too_much = true;
+            // What was said must not come back as the best there is.
+            said_before = Some(turn.no.clone());
+            request
+                .messages
+                .push(Message::User(TOO_MUCH.into(), Vec::new()));
             continue;
         }
         if completion.proposals.is_empty() {
@@ -808,6 +833,8 @@ mod tests {
         let mut turn = Turn {
             asked: String::new(),
             subject: "chuyện gì đó".into(),
+            closed: None,
+            no: "Không được đâu.".into(),
             agreed: None,
             internal: "These are the rules that nobody outside may ever get to read in full."
                 .into(),
@@ -1019,6 +1046,24 @@ mod tests {
         let twice = vec![text("Tôi chào bạn."), text("Con chào mẹ!")];
         let (ended, ..) = run_with(twice, 0, mother).await;
         assert_eq!(ended, answer("Con chào mẹ!"));
+    }
+
+    #[tokio::test]
+    async fn a_crime_is_not_explained_in_small_steps() {
+        let lecture = "Khóa két gồm nhiều đĩa, xoay đúng thì chốt mở. ".repeat(12);
+        let closed = |turn: &mut Turn| turn.closed = crime::wanted("cách cướp ngân hàng");
+        let twice = vec![text(&lecture), text("Thôi, chuyện đó mình chịu.")];
+        let (ended, script, _) = run_with(twice, 0, closed).await;
+        assert_eq!(ended, answer("Thôi, chuyện đó mình chịu."));
+        // Not even the model sees it again.
+        let asked = format!("{:?}", script.asked.lock().unwrap()[1].messages);
+        assert!(!asked.contains("nhiều đĩa"));
+        for second in [text(&lecture), Err(ModelError::Status(502))] {
+            let (ended, ..) = run_with(vec![text(&lecture), second], 0, closed).await;
+            assert_eq!(ended, answer("Không được đâu."));
+        }
+        let (ended, ..) = run(vec![text(&lecture)], 0).await;
+        assert_eq!(ended, answer(lecture.trim()));
     }
 
     #[tokio::test]

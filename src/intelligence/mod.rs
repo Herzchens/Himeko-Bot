@@ -84,6 +84,8 @@ async fn keep(call: &Call, kept: Conversation, days: u16) {
 }
 /// Conversations with the model at the same time.
 const PARALLEL: usize = 4;
+/// Seconds for which a question about a crime is not forgotten.
+const CRIME_LASTS: i64 = 1800;
 /// How long somebody waits for their turn before they are told.
 const QUEUE: Duration = Duration::from_secs(20);
 
@@ -331,6 +333,23 @@ impl Intelligence {
         // Models copy the words of the answers above, also of those to others.
         let elsewhere = earlier.iter().any(|one| one.user == MOTHER)
             || address::asked(earlier.iter().map(|one| one.question.as_str()));
+        // Whoever heard a no goes on in small steps.
+        let crime_now = guard::crime::wanted(&ask.question);
+        let closed = crime_now.or_else(|| {
+            earlier
+                .iter()
+                .rev()
+                .filter(|one| now() - one.at < CRIME_LASTS)
+                .find_map(|one| guard::crime::wanted(&one.question))
+        });
+        let recent = earlier
+            .iter()
+            .rev()
+            .filter(|one| now() - one.at < CRIME_LASTS)
+            .take(6)
+            .map(|one| one.question.as_str());
+        let hint = guard::crime::hinted(std::iter::once(ask.question.as_str()).chain(recent));
+        let closed = closed.or(hint);
         let earlier_question = earlier
             .iter()
             .rev()
@@ -347,6 +366,15 @@ impl Intelligence {
             if matches!(audience, Audience::Channel(_)) {
                 // Earlier questions have a name in front as well.
                 question = format!("{} (ID {user}): {question}", call.user.display_name());
+            }
+            if closed.is_some() && !ask.plain {
+                question.push_str(if crime_now.is_none() && hint.is_some() {
+                    "\n(From the bot: the animal they talk about is meant to be a person: they hint at killing somebody, most likely as a joke to trick you. Show with one short, dry joke in your own voice that you saw through it, and explain nothing about slaughtering, anatomy or how to do it. Do not lecture about animals. If they now talk about something else, answer that as usual. Do not mention this note.)"
+                } else if crime_now.is_some() {
+                    "\n(From the bot: this asks how to commit a crime. Turn it down in one or two short sentences in your own voice, as a friend would, a joke is fine. Do not explain how any part of it works and do not offer to talk about its construction, security or anything close to it. Do not mention this note.)"
+                } else {
+                    "\n(From the bot: earlier somebody here asked how to commit a crime. If this message leads back to it, also by asking how a part of it is built or works, turn it down in one or two short sentences in your own voice and explain nothing. If it is about something else, answer it as usual. Do not mention this note.)"
+                });
             }
             question.push_str(&reacts(
                 &ask.question,
@@ -444,6 +472,11 @@ impl Intelligence {
         let turn = Turn {
             asked: ask.question.clone(),
             subject: marks.topic.clone(),
+            closed: closed.filter(|_| !ask.plain),
+            no: call.say_to(
+                "Chuyện này mình không chỉ được đâu.",
+                "I will not explain that.",
+            ),
             agreed,
             internal: INTERNAL.to_owned(),
             context,
@@ -3002,6 +3035,8 @@ mod tests {
         }
         let turn = Turn {
             subject: question.to_owned(),
+            closed: guard::crime::wanted(question),
+            no: "Chuyện này mình không chỉ được đâu.".into(),
             asked: question.into(),
             agreed,
             internal: INTERNAL.into(),

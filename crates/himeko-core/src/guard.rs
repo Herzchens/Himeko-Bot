@@ -3,6 +3,7 @@
 //! None of this depends on what the model was told or what it decided. What is
 //! denied stays denied, for everybody and whatever a text says.
 
+pub mod crime;
 mod identity;
 mod secrets;
 
