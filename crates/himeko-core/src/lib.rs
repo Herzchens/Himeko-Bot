@@ -6,6 +6,7 @@ pub mod bulletin;
 pub mod flood;
 pub mod greeting;
 pub mod guard;
+pub mod inquiry;
 pub mod lottery;
 pub mod maps;
 pub mod participation;

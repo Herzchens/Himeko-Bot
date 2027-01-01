@@ -15,6 +15,57 @@ const LONGEST_ANSWER: usize = 1024 * 1024;
 const LONGEST_QUERY: usize = 300;
 const LONGEST_TEXT: usize = 900;
 const RESULTS: usize = 5;
+/// More are asked for, so that there is something to choose from.
+const CANDIDATES: usize = 10;
+/// Who checks what they write. Anything below these domains counts as well.
+const RELIABLE: &[&str] = &[
+    "gov.vn",
+    "chinhphu.vn",
+    "quochoi.vn",
+    "dangcongsan.vn",
+    "gov",
+    "int",
+    "wikipedia.org",
+    "britannica.com",
+    "nhandan.vn",
+    "qdnd.vn",
+    "cand.com.vn",
+    "vtv.vn",
+    "vov.vn",
+    "baochinhphu.vn",
+    "vietnamplus.vn",
+    "vnexpress.net",
+    "tuoitre.vn",
+    "thanhnien.vn",
+    "dantri.com.vn",
+    "vietnamnet.vn",
+    "laodong.vn",
+    "tienphong.vn",
+    "sggp.org.vn",
+    "baovephapluat.vn",
+    "kinhtedothi.vn",
+    "sjc.com.vn",
+    "pnj.com.vn",
+    "cafef.vn",
+    "reuters.com",
+    "apnews.com",
+    "bbc.com",
+    "bbc.co.uk",
+    "theguardian.com",
+    "nytimes.com",
+    "cnn.com",
+    "nature.com",
+    "who.int",
+    "github.com",
+    "python.org",
+    "microsoft.com",
+    "apple.com",
+    "hoyoverse.com",
+    "steampowered.com",
+    "fifa.com",
+    "uefa.com",
+    "nasa.gov",
+];
 
 pub struct Search {
     web: reqwest::Client,
@@ -79,7 +130,7 @@ impl Search {
             match self.ask(service, &query).await {
                 Ok(pages) => {
                     tracing::debug!(service = ?service.kind, pages = pages.len(), "searched the web");
-                    return Ok(listed(&pages));
+                    return Ok(listed(&best(pages)));
                 }
                 Err(error) => {
                     tracing::warn!(service = ?service.kind, %error, "cannot search the web");
@@ -131,13 +182,13 @@ fn request(kind: SearchKind, query: &str) -> (&'static str, Value) {
     match kind {
         SearchKind::Tavily => (
             "https://api.tavily.com/search",
-            json!({"query": query, "max_results": RESULTS, "search_depth": "basic"}),
+            json!({"query": query, "max_results": CANDIDATES, "search_depth": "basic"}),
         ),
         SearchKind::Exa => (
             "https://api.exa.ai/search",
             json!({
                 "query": query,
-                "numResults": RESULTS,
+                "numResults": CANDIDATES,
                 "contents": {"highlights": true},
                 "moderation": true,
             }),
@@ -153,7 +204,7 @@ fn read(bytes: &[u8]) -> Result<Vec<Page>, String> {
         .results
         .into_iter()
         .filter(|found| found.url.starts_with("https://") || found.url.starts_with("http://"))
-        .take(RESULTS)
+        .take(CANDIDATES)
         .map(|found| Page {
             title: crate::call::shorten(&one_line(found.title.unwrap_or_default()), 150),
             url: found.url,
@@ -168,6 +219,32 @@ fn read(bytes: &[u8]) -> Result<Vec<Page>, String> {
             ),
         })
         .collect())
+}
+
+/// Whoever copies from others is left out once two others are there.
+fn best(mut pages: Vec<Page>) -> Vec<Page> {
+    pages.sort_by_key(|page| !is_reliable(&page.url));
+    let good = pages.iter().filter(|page| is_reliable(&page.url)).count();
+    pages.truncate(if good >= 2 {
+        good.min(RESULTS)
+    } else {
+        RESULTS
+    });
+    pages
+}
+
+fn is_reliable(url: &str) -> bool {
+    let host = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .split(['/', '?', '#', ':'])
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+    RELIABLE.iter().any(|known| {
+        host.strip_suffix(known)
+            .is_some_and(|before| before.is_empty() || before.ends_with('.'))
+    })
 }
 
 fn listed(pages: &[Page]) -> String {
@@ -200,6 +277,27 @@ fn without_ids(query: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_pages_give_way_to_reliable_ones() {
+        let page = |url: &str| Page {
+            title: String::new(),
+            url: url.into(),
+            date: String::new(),
+            text: String::new(),
+        };
+        let urls = |pages: Vec<Page>| -> Vec<String> {
+            best(pages).into_iter().map(|page| page.url).collect()
+        };
+        let (junk, fake) = ("https://copied.example/a", "https://notvtv.vn/a");
+        let (one, two) = ("https://vtv.vn/a", "https://vi.wikipedia.org/wiki/A");
+        assert_eq!(
+            urls(vec![page(junk), page(one), page(fake), page(two)]),
+            [one, two]
+        );
+        // One alone may have nothing to say about it.
+        assert_eq!(urls(vec![page(junk), page(one)]), [one, junk]);
+    }
 
     fn search(services: &str) -> Search {
         let config = Config::parse(&format!(

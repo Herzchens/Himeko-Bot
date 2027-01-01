@@ -29,13 +29,13 @@ use himeko_core::roleplay::{self, Wish};
 use himeko_core::settings::{
     Locale, Participation, Persona, Role, ServerSettings, Style, UserSettings,
 };
-use himeko_core::{guard, search, wording};
+use himeko_core::{guard, inquiry, search, wording};
 use himeko_store::{Conversation, Usage};
 use serde_json::{Map, Value, json};
 use serenity::all::{ChannelId, Context, GetMessages, Message as Written, MessageId, UserId};
 use tokio::sync::Semaphore;
 
-use self::harness::{Ended, FIND, Outcome, Toolbox, Turn};
+use self::harness::{Ended, FIND, Outcome, Toolbox, Turn, WEB};
 use self::instruction::{CHAT_STYLE, INTERNAL, MOTHER, SILENT, unasked};
 use self::memory::{Audience, Exchange, Memory, Overheard};
 use self::provider::{Function, Http, Message, Model, ModelError};
@@ -129,6 +129,8 @@ pub struct Ask {
 
 /// What is known about the texts of a turn.
 struct Marks {
+    /// Names the frames of this turn.
+    key: String,
     /// What to look things up with.
     topic: String,
     untrusted: bool,
@@ -310,6 +312,7 @@ impl Intelligence {
         let key = format!("{:08x}", rand::random::<u32>());
         let earlier = self.memory.recall(audience, now());
         let mut marks = Marks {
+            key: key.clone(),
             topic: topic(&ask.question, user, &earlier),
             untrusted: ask.about.iter().any(|(_, text)| guard::is_takeover(text)),
             data: BTreeSet::from([Data::Question]),
@@ -328,6 +331,11 @@ impl Intelligence {
         // Models copy the words of the answers above, also of those to others.
         let elsewhere = earlier.iter().any(|one| one.user == MOTHER)
             || address::asked(earlier.iter().map(|one| one.question.as_str()));
+        let earlier_question = earlier
+            .iter()
+            .rev()
+            .find(|one| one.user == user)
+            .map(|one| one.question.clone());
         let mut question = question(&ask, &key);
         let mut context = self
             .context(call, &settings, &own, &ask, &key, &mut marks)
@@ -409,6 +417,14 @@ impl Intelligence {
                 hands.know(text);
             }
         }
+        if feels && ask.about.is_empty() && ask.pictures.is_empty() {
+            let before = earlier_question.as_deref();
+            if let Some(query) = inquiry::to_look_up(&ask.question, before)
+                && !is_somebody_here(call, &query)
+            {
+                context.push_str(&hands.who(&query, &mut marks).await);
+            }
+        }
         let functions = if ask.plain || ask.unasked {
             Vec::new()
         } else {
@@ -427,6 +443,7 @@ impl Intelligence {
         let secrets = config.secrets();
         let turn = Turn {
             asked: ask.question.clone(),
+            subject: marks.topic.clone(),
             agreed,
             internal: INTERNAL.to_owned(),
             context,
@@ -1330,6 +1347,21 @@ fn nonce(message: u64, accepted: bool) -> serenity::all::Nonce {
     }
 }
 
+/// Whether a query names a member of the server, whom the web need not know about.
+fn is_somebody_here(call: &Call, query: &str) -> bool {
+    let name = query.trim_start_matches("tiểu sử ");
+    call.actor
+        .server
+        .and_then(|server| call.context.cache.guild(server))
+        .is_some_and(|guild| {
+            guild.members.values().any(|member| {
+                [member.display_name(), &member.user.name]
+                    .iter()
+                    .any(|known| known.to_lowercase() == name)
+            })
+        })
+}
+
 /// Who shares the memory of a conversation.
 fn audience(call: &Call, ask: &Ask) -> Audience {
     if ask.private || call.actor.server.is_none() {
@@ -1965,7 +1997,6 @@ struct Hands<'a> {
 
 const RECENT: &str = "read_recent_messages";
 const KNOWLEDGE: &str = "search_server_knowledge";
-const WEB: &str = "web_search";
 /// Searches in one turn, so that no text can talk her into many.
 const SEARCHES: u32 = 2;
 const MEMORY: &str = "memory_add";
@@ -2243,6 +2274,27 @@ impl<'a> Hands<'a> {
             },
             Err(why) => Outcome::Denied(why),
         }
+    }
+
+    /// What the web says about a question, before the model answers from memory.
+    async fn who(&self, query: &str, marks: &mut Marks) -> String {
+        const PATIENCE: Duration = Duration::from_secs(6);
+        // Old pages also say who somebody is "now".
+        let year = jiff::Timestamp::from_second(now())
+            .map(|time| time.strftime("%Y").to_string())
+            .ok()
+            .filter(|_| !query.starts_with("tiểu sử "));
+        let query = year.map_or(query.to_owned(), |year| format!("{query} {year}"));
+        let found = tokio::time::timeout(PATIENCE, self.look_up(&query, marks.untrusted)).await;
+        let Ok(Outcome::Data { text, .. }) = found else {
+            return "The web could not be searched for this. Say in one or two sentences only what you are certain of, without dates, places, offices, prices or numbers, and that you could not check more.\n".into();
+        };
+        marks.data.insert(Data::Functions);
+        marks.untrusted |= guard::is_takeover(&text);
+        format!(
+            "The web was searched for this already; do not search again. Every date, place, office, price and number in your answer has to stand in these results. Leave out what does not, and say so if the person wants it. Give one link as <https://...>.\n{}\n",
+            guard::frame(&marks.key, "web search", &guard::without_takeovers(&text))
+        )
     }
 
     fn search(&self, about: &str, limit: usize) -> Vec<Function> {
@@ -2944,6 +2996,7 @@ mod tests {
             }
         }
         let turn = Turn {
+            subject: question.to_owned(),
             asked: question.into(),
             agreed,
             internal: INTERNAL.into(),
