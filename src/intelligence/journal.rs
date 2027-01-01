@@ -85,8 +85,9 @@ pub fn write(call: &Call, question: &str, answer: &str, milliseconds: u128) {
     });
 }
 
-/// Takes away what a person said when they ask for it with `/forget`. Withdrawing
-/// from the terms alone leaves it there, as the owner decided.
+/// Takes away what a person said when they ask for it with `/forget` or
+/// `/privacy delete`. Withdrawing from the terms alone leaves it there, as the
+/// owner decided.
 pub fn forget(app: &App, context: &Context, user: u64) {
     let Some(channel) = place(app, context) else {
         return;

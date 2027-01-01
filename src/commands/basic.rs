@@ -405,6 +405,7 @@ async fn delete(call: &Call) -> Answer {
         .await?;
     call.app.forget_user(call.actor.user).await;
     call.app.intelligence.forget_user(call.actor.user);
+    crate::intelligence::journal::forget(&call.app, &call.context, call.actor.user);
     crate::intelligence::notice::refresh(&call.app, &call.context, call.actor.user, call.locale)
         .await?;
     let mut text = format!(
