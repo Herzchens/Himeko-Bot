@@ -10,6 +10,7 @@ pub mod maps;
 pub mod participation;
 pub mod policy;
 pub mod prefix;
+pub mod reaction;
 pub mod relation;
 pub mod roleplay;
 pub mod sanction;

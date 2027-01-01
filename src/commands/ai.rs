@@ -681,7 +681,7 @@ async fn about(call: &Call, task: &'static str) -> Answer {
             "The author of this message has not accepted the terms, so I cannot look at it.",
         )));
     }
-    let mut text = message.content.clone();
+    let mut text = crate::intelligence::in_words(&message);
     for embed in &message.embeds {
         for part in [&embed.title, &embed.description].into_iter().flatten() {
             text.push('\n');

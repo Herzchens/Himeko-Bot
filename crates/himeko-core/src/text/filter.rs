@@ -156,7 +156,7 @@ fn code(rest: &str) -> Option<usize> {
     (end > 0 && !body[..end].contains("\n\n")).then_some(end + 2 * ticks.len())
 }
 
-fn link(rest: &str, previous: Option<char>) -> Option<usize> {
+pub(crate) fn link(rest: &str, previous: Option<char>) -> Option<usize> {
     if previous.is_some_and(char::is_alphanumeric) {
         return None;
     }
@@ -221,14 +221,22 @@ fn angle<'a>(rest: &'a str, users: &[(u64, String)]) -> Option<(usize, Spoken<'a
     } else if link(body, None) == Some(body.len()) {
         Spoken::Phrase("có link")
     } else {
-        let emoji = body.strip_prefix("a:").or_else(|| body.strip_prefix(':'))?;
-        let (name, id) = emoji.split_once(':')?;
-        if !is_id(id) || !is_shortcode(name) {
-            return None;
-        }
+        let (_, name) = custom_emoji(rest)?;
         Spoken::Name(name.replace('_', " "))
     };
     Some((used, spoken))
+}
+
+/// `<:name:id>` or `<a:name:id>` at the start: how long it is, and its name.
+pub(crate) fn custom_emoji(rest: &str) -> Option<(usize, &str)> {
+    let body = &rest.strip_prefix('<')?[..rest.find('>')? - 1];
+    let emoji = body.strip_prefix("a:").or_else(|| body.strip_prefix(':'))?;
+    let (name, id) = emoji.split_once(':')?;
+    let named = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'~' | b'-'));
+    (is_id(id) && named).then_some((body.len() + 2, name))
 }
 
 fn is_id(text: &str) -> bool {

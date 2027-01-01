@@ -2,7 +2,7 @@
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::text::filter::is_emoji;
+use crate::text::filter::{custom_emoji, is_emoji};
 
 /// Changes everything but code.
 fn in_prose(text: &str, mut change: impl FnMut(&str) -> String) -> String {
@@ -59,8 +59,30 @@ fn is_decoration(cluster: &str) -> bool {
     is_emoji(cluster) && !cluster.starts_with(|c: char| c.is_ascii())
 }
 
+/// The pieces of a text, a custom emoji of Discord being one.
+fn pieces(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let piece = rest.graphemes(true).next()?;
+        let (used, emoji) = match custom_emoji(rest) {
+            Some((used, _)) => (used, true),
+            None => (piece.len(), is_decoration(piece)),
+        };
+        let (piece, after) = rest.split_at(used);
+        rest = after;
+        Some((piece, emoji))
+    })
+}
+
 pub fn has_emoji(text: &str) -> bool {
-    text.graphemes(true).any(is_decoration)
+    pieces(text).any(|(_, emoji)| emoji)
+}
+
+pub(crate) fn without_emoji(text: &str) -> String {
+    pieces(text)
+        .filter(|(_, emoji)| !emoji)
+        .map(|(piece, _)| piece)
+        .collect()
 }
 
 /// Keeps the first `most` emoji and takes the others out, with their space.
@@ -78,8 +100,8 @@ fn take_emoji(text: &str, most: usize) -> String {
     in_prose(text, |prose| {
         let mut out = String::with_capacity(prose.len());
         let mut dropped = false;
-        for cluster in prose.graphemes(true) {
-            if is_decoration(cluster) {
+        for (cluster, emoji) in pieces(prose) {
+            if emoji {
                 if kept < most {
                     kept += 1;
                     dropped = false;
@@ -145,9 +167,15 @@ mod tests {
             ("Dùng `🌸` đi 🌸", 0, "Dùng `🌸` đi"),
             ("😂😂", 0, "😂"),
             ("Haha :)) ^^ <3", 0, "Haha :)) ^^ <3"),
+            (
+                "Ừ <:cheems_suyngam:1500138855809159340>. Vui <a:vay:1500138855809159341> nhé 😀",
+                1,
+                "Ừ <:cheems_suyngam:1500138855809159340>. Vui nhé",
+            ),
         ] {
             assert_eq!(fewer_emoji(text, most), left, "{text}");
         }
+        assert!(has_emoji("ừ <:cheems:1500138855809159340>") && !has_emoji("a <b:c> 12:30"));
         assert!(has_emoji("ừ 😀") && !has_emoji("ừ :) 1 # ©"));
     }
 }

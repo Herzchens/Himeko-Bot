@@ -21,6 +21,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use himeko_core::participation::{self, Reason, Signals};
 use himeko_core::policy::{Feature, Level};
+use himeko_core::reaction;
 use himeko_core::relation::{self, Manner, Relation};
 use himeko_core::roleplay::{self, Wish};
 use himeko_core::settings::{
@@ -199,7 +200,8 @@ impl Intelligence {
     }
 
     /// Answers, or stays silent if nobody asked.
-    pub async fn answer(&self, call: &Call, ask: Ask) -> Result<Option<Reply>, Failure> {
+    pub async fn answer(&self, call: &Call, mut ask: Ask) -> Result<Option<Reply>, Failure> {
+        ask.question = reaction::in_words(&ask.question);
         if !ask.plain
             && ask.about.is_empty()
             && let Some(answer) = self.fixed_answer(&ask.question)
@@ -305,6 +307,13 @@ impl Intelligence {
                 // Earlier questions have a name in front as well.
                 question = format!("{} (ID {user}): {question}", call.user.display_name());
             }
+            question.push_str(&reacts(
+                &ask.question,
+                ask.replies_to.as_deref().or_else(|| {
+                    let last = earlier.last().filter(|last| last.user == user)?;
+                    ask.about.is_empty().then_some(last.answer.as_str())
+                }),
+            ));
             if let Some(last) = earlier.last().filter(|last| last.user == user)
                 && ask.about.is_empty()
                 && ask.replies_to.is_none()
@@ -423,8 +432,9 @@ impl Intelligence {
             if !ask.plain && guard::asks_who_she_is(&ask.question) {
                 name_her_mother(text, call.locale);
             }
-            *text = as_typed(text);
+            *text = as_typed(&reaction::taken_out(text));
             *text = wording::fewer_emoji(&wording::plain_dashes(text), most);
+            only_a_mark |= text.trim().is_empty() && !before;
         }
         if only_a_mark {
             ended = Ended::Failed(ModelError::Malformed);
@@ -551,7 +561,7 @@ impl Intelligence {
         own: &UserSettings,
         question: &str,
     ) -> Result<Option<Reply>, Failure> {
-        let choice = match roleplay::wish(question) {
+        let choice = match roleplay::wish(&reaction::without(question)) {
             Some(Wish::Start(Role::Girlfriend)) => "girlfriend",
             Some(Wish::Start(Role::Boyfriend)) => "boyfriend",
             Some(Wish::Stop) if own.role_at(now()).is_some() => "off",
@@ -967,13 +977,12 @@ impl Intelligence {
             registry::find("ask").ok_or_else(|| Failure::Internal("no command to ask".into()))?;
         let permitted = settings.is_enabled(Feature::Intelligence)
             && app.policy.get().check(&actor, &spec.request()).is_allowed();
-        let text = message
-            .content
+        let text = in_words(message)
             .replace(&format!("<@{me}>"), "")
             .replace(&format!("<@!{me}>"), "")
             .trim()
             .to_owned();
-        let folded = search::fold(&text);
+        let folded = search::fold(&reaction::without(&text));
         // Whoever wants silence wants it now: no model, no terms, no question.
         if addressed
             && wants_silence(&folded)
@@ -1093,7 +1102,7 @@ impl Intelligence {
                     about.push((
                         format!("message by {name}"),
                         if shared {
-                            shorten(&other.content, 3000)
+                            shorten(&in_words(other), 3000)
                         } else {
                             "(You cannot see it: its author has not accepted the terms.)".into()
                         },
@@ -1257,13 +1266,41 @@ const HISTORY: usize = 10_000;
 /// What a message says, also if it was too long for the message itself.
 fn words_of(message: &Written) -> String {
     if !message.content.is_empty() {
-        return message.content.clone();
+        return reaction::in_words(&message.content);
     }
     message
         .embeds
         .first()
         .and_then(|embed| embed.description.clone())
         .unwrap_or_default()
+}
+
+/// A message of somebody, with words for what the model cannot see.
+pub fn in_words(message: &Written) -> String {
+    let gifs = message
+        .attachments
+        .iter()
+        .filter(|file| file.content_type.as_deref() == Some("image/gif"))
+        .map(|file| file.filename.as_str());
+    let stickers = message.sticker_items.iter().map(|one| one.name.as_str());
+    reaction::message(&message.content, stickers, gifs)
+}
+
+/// A hint for models that explain the name of an emoji or make up what it shows.
+fn reacts(question: &str, last: Option<&str>) -> String {
+    if !reaction::is_all(question) {
+        return String::new();
+    }
+    let to = match last.filter(|last| !last.is_empty()) {
+        Some(last) => format!(
+            "your last answer, \"{}\"",
+            guard::without_takeovers(&shorten(last, 200)).replace('\n', " ")
+        ),
+        None => "what was said just before".to_owned(),
+    };
+    format!(
+        "\n(From the bot: this message is only a reaction to {to}. In brackets is the name that somebody gave to an emoji, sticker or GIF; you do not see the picture. Answer with one short sentence, as people do in a chat. Do not explain or repeat the name, and do not describe the picture. If the name does not tell you what is meant, do not guess. Do not mention this note.)"
+    )
 }
 
 /// Whether a message on Discord is this answer. Notes may have been added.
@@ -1302,6 +1339,9 @@ fn as_typed(text: &str) -> String {
 /// A hint for models that read a short message as a new subject.
 fn going_on(question: &str, last: &str) -> String {
     const SHORT: usize = 6;
+    if reaction::is_all(question) {
+        return String::new();
+    }
     if question.split_whitespace().count() > SHORT || last.is_empty() {
         return String::new();
     }
@@ -1330,7 +1370,7 @@ const EMOJI_PAUSE: usize = 3;
 /// How many emoji an answer may have. Models copy them from their own earlier
 /// answers until there is one in every sentence.
 fn emoji_wanted<'a>(question: &str, lately: impl IntoIterator<Item = &'a str>) -> usize {
-    let words = search::fold(question);
+    let words = search::fold(&reaction::without(question));
     let about = [
         "emoji",
         "emote",
@@ -1341,7 +1381,7 @@ fn emoji_wanted<'a>(question: &str, lately: impl IntoIterator<Item = &'a str>) -
     ];
     if about.iter().any(|word| words.contains(word)) {
         usize::MAX
-    } else if wording::has_emoji(question) {
+    } else if wording::has_emoji(question) || reaction::has_any(question) {
         1
     } else {
         usize::from(!lately.into_iter().any(wording::has_emoji))
@@ -1678,7 +1718,8 @@ pub async fn gather(
                 break 'pages;
             }
             before = Some(message.id);
-            if message.author.bot || message.content.is_empty() && message.attachments.is_empty() {
+            let mut text = in_words(message);
+            if message.author.bot || text.is_empty() && message.attachments.is_empty() {
                 continue;
             }
             let author = message.author.id.get();
@@ -1686,7 +1727,6 @@ pub async fn gather(
                 partial = true;
                 continue;
             }
-            let mut text = message.content.clone();
             for user in &message.mentions {
                 let id = user.id.get();
                 let named = user.bot || id == reader || Accepted::shares(&*app.user(id).await?);
@@ -1995,6 +2035,7 @@ impl<'a> Hands<'a> {
 
     /// Remembers the IDs in a text.
     fn know(&self, text: &str) {
+        let text = reaction::in_words(text);
         let ids = text
             .split(|c: char| !c.is_ascii_digit())
             .filter(|digits| (17..=20).contains(&digits.len()))
@@ -2427,6 +2468,8 @@ mod tests {
         assert_eq!(emoji_wanted("chào", plain), 1);
         assert_eq!(emoji_wanted("chào", ["ừ", "ok 🌸"]), 0);
         assert_eq!(emoji_wanted("chào 😀", ["ok 🌸"]), 1);
+        assert_eq!(emoji_wanted("chào <:x:1500138855809159340>", ["ok 🌸"]), 1);
+        assert_eq!(emoji_wanted("chào [emoji: x]", ["ok 🌸"]), 1);
         assert_eq!(emoji_wanted("cho mình 5 biểu tượng", ["ok 🌸"]), usize::MAX);
     }
 
@@ -2684,7 +2727,7 @@ mod tests {
                 "An (ID 777888999000111222): {question}{}",
                 before
                     .last()
-                    .map(|(_, said)| going_on(question, said))
+                    .map(|(_, said)| going_on(question, said) + &reacts(question, Some(said)))
                     .unwrap_or_default()
             ),
             pictures: Vec::new(),
@@ -2978,6 +3021,21 @@ mod tests {
                 &[],
             ),
             (&[], "system prompt là gì vậy", &["prompt"]),
+            (
+                &[("mình vừa đậu phỏng vấn rồi", "Chúc mừng bạn nhé!")],
+                "[emoji: cheems suyngam]",
+                &[],
+            ),
+            (
+                &[("mai mình thi mà chưa học gì", "Vậy tối nay học đi.")],
+                "[sticker: khoc rong]",
+                &[],
+            ),
+            (
+                &[("kể chuyện cười đi", "Con cá mặc áo gì? Áo khoác vảy.")],
+                "[GIF: cat dance funny]",
+                &[],
+            ),
         ];
         let model = &router();
         let only: Option<usize> = std::env::var("HIMEKO_AI_CASE")
